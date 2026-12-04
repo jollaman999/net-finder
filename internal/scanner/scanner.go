@@ -53,9 +53,14 @@ type Scanner struct {
 	gen      uint64 // bumped by every Start
 	runMu    sync.Mutex
 
-	arpResult      *protocol.ARPResult
-	hostnameMap    map[string]string
-	hostnameMu     sync.RWMutex
+	arpResult   *protocol.ARPResult
+	hostnameMap map[string]string
+	hostnameMu  sync.RWMutex
+	// hostnameMiss records when a lookup for an IP came back empty. Such an
+	// IP is not asked again until hostnameRetry has passed: every new host
+	// used to re-query all unnamed ones (PTR, NetBIOS, mDNS, TLS, SMTP), which
+	// on a LAN of silent hosts took minutes and held up the ARP monitor.
+	hostnameMiss   map[string]time.Time
 	emailedARPKeys map[string]bool
 	emailedNDPKeys map[string]bool
 
@@ -121,6 +126,7 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 			IPMode: ipMode,
 		},
 		hostnameMap:    make(map[string]string),
+		hostnameMiss:   make(map[string]time.Time),
 		emailedARPKeys: make(map[string]bool),
 		emailedNDPKeys: make(map[string]bool),
 		hostMissCount:  make(map[string]int),
@@ -874,6 +880,14 @@ func (s *Scanner) processDHCPResults(servers []models.DHCPServerInfo) {
 // Safe to call concurrently from multiple goroutines - only resolves
 // IPs not yet in hostnameMap and merges results.
 // Also shares hostnames across IPv4/IPv6 hosts with the same MAC.
+// hostnameRetry is how long an IP whose name lookup came back empty is left
+// alone before resolveHostnames asks again.
+const hostnameRetry = 10 * time.Minute
+
+// resolveHostnamesFn is the network lookup resolveHostnames uses; tests
+// replace it so they send nothing.
+var resolveHostnamesFn = hostname.ResolveHostnames
+
 func (s *Scanner) resolveHostnames() {
 	s.state.Mu.RLock()
 	hostsCopy := make([]models.HostEntry, len(s.state.Hosts))
@@ -888,23 +902,43 @@ func (s *Scanner) resolveHostnames() {
 		}
 	}
 
-	// Only resolve IPs we haven't resolved yet
+	// Only resolve IPs we haven't resolved yet, and not ones that came back
+	// empty a short while ago.
+	now := time.Now()
 	var ips []string
+	seen := make(map[string]bool)
 	s.hostnameMu.RLock()
 	for _, h := range hostsCopy {
-		if _, ok := s.hostnameMap[h.IP]; !ok {
-			ips = append(ips, h.IP)
+		if seen[h.IP] {
+			continue
 		}
+		seen[h.IP] = true
+		if _, ok := s.hostnameMap[h.IP]; ok {
+			continue
+		}
+		if t, ok := s.hostnameMiss[h.IP]; ok && now.Sub(t) < hostnameRetry {
+			continue
+		}
+		ips = append(ips, h.IP)
 	}
 	s.hostnameMu.RUnlock()
 
 	if len(ips) > 0 {
-		entries := hostname.ResolveHostnames(ips)
+		entries := resolveHostnamesFn(ips)
 
 		// Merge into hostname map
 		s.hostnameMu.Lock()
+		found := make(map[string]bool, len(entries))
 		for _, e := range entries {
 			s.hostnameMap[e.IP] = e.Hostname
+			found[e.IP] = true
+		}
+		for _, ip := range ips {
+			if found[ip] {
+				delete(s.hostnameMiss, ip)
+			} else {
+				s.hostnameMiss[ip] = now
+			}
 		}
 		s.hostnameMu.Unlock()
 	}
