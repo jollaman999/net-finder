@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -243,6 +244,11 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 	}
 }
 
+// The getters below hand out copies. The API encodes what they return after
+// the read lock is released, while the scanner keeps writing the elements in
+// place (hostnames, notes, an in-place sort), so returning the state's own
+// slice let the encoder read half-written entries.
+
 // GetHosts returns the host list
 func (s *Scanner) GetHosts() []models.HostEntry {
 	s.state.Mu.RLock()
@@ -250,7 +256,7 @@ func (s *Scanner) GetHosts() []models.HostEntry {
 	if s.state.Hosts == nil {
 		return []models.HostEntry{}
 	}
-	return s.state.Hosts
+	return slices.Clone(s.state.Hosts)
 }
 
 // GetConflicts returns conflict entries
@@ -260,7 +266,7 @@ func (s *Scanner) GetConflicts() []models.ConflictEntry {
 	if s.state.Conflicts == nil {
 		return []models.ConflictEntry{}
 	}
-	return s.state.Conflicts
+	return slices.Clone(s.state.Conflicts)
 }
 
 // GetDHCPServers returns detected DHCP servers
@@ -270,7 +276,7 @@ func (s *Scanner) GetDHCPServers() []models.DHCPServerJSON {
 	if s.state.DHCPServers == nil {
 		return []models.DHCPServerJSON{}
 	}
-	return s.state.DHCPServers
+	return slices.Clone(s.state.DHCPServers)
 }
 
 // GetHSRP returns HSRP entries
@@ -280,7 +286,7 @@ func (s *Scanner) GetHSRP() []models.HSRPEntry {
 	if s.state.HSRPEntries == nil {
 		return []models.HSRPEntry{}
 	}
-	return s.state.HSRPEntries
+	return slices.Clone(s.state.HSRPEntries)
 }
 
 // GetVRRP returns VRRP entries
@@ -290,7 +296,7 @@ func (s *Scanner) GetVRRP() []models.VRRPEntry {
 	if s.state.VRRPEntries == nil {
 		return []models.VRRPEntry{}
 	}
-	return s.state.VRRPEntries
+	return slices.Clone(s.state.VRRPEntries)
 }
 
 // GetLLDP returns LLDP neighbors
@@ -300,7 +306,7 @@ func (s *Scanner) GetLLDP() []models.LLDPNeighbor {
 	if s.state.LLDPNeighbors == nil {
 		return []models.LLDPNeighbor{}
 	}
-	return s.state.LLDPNeighbors
+	return slices.Clone(s.state.LLDPNeighbors)
 }
 
 // GetCDP returns CDP neighbors
@@ -310,7 +316,7 @@ func (s *Scanner) GetCDP() []models.CDPNeighbor {
 	if s.state.CDPNeighbors == nil {
 		return []models.CDPNeighbor{}
 	}
-	return s.state.CDPNeighbors
+	return slices.Clone(s.state.CDPNeighbors)
 }
 
 // GetHostnames returns hostname entries
@@ -320,7 +326,7 @@ func (s *Scanner) GetHostnames() []models.HostnameEntry {
 	if s.state.Hostnames == nil {
 		return []models.HostnameEntry{}
 	}
-	return s.state.Hostnames
+	return slices.Clone(s.state.Hostnames)
 }
 
 // GetARPAlerts returns ARP spoof alerts
@@ -330,7 +336,7 @@ func (s *Scanner) GetARPAlerts() []models.ARPSpoofAlert {
 	if s.state.ARPAlerts == nil {
 		return []models.ARPSpoofAlert{}
 	}
-	return s.state.ARPAlerts
+	return slices.Clone(s.state.ARPAlerts)
 }
 
 // GetDNSAlerts returns DNS spoof alerts
@@ -340,7 +346,7 @@ func (s *Scanner) GetDNSAlerts() []models.DNSSpoofAlert {
 	if s.state.DNSAlerts == nil {
 		return []models.DNSSpoofAlert{}
 	}
-	return s.state.DNSAlerts
+	return slices.Clone(s.state.DNSAlerts)
 }
 
 // GetNDPAlerts returns NDP spoof alerts
@@ -350,7 +356,7 @@ func (s *Scanner) GetNDPAlerts() []models.NDPSpoofAlert {
 	if s.state.NDPAlerts == nil {
 		return []models.NDPSpoofAlert{}
 	}
-	return s.state.NDPAlerts
+	return slices.Clone(s.state.NDPAlerts)
 }
 
 // GetDHCPv6Servers returns detected DHCPv6 servers
@@ -360,7 +366,7 @@ func (s *Scanner) GetDHCPv6Servers() []models.DHCPv6ServerJSON {
 	if s.state.DHCPv6Servers == nil {
 		return []models.DHCPv6ServerJSON{}
 	}
-	return s.state.DHCPv6Servers
+	return slices.Clone(s.state.DHCPv6Servers)
 }
 
 // GetIPMode returns current IP mode
