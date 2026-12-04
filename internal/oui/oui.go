@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type OUIDatabase struct {
@@ -148,24 +149,35 @@ func (db *OUIDatabase) loadExtendedIEEE() {
 				}
 			}
 		}
+		// An old copy beats none: like loadIEEE, fall back to the stale
+		// cache when the download below does not work out.
+		useStale := func() {
+			if data, err := os.ReadFile(cachePath); err == nil {
+				db.parseIEEEData(data)
+			}
+		}
 
 		req, err := http.NewRequest("GET", ext.url, nil)
 		if err != nil {
+			useStale()
 			continue
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
 
 		resp, err := client.Do(req)
 		if err != nil {
+			useStale()
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
+			useStale()
 			continue
 		}
 		data, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
+			useStale()
 			continue
 		}
 
@@ -382,6 +394,12 @@ func (db *OUIDatabase) saveAPICache() {
 	var sb strings.Builder
 	sb.WriteString("# Auto-generated MAC Vendor API cache\n")
 	for prefix, vendor := range db.apiCache {
+		// A miss is remembered for this run only; persisting it would turn
+		// one failed request (network down, rate limit) into "Unknown" for
+		// good.
+		if vendor == "" {
+			continue
+		}
 		sb.WriteString(prefix)
 		sb.WriteString("\t")
 		sb.WriteString(vendor)
@@ -420,15 +438,19 @@ func (db *OUIDatabase) apiLookupMAC(mac net.HardwareAddr) string {
 			continue
 		}
 
-		body, err := io.ReadAll(resp.Body)
+		// A vendor name is a short line of text. Read a bounded amount and
+		// reject anything else: a filtering proxy that answers 200 with its
+		// block page would otherwise have its HTML stored as the vendor.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxVendorLen+1))
 		resp.Body.Close()
 
-		if resp.StatusCode == http.StatusOK {
+		if err == nil && resp.StatusCode == http.StatusOK {
 			vendor := strings.TrimSpace(string(body))
-			if vendor != "" && vendor != "N/A" && vendor != "*NO COMPANY*" && !strings.Contains(vendor, "not found") {
+			if plausibleVendor(vendor) && vendor != "N/A" && vendor != "*NO COMPANY*" && !strings.Contains(vendor, "not found") {
 				db.apiMu.Lock()
 				db.apiCache[prefix] = vendor
 				db.apiMu.Unlock()
+				db.saveAPICache()
 				return vendor
 			}
 		}
@@ -439,6 +461,21 @@ func (db *OUIDatabase) apiLookupMAC(mac net.HardwareAddr) string {
 	db.apiMu.Unlock()
 
 	return ""
+}
+
+// maxVendorLen bounds an online lookup's answer; real names are well under it.
+const maxVendorLen = 256
+
+func plausibleVendor(v string) bool {
+	if v == "" || len(v) > maxVendorLen || strings.ContainsAny(v, "<>{}\n\r") {
+		return false
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f || r == utf8.RuneError {
+			return false
+		}
+	}
+	return true
 }
 
 func isLocallyAdministered(mac net.HardwareAddr) bool {
@@ -494,7 +531,12 @@ func (db *OUIDatabase) Lookup(mac net.HardwareAddr) string {
 	}
 	db.apiMu.Unlock()
 
-	// Online API lookup
+	// Online API lookup. A locally administered address is not registered
+	// with the IEEE, so no API knows it; asking only costs up to two 5s
+	// timeouts per random MAC (phones, VMs) and tells a third party the MAC.
+	if isLocallyAdministered(mac) {
+		return "LAA(Virtual/Local)"
+	}
 	if vendor := db.apiLookupMAC(mac); vendor != "" {
 		return vendor
 	}
