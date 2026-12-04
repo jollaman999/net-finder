@@ -46,6 +46,13 @@ func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
 	if len(targets) == 0 {
 		return alive
 	}
+	// Only replies to our own probes count: the raw ICMP socket also gets
+	// the echo replies of every other ping on this host (monitoring agents,
+	// health checks), which would otherwise become hosts.
+	targetSet := make(map[string]bool, len(targets))
+	for _, ip := range targets {
+		targetSet[ip.String()] = true
+	}
 	var mu sync.Mutex
 	markAlive := func(ip string) {
 		mu.Lock()
@@ -84,10 +91,14 @@ func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
 					if err != nil {
 						continue
 					}
-					if m.Type == ipv4.ICMPTypeEchoReply {
-						if ipAddr, ok := peer.(*net.IPAddr); ok {
-							markAlive(ipAddr.IP.String())
-						}
+					if m.Type != ipv4.ICMPTypeEchoReply {
+						continue
+					}
+					if echo, ok := m.Body.(*icmp.Echo); !ok || echo.ID != id {
+						continue
+					}
+					if ipAddr, ok := peer.(*net.IPAddr); ok && targetSet[ipAddr.IP.String()] {
+						markAlive(ipAddr.IP.String())
 					}
 				}
 			}()
