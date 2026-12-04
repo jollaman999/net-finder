@@ -396,9 +396,27 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 	defer sock.Close()
 	// No BPF filter - capture all traffic in promiscuous mode
 
+	// The reader goroutine deletes from missingSet while round 2 below reads
+	// it; an unguarded map hit from both sides is a fatal runtime error.
+	var missingMu sync.Mutex
 	missingSet := make(map[string]bool)
 	for _, ip := range missing {
 		missingSet[ip.String()] = true
+	}
+	// takeMissing reports whether ip was still missing and marks it found.
+	takeMissing := func(ip string) bool {
+		missingMu.Lock()
+		defer missingMu.Unlock()
+		if !missingSet[ip] {
+			return false
+		}
+		delete(missingSet, ip)
+		return true
+	}
+	isMissing := func(ip string) bool {
+		missingMu.Lock()
+		defer missingMu.Unlock()
+		return missingSet[ip]
 	}
 
 	done := make(chan struct{})
@@ -438,14 +456,12 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 				}
 				srcIP := make(net.IP, 4)
 				copy(srcIP, data[26:30])
-				if missingSet[srcIP.String()] {
-					srcMAC := make(net.HardwareAddr, 6)
-					copy(srcMAC, data[6:12])
-					if gwMACs[srcMAC.String()] {
-						continue
-					}
-					result.Add(srcIP, srcMAC)
-					delete(missingSet, srcIP.String())
+				srcMAC := net.HardwareAddr(data[6:12])
+				if gwMACs[srcMAC.String()] {
+					continue
+				}
+				if takeMissing(srcIP.String()) {
+					result.Add(srcIP, append(net.HardwareAddr(nil), srcMAC...))
 				}
 			case 0x0806: // ARP
 				if len(data) < 42 {
@@ -453,14 +469,12 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 				}
 				senderIP := make(net.IP, 4)
 				copy(senderIP, data[28:32])
-				if missingSet[senderIP.String()] {
-					senderMAC := make(net.HardwareAddr, 6)
-					copy(senderMAC, data[22:28])
-					if gwMACs[senderMAC.String()] {
-						continue
-					}
-					result.Add(senderIP, senderMAC)
-					delete(missingSet, senderIP.String())
+				senderMAC := net.HardwareAddr(data[22:28])
+				if gwMACs[senderMAC.String()] {
+					continue
+				}
+				if takeMissing(senderIP.String()) {
+					result.Add(senderIP, append(net.HardwareAddr(nil), senderMAC...))
 				}
 			}
 		}
@@ -479,7 +493,7 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 	// Round 2: retry remaining via broadcast MAC
 	var stillMissing []net.IP
 	for _, ip := range missing {
-		if missingSet[ip.String()] {
+		if isMissing(ip.String()) {
 			stillMissing = append(stillMissing, ip)
 		}
 	}
