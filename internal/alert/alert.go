@@ -202,12 +202,29 @@ func (am *AlertManager) UpdateConfig(cfg models.AlertConfig) bool {
 	defer am.mu.Unlock()
 	for i, c := range am.configs {
 		if c.ID == cfg.ID {
+			// The API never hands the password out, so an edit that leaves
+			// the field empty means "keep the stored one".
+			if cfg.SmtpAuth && cfg.SmtpPass == "" {
+				cfg.SmtpPass = c.SmtpPass
+			}
 			am.configs[i] = cfg
 			am.save()
 			return true
 		}
 	}
 	return false
+}
+
+// StoredPassword returns the SMTP password saved with rule id, or "".
+func (am *AlertManager) StoredPassword(id string) string {
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+	for _, c := range am.configs {
+		if c.ID == id {
+			return c.SmtpPass
+		}
+	}
+	return ""
 }
 
 // DeleteConfig removes an alert configuration by ID and saves to file
@@ -704,14 +721,22 @@ func sendEmailHTML(cfg models.AlertConfig, subject, htmlBody string) error {
 	return sendEmailStartTLS(cfg, addr, from, msg)
 }
 
+// An SMTP server that accepts the connection and then goes quiet would
+// otherwise hold the sending goroutine and its socket forever, one per alert.
+const (
+	smtpDialTimeout    = 10 * time.Second
+	smtpSessionTimeout = 60 * time.Second
+)
+
 // sendEmailSSL connects via implicit TLS (port 465)
 func sendEmailSSL(cfg models.AlertConfig, addr, from, msg string) error {
 	tlsCfg := &tls.Config{ServerName: cfg.SmtpHost}
-	conn, err := tls.Dial("tcp", addr, tlsCfg)
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: smtpDialTimeout}, "tcp", addr, tlsCfg)
 	if err != nil {
 		return fmt.Errorf("TLS dial failed: %v", err)
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(smtpSessionTimeout))
 
 	client, err := smtp.NewClient(conn, cfg.SmtpHost)
 	if err != nil {
@@ -1399,11 +1424,13 @@ func buildDiscoveryHTMLReport(lldp []models.LLDPNeighbor, cdp []models.CDPNeighb
 
 // sendEmailStartTLS connects plain then upgrades via STARTTLS if available
 func sendEmailStartTLS(cfg models.AlertConfig, addr, from, msg string) error {
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	conn, err := net.DialTimeout("tcp", addr, smtpDialTimeout)
 	if err != nil {
 		return fmt.Errorf("dial failed: %v", err)
 	}
 	defer conn.Close()
+	// The deadline also covers the TLS connection StartTLS wraps around conn.
+	_ = conn.SetDeadline(time.Now().Add(smtpSessionTimeout))
 
 	client, err := smtp.NewClient(conn, cfg.SmtpHost)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"time"
 
 	"net-finder/internal/alert"
 	"net-finder/internal/models"
@@ -199,7 +200,7 @@ func StartWebServer(port int, sc *scanner.Scanner, alertMgr *alert.AlertManager,
 	mux.HandleFunc("/api/alerts", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			writeJSON(w, alertMgr.GetConfigs())
+			writeJSON(w, alertViews(alertMgr.GetConfigs()))
 		case http.MethodPost:
 			var cfg models.AlertConfig
 			if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
@@ -257,6 +258,11 @@ func StartWebServer(port int, sc *scanner.Scanner, alertMgr *alert.AlertManager,
 			http.Error(w, "Invalid JSON", http.StatusBadRequest)
 			return
 		}
+		// A form opened from a saved rule comes back without the password,
+		// which is never sent out; test with the one that is stored.
+		if cfg.SmtpPass == "" && cfg.ID != "" {
+			cfg.SmtpPass = alertMgr.StoredPassword(cfg.ID)
+		}
 		if err := alertMgr.TestAlert(cfg); err != nil {
 			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
 			return
@@ -264,12 +270,46 @@ func StartWebServer(port int, sc *scanner.Scanner, alertMgr *alert.AlertManager,
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 
+	// Cross-origin protection turns away state-changing requests a browser
+	// sends from another site (a page the operator happens to open posting
+	// to /api/alerts or /api/scan/stop). Same-origin requests and non-browser
+	// clients such as curl still go through.
 	server := &http.Server{
-		Addr:    fmt.Sprintf(":%d", port),
-		Handler: logMiddleware(mux),
+		Addr:              fmt.Sprintf(":%d", port),
+		Handler:           logMiddleware(http.NewCrossOriginProtection().Handler(limitBody(mux))),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	return server.ListenAndServe()
+}
+
+// alertView is an alert rule as the API hands it out: the SMTP password is
+// left out and only whether one is stored is told.
+type alertView struct {
+	models.AlertConfig
+	SmtpPassSet bool `json:"smtpPassSet,omitempty"`
+}
+
+func alertViews(cfgs []models.AlertConfig) []alertView {
+	out := make([]alertView, len(cfgs))
+	for i, c := range cfgs {
+		out[i].SmtpPassSet = c.SmtpPass != ""
+		c.SmtpPass = ""
+		out[i].AlertConfig = c
+	}
+	return out
+}
+
+// maxBodyBytes caps a request body. The largest legitimate one is an alert
+// rule, a few hundred bytes.
+const maxBodyBytes = 64 << 10
+
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		next.ServeHTTP(w, r)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, data interface{}) {
@@ -291,7 +331,7 @@ func noCacheHandler(next http.Handler) http.Handler {
 func logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/status" && r.URL.Path != "/api/hosts" {
-			log.Printf("%s %s", r.Method, r.URL.Path)
+			log.Printf("%s %q", r.Method, r.URL.Path)
 		}
 		next.ServeHTTP(w, r)
 	})
