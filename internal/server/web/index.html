@@ -69,7 +69,9 @@ header {
 }
 header h1 { font-size: 20px; font-weight: 600; }
 header h1 span { color: var(--primary); }
-.header-controls { display: flex; align-items: center; gap: 12px; }
+.header-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
+.header-controls .btn { white-space: nowrap; }
+header h1 { white-space: nowrap; margin-right: 12px; }
 .btn {
   padding: 6px 16px;
   border: none;
@@ -374,6 +376,11 @@ tr.subnet-header:hover { background: var(--primary-light); }
   align-items: center;
   justify-content: center;
 }
+.modal.modal-wide { max-width: 900px; }
+.cmp-section { margin-bottom: 16px; }
+.cmp-section h4 { margin: 0 0 6px; font-size: 14px; }
+.cmp-section table { width: 100%; font-size: 12px; }
+.cmp-summary { margin-bottom: 12px; font-size: 13px; color: var(--text-secondary); }
 .modal {
   background: var(--surface);
   border-radius: 8px;
@@ -553,6 +560,10 @@ tr.subnet-header:hover { background: var(--primary-light); }
       <option value="ipv6">IPv6</option>
     </select>
     <button class="btn btn-warning" onclick="openAlertModal()" data-i18n="btn_alert_config">Alert Settings</button>
+    <button class="btn" onclick="exportJSON()" data-i18n="btn_export_json">Export JSON</button>
+    <button class="btn" onclick="exportCSV()" data-i18n="btn_export_csv">Export CSV</button>
+    <button class="btn" onclick="document.getElementById('compareFile').click()" data-i18n="btn_compare">Compare</button>
+    <input type="file" id="compareFile" accept=".json,application/json" style="display:none" onchange="compareWithFile(this)">
     <select id="langSelect" class="lang-select" onchange="setLanguage(this.value)">
       <option value="en">EN</option>
       <option value="ko">KO</option>
@@ -826,6 +837,17 @@ tr.subnet-header:hover { background: var(--primary-light); }
   </div>
 </div>
 
+<!-- Compare Modal -->
+<div class="modal-overlay" id="compareModal" style="display:none">
+  <div class="modal modal-wide">
+    <div class="modal-header">
+      <h3 data-i18n="cmp_title">Compare with an export</h3>
+      <button onclick="closeCompareModal()">&times;</button>
+    </div>
+    <div class="modal-body" id="compareBody"></div>
+  </div>
+</div>
+
 <!-- Alert Settings Modal -->
 <div class="modal-overlay" id="alertModal" style="display:none">
   <div class="modal">
@@ -881,6 +903,27 @@ const i18n = {
     btn_scan: 'Start Scan',
     btn_stop: 'Stop Scan',
     dark_mode: 'Dark',
+    btn_export_json: 'Export JSON',
+    btn_export_csv: 'Export CSV',
+    btn_compare: 'Compare',
+    cmp_title: 'Compare with an export',
+    cmp_bad_file: 'This is not a Net Finder JSON export.',
+    cmp_base: 'Export of {0}',
+    cmp_now: 'now',
+    cmp_none: 'No differences.',
+    cmp_added: 'New hosts',
+    cmp_removed: 'Hosts gone',
+    cmp_mac_changed: 'MAC changed',
+    cmp_changed: 'Details changed',
+    cmp_conflict_new: 'New IP conflicts',
+    cmp_conflict_resolved: 'IP conflicts resolved',
+    cmp_field: 'Field',
+    cmp_before: 'Before',
+    cmp_after: 'Now',
+    cmp_field_hostname: 'Hostname',
+    cmp_field_vendor: 'Vendor',
+    cmp_field_note: 'Service',
+    csv_nothing: 'Nothing to export on this tab.',
     status_idle: 'Idle',
     status_running: 'Scanning',
     status_done: 'Done',
@@ -1018,6 +1061,27 @@ const i18n = {
     btn_scan: '스캔 시작',
     btn_stop: '스캔 중지',
     dark_mode: '다크모드',
+    btn_export_json: 'JSON 내보내기',
+    btn_export_csv: 'CSV 내보내기',
+    btn_compare: '비교',
+    cmp_title: '내보낸 결과와 비교',
+    cmp_bad_file: 'Net Finder 에서 내보낸 JSON 파일이 아닙니다.',
+    cmp_base: '{0} 내보낸 결과',
+    cmp_now: '지금',
+    cmp_none: '차이가 없습니다.',
+    cmp_added: '새로 생긴 호스트',
+    cmp_removed: '사라진 호스트',
+    cmp_mac_changed: 'MAC 변경',
+    cmp_changed: '정보 변경',
+    cmp_conflict_new: '새 IP 충돌',
+    cmp_conflict_resolved: '해소된 IP 충돌',
+    cmp_field: '항목',
+    cmp_before: '이전',
+    cmp_after: '지금',
+    cmp_field_hostname: '호스트명',
+    cmp_field_vendor: '제조사',
+    cmp_field_note: '서비스',
+    csv_nothing: '이 탭에는 내보낼 내용이 없습니다.',
     status_idle: '대기',
     status_running: '스캔 중',
     status_done: '완료',
@@ -1155,6 +1219,27 @@ const i18n = {
     btn_scan: 'スキャン開始',
     btn_stop: 'スキャン停止',
     dark_mode: 'ダーク',
+    btn_export_json: 'JSONエクスポート',
+    btn_export_csv: 'CSVエクスポート',
+    btn_compare: '比較',
+    cmp_title: 'エクスポートと比較',
+    cmp_bad_file: 'Net Finder の JSON エクスポートではありません。',
+    cmp_base: '{0} のエクスポート',
+    cmp_now: '現在',
+    cmp_none: '差分はありません。',
+    cmp_added: '新しいホスト',
+    cmp_removed: '消えたホスト',
+    cmp_mac_changed: 'MAC 変更',
+    cmp_changed: '情報の変更',
+    cmp_conflict_new: '新しい IP 競合',
+    cmp_conflict_resolved: '解消した IP 競合',
+    cmp_field: '項目',
+    cmp_before: '以前',
+    cmp_after: '現在',
+    cmp_field_hostname: 'ホスト名',
+    cmp_field_vendor: 'ベンダー',
+    cmp_field_note: 'サービス',
+    csv_nothing: 'このタブにはエクスポートする内容がありません。',
     status_idle: '待機中',
     status_running: 'スキャン中',
     status_done: '完了',
@@ -1292,6 +1377,27 @@ const i18n = {
     btn_scan: '开始扫描',
     btn_stop: '停止扫描',
     dark_mode: '暗色',
+    btn_export_json: '导出 JSON',
+    btn_export_csv: '导出 CSV',
+    btn_compare: '对比',
+    cmp_title: '与导出结果对比',
+    cmp_bad_file: '这不是 Net Finder 导出的 JSON 文件。',
+    cmp_base: '{0} 的导出',
+    cmp_now: '当前',
+    cmp_none: '没有差异。',
+    cmp_added: '新增主机',
+    cmp_removed: '消失的主机',
+    cmp_mac_changed: 'MAC 变更',
+    cmp_changed: '信息变更',
+    cmp_conflict_new: '新的 IP 冲突',
+    cmp_conflict_resolved: '已解决的 IP 冲突',
+    cmp_field: '项目',
+    cmp_before: '之前',
+    cmp_after: '当前',
+    cmp_field_hostname: '主机名',
+    cmp_field_vendor: '厂商',
+    cmp_field_note: '服务',
+    csv_nothing: '此标签页没有可导出的内容。',
     status_idle: '空闲',
     status_running: '扫描中',
     status_done: '完成',
@@ -2589,6 +2695,188 @@ function toggleNote(ip) {
   else expandedNotes.add(ip);
   renderHostsTable();
 }
+
+// -- Export / compare --
+// A JSON export is a snapshot of every list the screens show. The compare
+// button reads one back and lists what changed between it and now; nothing
+// is stored on the server.
+const EXPORT_FORMAT = 'net-finder-export';
+
+async function collectSnapshot() {
+  const [status, version, hosts, conflicts, dhcp, dhcpv6, hsrp, vrrp, lldp, cdp, arpAlerts, dnsAlerts, ndpAlerts] = await Promise.all([
+    fetchJSON('/api/status'), fetchJSON('/api/version'),
+    fetchJSON('/api/hosts'), fetchJSON('/api/conflicts'),
+    fetchJSON('/api/dhcp'), fetchJSON('/api/dhcpv6'),
+    fetchJSON('/api/hsrp'), fetchJSON('/api/vrrp'),
+    fetchJSON('/api/lldp'), fetchJSON('/api/cdp'),
+    fetchJSON('/api/security/arp'), fetchJSON('/api/security/dns'), fetchJSON('/api/security/ndp')
+  ]);
+  const list = v => Array.isArray(v) ? v : [];
+  return {
+    format: EXPORT_FORMAT,
+    formatVersion: 1,
+    exportedAt: new Date().toISOString(),
+    version: (version && version.version) || '',
+    subnets: (status && status.subnets) || [],
+    hosts: list(hosts), conflicts: list(conflicts),
+    dhcp: list(dhcp), dhcpv6: list(dhcpv6),
+    hsrp: list(hsrp), vrrp: list(vrrp), lldp: list(lldp), cdp: list(cdp),
+    alerts: { arp: list(arpAlerts), dns: list(dnsAlerts), ndp: list(ndpAlerts) }
+  };
+}
+
+function fileStamp() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function downloadText(name, type, text) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportJSON() {
+  const snap = await collectSnapshot();
+  downloadText(`net-finder-${fileStamp()}.json`, 'application/json', JSON.stringify(snap, null, 2));
+}
+
+// csvCell quotes a value for CSV. Hostnames and banners come off the network,
+// so a value a spreadsheet would run as a formula (=, +, -, @) is defused
+// with a leading apostrophe.
+function csvCell(v) {
+  let s = v == null ? '' : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return /[",\r\n]/.test(s) || s.startsWith("'") ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function csvLine(cells) { return cells.map(csvCell).join(','); }
+
+// Hosts and conflicts are taken from the data, not the table, so rows in a
+// collapsed subnet are included; the subnet checkboxes and the search box
+// apply as they do on screen.
+function shownRows(tableId, panelKey, items, text) {
+  const filter = (activeFilter[tableId] || '').toLowerCase();
+  return items
+    .filter(x => enabledSubnets[panelKey].has(x.subnet || t('other_group')))
+    .filter(x => !filter || text(x).toLowerCase().includes(filter))
+    .sort((a, b) => compareIP(a.ip, b.ip));
+}
+
+function tableToCSV(table) {
+  const lines = [];
+  const head = [...table.querySelectorAll('thead th')].map(th => th.innerText.trim());
+  if (head.length) lines.push(csvLine(head));
+  for (const tr of table.querySelectorAll('tbody tr')) {
+    if (tr.classList.contains('subnet-header') || tr.classList.contains('vendor-subheader')) continue;
+    lines.push(csvLine([...tr.children].map(td => td.innerText.trim().replace(/\s*\n\s*/g, ' / '))));
+  }
+  return lines.length > 1 ? lines.join('\r\n') : '';
+}
+
+function exportCSV() {
+  let out = '';
+  if (currentTab === 'hosts') {
+    const rows = shownRows('hosts-table', 'hosts', rawHosts,
+      h => `${h.ip} ${h.hostname||''} ${h.note||''} ${h.mac} ${h.vendor} ${(h.bondMACs||[]).join(' ')}`);
+    if (rows.length) out = [csvLine(['IP', 'Hostname', 'Service', 'MAC', 'Vendor', 'Subnet', 'Bond MACs'])]
+      .concat(rows.map(h => csvLine([h.ip, h.hostname, h.note, h.mac, h.vendor, h.subnet, (h.bondMACs||[]).join(' ')]))).join('\r\n');
+  } else if (currentTab === 'conflicts') {
+    const rows = shownRows('conflicts-table', 'conflicts', rawConflicts,
+      c => `${c.ip} ${c.hostname||''} ${(c.macs||[]).join(' ')} ${(c.vendors||[]).join(' ')}`);
+    if (rows.length) out = [csvLine(['IP', 'Hostname', 'MACs', 'Vendors', 'Subnet', 'Kind'])]
+      .concat(rows.map(c => csvLine([c.ip, c.hostname, (c.macs||[]).join(' '), (c.vendors||[]).join(' / '), c.subnet, c.kind||'conflict']))).join('\r\n');
+  } else {
+    const parts = [];
+    for (const table of document.querySelectorAll('#panel-' + currentTab + ' table')) {
+      const csv = tableToCSV(table);
+      if (csv) parts.push(csvLine([table.id.replace(/-table$/, '')]) + '\r\n' + csv);
+    }
+    out = parts.join('\r\n\r\n');
+  }
+  if (!out) { alert(t('csv_nothing')); return; }
+  // A BOM so Excel reads the file as UTF-8 (hostnames, Korean vendor names).
+  downloadText(`net-finder-${currentTab}-${fileStamp()}.csv`, 'text/csv;charset=utf-8', '﻿' + out + '\r\n');
+}
+
+const normMAC = m => (m || '').toLowerCase();
+
+function diffSnapshots(before, now) {
+  const byIP = list => new Map((list || []).map(x => [x.ip, x]));
+  const A = byIP(before.hosts), B = byIP(now.hosts);
+  const d = { added: [], removed: [], macChanged: [], changed: [], conflictNew: [], conflictResolved: [] };
+  for (const [ip, h] of B) if (!A.has(ip)) d.added.push(h);
+  for (const [ip, h] of A) if (!B.has(ip)) d.removed.push(h);
+  for (const [ip, b] of B) {
+    const a = A.get(ip);
+    if (!a) continue;
+    if (normMAC(a.mac) !== normMAC(b.mac)) { d.macChanged.push({ ip, before: a, now: b }); continue; }
+    for (const [field, key] of [['hostname', 'cmp_field_hostname'], ['vendor', 'cmp_field_vendor'], ['note', 'cmp_field_note']]) {
+      if ((a[field] || '') !== (b[field] || '')) d.changed.push({ ip, key, before: a[field] || '', now: b[field] || '' });
+    }
+  }
+  const CA = byIP(before.conflicts), CB = byIP(now.conflicts);
+  for (const [ip, c] of CB) if (!CA.has(ip)) d.conflictNew.push(c);
+  for (const [ip, c] of CA) if (!CB.has(ip)) d.conflictResolved.push(c);
+  const sortIP = arr => arr.sort((x, y) => compareIP(x.ip, y.ip));
+  Object.values(d).forEach(sortIP);
+  return d;
+}
+
+function cmpTable(head, rows) {
+  return '<table><thead><tr>' + head.map(h => `<th>${esc(h)}</th>`).join('') + '</tr></thead><tbody>'
+    + rows.map(r => '<tr>' + r.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>').join('') + '</tbody></table>';
+}
+
+function renderCompare(before, d) {
+  const sections = [
+    ['cmp_added', d.added, ['IP', 'MAC', 'Vendor', 'Hostname'], h => [h.ip, h.mac, h.vendor, h.hostname]],
+    ['cmp_removed', d.removed, ['IP', 'MAC', 'Vendor', 'Hostname'], h => [h.ip, h.mac, h.vendor, h.hostname]],
+    ['cmp_mac_changed', d.macChanged, ['IP', t('cmp_before'), t('cmp_after')],
+      x => [x.ip, `${x.before.mac} (${x.before.vendor||''})`, `${x.now.mac} (${x.now.vendor||''})`]],
+    ['cmp_changed', d.changed, ['IP', t('cmp_field'), t('cmp_before'), t('cmp_after')], x => [x.ip, t(x.key), x.before, x.now]],
+    ['cmp_conflict_new', d.conflictNew, ['IP', 'MACs'], c => [c.ip, (c.macs||[]).join(', ')]],
+    ['cmp_conflict_resolved', d.conflictResolved, ['IP', 'MACs'], c => [c.ip, (c.macs||[]).join(', ')]],
+  ];
+  const when = new Date(before.exportedAt);
+  let html = `<div class="cmp-summary">${esc(t('cmp_base').replace('{0}', isNaN(when) ? (before.exportedAt || '?') : when.toLocaleString()))} &rarr; ${esc(t('cmp_now'))}<br>`
+    + sections.map(([k, rows]) => `${esc(t(k))} ${rows.length}`).join(' &middot; ') + '</div>';
+  const any = sections.some(([, rows]) => rows.length);
+  if (!any) html += `<p>${esc(t('cmp_none'))}</p>`;
+  for (const [k, rows, head, row] of sections) {
+    if (!rows.length) continue;
+    html += `<div class="cmp-section"><h4>${esc(t(k))} (${rows.length})</h4>${cmpTable(head, rows.map(row))}</div>`;
+  }
+  document.getElementById('compareBody').innerHTML = html;
+  document.getElementById('compareModal').style.display = '';
+}
+
+async function compareWithFile(input) {
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  let before;
+  try { before = JSON.parse(await file.text()); } catch (e) { before = null; }
+  if (!before || before.format !== EXPORT_FORMAT || !Array.isArray(before.hosts)) {
+    alert(t('cmp_bad_file'));
+    return;
+  }
+  const now = await collectSnapshot();
+  renderCompare(before, diffSnapshots(before, now));
+}
+
+function closeCompareModal() {
+  document.getElementById('compareModal').style.display = 'none';
+}
+document.addEventListener('keydown', function(e) {
+  if (e.key === 'Escape' && document.getElementById('compareModal').style.display !== 'none') {
+    closeCompareModal();
+  }
+});
 
 // -- Init --
 fetch('/api/version').then(r=>r.json()).then(d=>{document.getElementById('versionTag').textContent=d.version}).catch(()=>{});

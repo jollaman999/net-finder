@@ -26,6 +26,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
+- **Export and compare** - Export JSON saves every list the dashboard shows (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; Export CSV saves the table of the current tab, honouring its subnet checkboxes and search. Compare reads a JSON export back and lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
 ## Requirements
 
