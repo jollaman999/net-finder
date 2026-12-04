@@ -2,8 +2,11 @@ package netutil
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // Conntrack exemption for the SYN scan.
@@ -20,15 +23,24 @@ import (
 // the kernel could help with. Exempting the scan's own source port is enough,
 // and every other flow on the box stays tracked - NAT for containers and the
 // like is untouched.
-const notrackTable = "net_finder_notrack"
+//
+// Each run gets its own table, named after its source port, so two instances
+// (one per interface) cannot take each other's exemption down.
+const notrackPrefix = "net_finder_notrack"
+
+var (
+	notrackMu    sync.Mutex // the signal handler can remove while main installs
+	notrackTable string
+)
 
 // InstallScanNotrack takes the scan's source port out of connection tracking.
-// The table belongs to us alone, so tearing it down and rebuilding it cannot
+// The table belongs to this run alone, so building and removing it cannot
 // disturb rules anybody else put in place.
 func InstallScanNotrack(port uint16) error {
-	// Start from a clean slate. A table left behind by an earlier run would
-	// otherwise collect a second copy of every rule.
-	_ = exec.Command("nft", "delete", "table", "inet", notrackTable).Run()
+	notrackMu.Lock()
+	defer notrackMu.Unlock()
+	removeStaleNotrack()
+	notrackTable = fmt.Sprintf("%s_%d", notrackPrefix, port)
 
 	script := fmt.Sprintf(`table inet %[1]s {
 	chain output {
@@ -45,6 +57,7 @@ func InstallScanNotrack(port uint16) error {
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		notrackTable = ""
 		return fmt.Errorf("nft: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 
@@ -53,5 +66,49 @@ func InstallScanNotrack(port uint16) error {
 
 // RemoveScanNotrack puts the port back under connection tracking.
 func RemoveScanNotrack() {
+	notrackMu.Lock()
+	defer notrackMu.Unlock()
+	if notrackTable == "" {
+		return
+	}
 	_ = exec.Command("nft", "delete", "table", "inet", notrackTable).Run()
+	notrackTable = ""
+}
+
+// removeStaleNotrack deletes exemption tables left by runs that were killed
+// before they could clean up. A run holds its port open for its whole life
+// (PickScanSrcPort), so a table whose port can be bound now has no owner.
+// The unsuffixed name is what versions before per-run tables used.
+func removeStaleNotrack() {
+	out, err := exec.Command("nft", "list", "tables", "inet").Output()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 || f[0] != "table" || f[1] != "inet" {
+			continue
+		}
+		name := f[2]
+		if name != notrackPrefix {
+			p, ok := strings.CutPrefix(name, notrackPrefix+"_")
+			if !ok {
+				continue
+			}
+			port, err := strconv.Atoi(p)
+			if err != nil || port <= 0 || port > 65535 || portInUse(port) {
+				continue
+			}
+		}
+		_ = exec.Command("nft", "delete", "table", "inet", name).Run()
+	}
+}
+
+func portInUse(port int) bool {
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return true
+	}
+	ln.Close()
+	return false
 }

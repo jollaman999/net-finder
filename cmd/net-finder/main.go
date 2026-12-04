@@ -77,17 +77,11 @@ func main() {
 		protocol.SetSYNScanSrcPort(port)
 	}
 
-	// The SYN scan sends through a raw socket, so without this conntrack
-	// allocates an entry per probe and a full sweep fills the table, at which
-	// point the kernel drops packets belonging to everything else on the box.
-	// Only the scan's own port is exempted; the rest stays tracked.
-	if err := netutil.InstallScanNotrack(protocol.SYNScanSrcPort()); err != nil {
-		log.Printf("SYN scan is not exempt from conntrack (%v); a full port sweep may fill the conntrack table", err)
-	}
-
 	// Take the exemption back down on the way out. The table is ours alone, so
-	// leaving it behind would exempt a port no scan is using any more. A hard
-	// kill still leaves it, which the next startup clears before reinstalling.
+	// leaving it behind would exempt a port no scan is using any more. The
+	// handler is in place before the table exists, so a signal that arrives
+	// in between still removes it. A hard kill leaves it; a later startup
+	// clears it once nothing holds its port.
 	stopSig := make(chan os.Signal, 1)
 	signal.Notify(stopSig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -96,11 +90,25 @@ func main() {
 		log.Printf("Received %v, shutting down", sig)
 		os.Exit(0)
 	}()
+	// fatalf is log.Fatalf for after the table is in place: os.Exit skips
+	// deferred cleanup, so remove the table first.
+	fatalf := func(format string, args ...any) {
+		netutil.RemoveScanNotrack()
+		log.Fatalf(format, args...)
+	}
+
+	// The SYN scan sends through a raw socket, so without this conntrack
+	// allocates an entry per probe and a full sweep fills the table, at which
+	// point the kernel drops packets belonging to everything else on the box.
+	// Only the scan's own port is exempted; the rest stays tracked.
+	if err := netutil.InstallScanNotrack(protocol.SYNScanSrcPort()); err != nil {
+		log.Printf("SYN scan is not exempt from conntrack (%v); a full port sweep may fill the conntrack table", err)
+	}
 
 	// Get network interface
 	iface, err := netutil.GetInterfaceForMode(*ifaceName, mode)
 	if err != nil {
-		log.Fatalf("Failed to detect interface: %v", err)
+		fatalf("Failed to detect interface: %v", err)
 	}
 
 	// Link-local IPv6 targets can only be dialled with an interface zone.
@@ -115,7 +123,7 @@ func main() {
 		localIP, localMAC, err = netutil.GetInterfaceAddr(iface)
 		if err != nil {
 			if mode == models.IPModeIPv4 {
-				log.Fatalf("Failed to get interface address: %v", err)
+				fatalf("Failed to get interface address: %v", err)
 			}
 			log.Printf("No IPv4 address (proceeding with IPv6 only): %v", err)
 		} else {
@@ -150,7 +158,7 @@ func main() {
 		globalIP, llIP, _, err := netutil.GetInterfaceAddrV6(iface)
 		if err != nil {
 			if mode == models.IPModeIPv6 {
-				log.Fatalf("Failed to get IPv6 address: %v", err)
+				fatalf("Failed to get IPv6 address: %v", err)
 			}
 			log.Printf("No IPv6 address (proceeding with IPv4 only): %v", err)
 		} else {
@@ -161,7 +169,7 @@ func main() {
 	}
 
 	if len(subnets) == 0 && len(subnetsV6) == 0 {
-		log.Fatal("No subnets to scan. Use -s option to specify subnets.")
+		fatalf("No subnets to scan. Use -s option to specify subnets.")
 	}
 
 	var subnetStrs []string
@@ -203,7 +211,7 @@ func main() {
 
 	log.Printf("Web server starting: %s", addr)
 	if err := server.StartWebServer(*port, sc, alertMgr, iface.Name, version); err != nil {
-		log.Fatalf("Web server failed: %v", err)
+		fatalf("Web server failed: %v", err)
 	}
 }
 
