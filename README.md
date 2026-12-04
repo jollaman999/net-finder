@@ -36,7 +36,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
 
 No external C libraries are needed. Net Finder uses Linux AF_PACKET raw sockets directly, producing a fully static binary with no runtime dependencies.
 
-The `nft` command is used once at startup, to keep the port scan's own traffic out of connection tracking (see [How It Works](#how-it-works)). It is optional: if `nft` is missing or the process lacks `NET_ADMIN`, Net Finder logs a warning and keeps scanning.
+The `nft` command is used once at startup, to keep the port scan's own traffic out of connection tracking (see [How It Works](#how-it-works)). It is optional: if `nft` is missing or the process lacks `NET_ADMIN`, Net Finder logs a warning and keeps scanning, with the SYN rate lowered so the scan's conntrack entries stay within a quarter of `nf_conntrack_max` (for example 546 packets/sec at the common 262144).
 
 ## Build
 
@@ -146,7 +146,7 @@ The web dashboard opens automatically at `http://localhost:9090` (or your chosen
 
 Packet capture uses Linux `AF_PACKET` raw sockets with kernel-level BPF filters, bypassing the need for libpcap. Packet parsing is handled by `gopacket/layers` (pure Go).
 
-The SYN scan sends from a raw socket, so the kernel would otherwise create a connection-tracking entry per probe and a full sweep would fill the conntrack table, at which point unrelated traffic on the machine starts getting dropped. To avoid that, Net Finder installs an nftables rule at startup that marks its own fixed scan source port `notrack`. Nothing else on the machine is affected, and the scan itself needs no tracking because it reads its replies from AF_PACKET rather than through the socket layer.
+The SYN scan sends from a raw socket, so the kernel would otherwise create a connection-tracking entry per probe and a full sweep would fill the conntrack table, at which point unrelated traffic on the machine starts getting dropped. To avoid that, Net Finder installs an nftables table at startup that marks its own scan source port `notrack`. Each run has its own table, `net_finder_notrack_<port>`, removed on exit; a table left by a killed run is cleared by the next start once nothing holds its port. Nothing else on the machine is affected, and the scan itself needs no tracking because it reads its replies from AF_PACKET rather than through the socket layer.
 
 ## API Endpoints
 
