@@ -83,7 +83,16 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 	}
 	defer syscall.Close(sendFD)
 
+	// Bind to srcIP, as sendSYNv6 does. The checksum below is computed over
+	// srcIP; left unbound, the kernel picks the source by route, and where
+	// that is another address (a secondary IP's subnet, policy routing) every
+	// SYN carries a bad checksum, is dropped, and the host shows no open port.
 	src4 := srcIP.To4()
+	var bind syscall.SockaddrInet4
+	copy(bind.Addr[:], src4)
+	if err := syscall.Bind(sendFD, &bind); err != nil {
+		return result
+	}
 	states := make(map[string]*synHostState, len(hosts))
 	var v4hosts []net.IP
 	for _, ip := range hosts {
