@@ -3,6 +3,7 @@ package netutil
 import (
 	"errors"
 	"net"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -99,11 +100,19 @@ func (r *RawSocket) SetBPFFilter(instrs []bpf.RawInstruction) error {
 	return nil
 }
 
-// ReadPacket reads a single raw Ethernet frame from the socket.
-// On timeout it returns nil, nil so callers can loop.
+// recvBufs holds the 64KiB receive buffers. A frame is received into a pooled
+// buffer and copied out at its real size, so reading no longer allocates (and
+// pins) 64KiB per packet, which during a SYN sweep's flood of replies was
+// most of the receive cost.
+var recvBufs = sync.Pool{New: func() any { b := make([]byte, 65536); return &b }}
+
+// ReadPacket reads a single raw Ethernet frame from the socket. The returned
+// slice belongs to the caller. On timeout it returns nil, nil so callers can
+// loop.
 func (r *RawSocket) ReadPacket() ([]byte, error) {
-	buf := make([]byte, 65536)
-	n, _, err := syscall.Recvfrom(r.fd, buf, 0)
+	bp := recvBufs.Get().(*[]byte)
+	defer recvBufs.Put(bp)
+	n, _, err := syscall.Recvfrom(r.fd, *bp, 0)
 	if err != nil {
 		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, nil // timeout
@@ -113,7 +122,7 @@ func (r *RawSocket) ReadPacket() ([]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	return buf[:n], nil
+	return append([]byte(nil), (*bp)[:n]...), nil
 }
 
 // WritePacket sends a raw Ethernet frame on the bound interface.
