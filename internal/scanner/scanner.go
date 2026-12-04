@@ -190,6 +190,43 @@ func (s *Scanner) IsActive() bool {
 	return s.active
 }
 
+// retryBackoff paces a background loop whose capture keeps failing (the
+// interface went away, file descriptors ran out). Without it the loop spins
+// at full speed and writes thousands of identical log lines a second.
+type retryBackoff struct {
+	wait time.Duration
+}
+
+const (
+	retryMin = time.Second
+	retryMax = 30 * time.Second
+)
+
+// fail logs err the first time in a row and waits before the next attempt.
+// It reports false when stop closed while waiting.
+func (b *retryBackoff) fail(stop <-chan struct{}, what string, err error) bool {
+	if b.wait == 0 {
+		log.Printf("%s: %v (retrying with backoff)", what, err)
+		b.wait = retryMin
+	} else if b.wait *= 2; b.wait > retryMax {
+		b.wait = retryMax
+	}
+	select {
+	case <-stop:
+		return false
+	case <-time.After(b.wait):
+		return true
+	}
+}
+
+// ok resets the backoff after an attempt that worked.
+func (b *retryBackoff) ok(what string) {
+	if b.wait != 0 {
+		log.Printf("%s: working again", what)
+	}
+	b.wait = 0
+}
+
 func closed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
@@ -1836,12 +1873,17 @@ func (s *Scanner) lookupVendor(macStr string) string {
 
 // backgroundProtocolListeners continuously listens for protocol advertisements
 func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
+	var backoff retryBackoff
 	for {
 		select {
 		case <-bg:
 			return
 		default:
 		}
+
+		// Each listener captures for 30s. A round that is over almost at once
+		// means none of them could open its socket; wait before the next.
+		roundStart := time.Now()
 
 		var wg sync.WaitGroup
 		wg.Add(4)
@@ -1921,6 +1963,13 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 		}()
 
 		wg.Wait()
+		if time.Since(roundStart) < retryMin && !closed(bg) {
+			if !backoff.fail(bg, "protocol listeners", fmt.Errorf("capture ended after %v", time.Since(roundStart).Round(time.Millisecond))) {
+				return
+			}
+			continue
+		}
+		backoff.ok("protocol listeners")
 
 		if s.alertMgr != nil {
 			if len(newHSRP) > 0 || len(newVRRP) > 0 {
@@ -2266,6 +2315,7 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 		s.state.Mu.RUnlock()
 	}
 
+	var backoff retryBackoff
 	cycle := 0
 	for {
 		select {
@@ -2282,9 +2332,12 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 
 		alerts, observed, err := protocol.MonitorARP(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
 		if err != nil {
-			log.Printf("ARP monitor error: %v", err)
+			if !backoff.fail(bg, "ARP monitor", err) {
+				return
+			}
 			continue
 		}
+		backoff.ok("ARP monitor")
 
 		// Passively learn newly-appeared hosts and subnets from observed traffic.
 		s.ingestObserved(observed, baseline)
@@ -2500,6 +2553,7 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 
 	gatewayIPv6 := netutil.GetDefaultGatewayV6()
 
+	var backoff retryBackoff
 	for {
 		select {
 		case <-bg:
@@ -2509,9 +2563,12 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 
 		alerts, observed, err := protocol.MonitorNDP(s.iface.Name, baseline, gatewayIPv6, 5*time.Second, bg)
 		if err != nil {
-			log.Printf("NDP monitor error: %v", err)
+			if !backoff.fail(bg, "NDP monitor", err) {
+				return
+			}
 			continue
 		}
+		backoff.ok("NDP monitor")
 
 		// Passively learn newly-appeared IPv6 hosts and subnets.
 		s.ingestObservedV6(observed, baseline)
