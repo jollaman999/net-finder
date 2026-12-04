@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"sort"
@@ -77,6 +78,7 @@ func ParseSubnets(subnetStr string, iface *net.Interface) []*net.IPNet {
 			}
 			subnets = append(subnets, ipnet)
 		}
+		warnTooWide(subnets)
 		return subnets
 	}
 
@@ -93,8 +95,23 @@ func ParseSubnets(subnetStr string, iface *net.Interface) []*net.IPNet {
 			})
 		}
 	}
+	warnTooWide(subnets)
 
 	return subnets
+}
+
+// warnTooWide says so when an IPv4 subnet is too wide to sweep. ExpandCIDR
+// gives no addresses for it, so without this the scan of, say, a flat
+// /8 simply found nothing and nobody was told why.
+func warnTooWide(subnets []*net.IPNet) {
+	for _, sn := range subnets {
+		if sn.IP.To4() == nil {
+			continue
+		}
+		if ones, bits := sn.Mask.Size(); bits-ones > maxSweepHostBits {
+			log.Printf("Subnet %s is wider than /%d and will not be swept; give narrower ones with -s", sn, 32-maxSweepHostBits)
+		}
+	}
 }
 
 // InterfaceIPv4PrefixLen returns the prefix length of the interface's first
@@ -134,11 +151,17 @@ func InterfaceIPv6PrefixLen(iface *net.Interface) int {
 	return 64
 }
 
+// maxSweepHostBits caps how large a subnet ExpandCIDR expands: a /16.
+const maxSweepHostBits = 16
+
+// ExpandCIDR lists the host addresses of an IPv4 subnet: all but the network
+// and broadcast addresses, except that a /31 (RFC 3021 point-to-point) has
+// both its addresses and a /32 its one. Subnets wider than a /16 give nil.
 func ExpandCIDR(ipnet *net.IPNet) []net.IP {
 	ones, bits := ipnet.Mask.Size()
 	hostBits := bits - ones
 
-	if hostBits > 16 {
+	if hostBits > maxSweepHostBits {
 		return nil
 	}
 
@@ -148,6 +171,16 @@ func ExpandCIDR(ipnet *net.IPNet) []net.IP {
 		return nil
 	}
 	base := binary.BigEndian.Uint32(baseIP)
+
+	if hostBits <= 1 {
+		ips := make([]net.IP, 0, numHosts)
+		for i := 0; i < numHosts; i++ {
+			ip := make(net.IP, 4)
+			binary.BigEndian.PutUint32(ip, base+uint32(i))
+			ips = append(ips, ip)
+		}
+		return ips
+	}
 
 	var ips []net.IP
 	for i := 1; i < numHosts-1; i++ {
