@@ -54,6 +54,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	// A rate of 0 or less used to mean "no limit" in the limiter, so a typo
+	// like -syn-rate 0 sent as fast as the NIC allows.
+	for _, r := range []struct {
+		name string
+		val  int
+	}{{"arp-rate", *arpRate}, {"probe-rate", *probeRate}, {"portscan-rate", *portScanRate}, {"syn-rate", *synRate}} {
+		if r.val <= 0 {
+			fmt.Fprintf(os.Stderr, "-%s must be at least 1 (got %d)\n", r.name, r.val)
+			os.Exit(2)
+		}
+	}
+
 	mode := models.ParseIPMode(*ipModeStr)
 
 	// Global send-rate caps so the scanner can never burst hard enough to trip
