@@ -33,15 +33,23 @@ type Scanner struct {
 	localIPv6     net.IP
 	linkLocalIPv6 net.IP
 	subnetsV6     []*net.IPNet
-	subnetsV6Mu   sync.RWMutex // guards subnetsV6 (dynamically extended at runtime)
-	ipMode        models.IPMode
+	subnetsV6Mu   sync.RWMutex  // guards subnetsV6 (dynamically extended at runtime)
+	ipMode        models.IPMode // read through mode(); SetIPMode can race old goroutines
+	ipModeMu      sync.Mutex
 	ndpResult     *protocol.NDPResult
 
 	state models.ScanState
 
+	// One Start..Stop is a generation. stopCh ends its scan phase, bgStopCh
+	// its background work (monitors, listeners, note scan). Each goroutine is
+	// handed its generation's channels when it is started and never reads
+	// these fields, so a Stop followed by a Start cannot leave an old loop
+	// running on the new generation's open channel.
 	stopCh   chan struct{}
 	bgStopCh chan struct{}
-	running  bool
+	running  bool   // the scan phase is in progress
+	active   bool   // the generation is alive: scan phase or background work
+	gen      uint64 // bumped by every Start
 	runMu    sync.Mutex
 
 	arpResult      *protocol.ARPResult
@@ -119,52 +127,71 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 	}
 }
 
-// Start begins the scan pipeline
+// Start begins a new scan. A scan phase already in progress is left alone; a
+// finished scan's background work is stopped and replaced by the new scan.
 func (s *Scanner) Start() {
 	s.runMu.Lock()
+	defer s.runMu.Unlock()
 	if s.running {
-		s.runMu.Unlock()
 		return
 	}
+	s.stopLocked()
+	s.gen++
 	s.running = true
+	s.active = true
 	s.stopCh = make(chan struct{})
 	s.bgStopCh = make(chan struct{})
-	s.runMu.Unlock()
-
-	go s.run()
+	go s.run(s.gen, s.stopCh, s.bgStopCh)
 }
 
-// Stop halts the scan and background listeners
+// Stop halts the scan and everything it left running in the background.
 func (s *Scanner) Stop() {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	if !s.running {
+	if !s.active {
 		return
 	}
-	close(s.stopCh)
-	// Also stop background listeners
-	select {
-	case <-s.bgStopCh:
-	default:
-		close(s.bgStopCh)
-	}
-	s.running = false
+	s.stopLocked()
 	s.state.Mu.Lock()
 	s.state.Status = "idle"
 	s.state.Progress = models.ProgressInfo{}
 	s.state.Mu.Unlock()
 }
 
-// IsRunning returns whether a scan is active
+// stopLocked ends the current generation. runMu must be held.
+func (s *Scanner) stopLocked() {
+	if !s.active {
+		return
+	}
+	for _, ch := range []chan struct{}{s.stopCh, s.bgStopCh} {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	s.running = false
+	s.active = false
+}
+
+// IsRunning reports whether the scan phase is in progress.
 func (s *Scanner) IsRunning() bool {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 	return s.running
 }
 
-func (s *Scanner) stopped() bool {
+// IsActive reports whether a scan or its background work is running, i.e.
+// whether Stop has anything to stop.
+func (s *Scanner) IsActive() bool {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.active
+}
+
+func closed(ch <-chan struct{}) bool {
 	select {
-	case <-s.stopCh:
+	case <-ch:
 		return true
 	default:
 		return false
@@ -193,6 +220,7 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 	netutil.SortCIDRStrings(subnetStrs)
 
 	bgScanning := s.bgScanning()
+	active := s.IsActive()
 
 	s.state.Mu.RLock()
 	defer s.state.Mu.RUnlock()
@@ -208,7 +236,8 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 		"status":     s.state.Status,
 		"progress":   s.state.Progress,
 		"subnets":    subnetStrs,
-		"ipMode":     s.ipMode,
+		"ipMode":     s.mode(),
+		"active":     active,
 		"noteScan":   noteProgress,
 		"bgScanning": bgScanning,
 	}
@@ -336,12 +365,20 @@ func (s *Scanner) GetDHCPv6Servers() []models.DHCPv6ServerJSON {
 
 // GetIPMode returns current IP mode
 func (s *Scanner) GetIPMode() models.IPMode {
+	return s.mode()
+}
+
+func (s *Scanner) mode() models.IPMode {
+	s.ipModeMu.Lock()
+	defer s.ipModeMu.Unlock()
 	return s.ipMode
 }
 
 // SetIPMode updates the IP mode
 func (s *Scanner) SetIPMode(mode models.IPMode) {
+	s.ipModeMu.Lock()
 	s.ipMode = mode
+	s.ipModeMu.Unlock()
 	s.state.Mu.Lock()
 	s.state.IPMode = mode
 	s.state.Mu.Unlock()
@@ -385,12 +422,22 @@ func GetInterfaces(currentIface string) []models.InterfaceInfo {
 }
 
 // run executes the full scan pipeline
-func (s *Scanner) run() {
+func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
+	// Unless the scan phase hands over to background work below, the
+	// generation ends with it. A later Start owns the flags; leave them.
+	handedOver := false
 	defer func() {
+		if handedOver {
+			return
+		}
 		s.runMu.Lock()
-		s.running = false
+		if s.gen == gen {
+			s.running = false
+			s.active = false
+		}
 		s.runMu.Unlock()
 	}()
+	stopped := func() bool { return closed(stop) }
 
 	s.emailedARPKeys = make(map[string]bool)
 	s.emailedNDPKeys = make(map[string]bool)
@@ -409,12 +456,12 @@ func (s *Scanner) run() {
 	s.state.ARPAlerts = nil
 	s.state.DNSAlerts = nil
 	s.state.NDPAlerts = nil
-	s.state.IPMode = s.ipMode
+	s.state.IPMode = s.mode()
 	s.state.Mu.Unlock()
 
 	// Phase 1: Load OUI (0-5%)
 	s.setProgress("oui_loading", 0, 0)
-	if s.stopped() {
+	if stopped() {
 		return
 	}
 
@@ -432,7 +479,7 @@ func (s *Scanner) run() {
 		s.subnetIDs.SetOUIPool(ouiDB.OUIPrefixes())
 	}
 	s.setProgress("oui_done", 5, len(ouiDB.Vendors))
-	if s.stopped() {
+	if stopped() {
 		return
 	}
 
@@ -442,7 +489,7 @@ func (s *Scanner) run() {
 	var scanWg sync.WaitGroup
 
 	// -- ARP Scan (IPv4, parallel branch 1) --
-	if s.ipMode != models.IPModeIPv6 && s.localIP != nil {
+	if s.mode() != models.IPModeIPv6 && s.localIP != nil {
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
@@ -461,7 +508,7 @@ func (s *Scanner) run() {
 	}
 
 	// -- NDP Scan (IPv6, parallel branch 1b) --
-	if s.ipMode != models.IPModeIPv4 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
+	if s.mode() != models.IPModeIPv4 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
@@ -483,7 +530,7 @@ func (s *Scanner) run() {
 	}
 
 	// -- DHCP Detection -> DNS Spoofing Check (IPv4, parallel branch 2) --
-	if s.ipMode != models.IPModeIPv6 {
+	if s.mode() != models.IPModeIPv6 {
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
@@ -494,7 +541,7 @@ func (s *Scanner) run() {
 			}
 			s.processDHCPResults(servers)
 
-			if s.stopped() {
+			if stopped() {
 				return
 			}
 			// DNS spoofing check immediately after DHCP
@@ -503,7 +550,7 @@ func (s *Scanner) run() {
 	}
 
 	// -- DHCPv6 Detection (IPv6, parallel branch 2b) --
-	if s.ipMode != models.IPModeIPv4 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
+	if s.mode() != models.IPModeIPv4 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
@@ -524,7 +571,7 @@ func (s *Scanner) run() {
 	scanWg.Add(4)
 	go func() {
 		defer scanWg.Done()
-		entries, err := protocol.ListenHSRP(s.iface.Name, 30*time.Second, s.stopCh, s.ipMode)
+		entries, err := protocol.ListenHSRP(s.iface.Name, 30*time.Second, stop, s.mode())
 		if err != nil {
 			log.Printf("HSRP listener error: %v", err)
 			return
@@ -535,7 +582,7 @@ func (s *Scanner) run() {
 	}()
 	go func() {
 		defer scanWg.Done()
-		entries, err := protocol.ListenVRRP(s.iface.Name, 30*time.Second, s.stopCh, s.ipMode)
+		entries, err := protocol.ListenVRRP(s.iface.Name, 30*time.Second, stop, s.mode())
 		if err != nil {
 			log.Printf("VRRP listener error: %v", err)
 			return
@@ -546,7 +593,7 @@ func (s *Scanner) run() {
 	}()
 	go func() {
 		defer scanWg.Done()
-		entries, err := protocol.ListenLLDP(s.iface.Name, 30*time.Second, s.stopCh)
+		entries, err := protocol.ListenLLDP(s.iface.Name, 30*time.Second, stop)
 		if err != nil {
 			log.Printf("LLDP listener error: %v", err)
 			return
@@ -557,7 +604,7 @@ func (s *Scanner) run() {
 	}()
 	go func() {
 		defer scanWg.Done()
-		entries, err := protocol.ListenCDP(s.iface.Name, 30*time.Second, s.stopCh)
+		entries, err := protocol.ListenCDP(s.iface.Name, 30*time.Second, stop)
 		if err != nil {
 			log.Printf("CDP listener error: %v", err)
 			return
@@ -569,7 +616,7 @@ func (s *Scanner) run() {
 
 	scanWg.Wait()
 
-	if s.stopped() {
+	if stopped() {
 		return
 	}
 
@@ -577,9 +624,20 @@ func (s *Scanner) run() {
 	s.setProgress("hostname_resolving", 90, len(s.GetHosts()))
 	s.resolveHostnames()
 
-	if s.stopped() {
+	if stopped() {
 		return
 	}
+
+	// Hand over to background work only if this generation is still the
+	// current one and nobody stopped it; checked under runMu so a Stop cannot
+	// slip in between and be overwritten by "done".
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	if s.gen != gen || stopped() {
+		return
+	}
+	handedOver = true
+	s.running = false
 
 	s.setProgress("scan_done", 100, 0)
 	s.state.Mu.Lock()
@@ -587,16 +645,16 @@ func (s *Scanner) run() {
 	s.state.Mu.Unlock()
 
 	// Start background listeners
-	go s.backgroundProtocolListeners()
-	if s.ipMode != models.IPModeIPv6 {
-		go s.backgroundARPMonitor()
+	go s.backgroundProtocolListeners(bg)
+	if s.mode() != models.IPModeIPv6 {
+		go s.backgroundARPMonitor(bg)
 	}
-	if s.ipMode != models.IPModeIPv4 {
-		go s.backgroundNDPMonitor()
+	if s.mode() != models.IPModeIPv4 {
+		go s.backgroundNDPMonitor(bg)
 	}
 
 	// Background note resolution (full port scan -> HTTP title)
-	go s.backgroundResolveNotes()
+	go s.backgroundResolveNotes(bg)
 }
 
 // processARPResults converts ARPResult into Hosts and Conflicts
@@ -781,7 +839,7 @@ func (s *Scanner) resolveHostnames() {
 
 	// In IPv6-only mode, do an internal ARP scan to obtain IPv4->MAC mappings.
 	// Hostnames resolved from IPv4 will be shared to IPv6 hosts via MAC matching.
-	if s.ipMode == models.IPModeIPv6 {
+	if s.mode() == models.IPModeIPv6 {
 		if extra := s.arpForHostnames(); len(extra) > 0 {
 			hostsCopy = append(hostsCopy, extra...)
 		}
@@ -880,7 +938,7 @@ func (s *Scanner) resolveHostnames() {
 
 // backgroundResolveNotes runs a full port scan + HTTP title probe in background.
 // Results are applied incrementally as they are discovered.
-func (s *Scanner) backgroundResolveNotes() {
+func (s *Scanner) backgroundResolveNotes(bg <-chan struct{}) {
 	s.state.Mu.RLock()
 	var v4ips, v6ips []string
 	for _, h := range s.state.Hosts {
@@ -924,7 +982,7 @@ func (s *Scanner) backgroundResolveNotes() {
 
 	bgStopped := func() bool {
 		select {
-		case <-s.bgStopCh:
+		case <-bg:
 			return true
 		default:
 			return false
@@ -949,19 +1007,19 @@ func (s *Scanner) backgroundResolveNotes() {
 					targets = append(targets, ip)
 				}
 			}
-			openMap := protocol.SYNScanIPv4(s.iface, s.localIP, targets, ports, 3*time.Second, s.bgStopCh)
+			openMap := protocol.SYNScanIPv4(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
 			for _, ipStr := range batch {
 				if bgStopped() {
 					break
 				}
-				if note := hostname.ProbeServices(ipStr, openMap[ipStr], s.bgStopCh); note != "" {
+				if note := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" {
 					setNote(ipStr, note)
 				}
 				incDone()
 			}
 		}
 	} else if len(v4ips) > 0 {
-		hostname.ResolveNotesStream(v4ips, s.bgStopCh, setNote, incDone)
+		hostname.ResolveNotesStream(v4ips, bg, setNote, incDone)
 	}
 
 	// Phase 2: IPv6 hosts, same two steps as IPv4. Link-local targets are probed
@@ -980,19 +1038,19 @@ func (s *Scanner) backgroundResolveNotes() {
 					targets = append(targets, ip)
 				}
 			}
-			openMap := protocol.SYNScanIPv6(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, s.bgStopCh)
+			openMap := protocol.SYNScanIPv6(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
 			for _, ipStr := range batch {
 				if bgStopped() {
 					break
 				}
-				if note := hostname.ProbeServices(ipStr, openMap[ipStr], s.bgStopCh); note != "" {
+				if note := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" {
 					setNote(ipStr, note)
 				}
 				incDone()
 			}
 		}
 	} else if len(v6ips) > 0 {
-		hostname.ResolveNotesStream(v6ips, s.bgStopCh, setNote, incDone)
+		hostname.ResolveNotesStream(v6ips, bg, setNote, incDone)
 	}
 
 	s.noteScanMu.Lock()
@@ -1757,10 +1815,10 @@ func (s *Scanner) lookupVendor(macStr string) string {
 }
 
 // backgroundProtocolListeners continuously listens for protocol advertisements
-func (s *Scanner) backgroundProtocolListeners() {
+func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 	for {
 		select {
-		case <-s.bgStopCh:
+		case <-bg:
 			return
 		default:
 		}
@@ -1776,7 +1834,7 @@ func (s *Scanner) backgroundProtocolListeners() {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenHSRP(s.iface.Name, 30*time.Second, s.bgStopCh, s.ipMode)
+			entries, _ := protocol.ListenHSRP(s.iface.Name, 30*time.Second, bg, s.mode())
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				before := len(s.state.HSRPEntries)
@@ -1793,7 +1851,7 @@ func (s *Scanner) backgroundProtocolListeners() {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenVRRP(s.iface.Name, 30*time.Second, s.bgStopCh, s.ipMode)
+			entries, _ := protocol.ListenVRRP(s.iface.Name, 30*time.Second, bg, s.mode())
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				before := len(s.state.VRRPEntries)
@@ -1810,7 +1868,7 @@ func (s *Scanner) backgroundProtocolListeners() {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenLLDP(s.iface.Name, 30*time.Second, s.bgStopCh)
+			entries, _ := protocol.ListenLLDP(s.iface.Name, 30*time.Second, bg)
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				before := len(s.state.LLDPNeighbors)
@@ -1827,7 +1885,7 @@ func (s *Scanner) backgroundProtocolListeners() {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenCDP(s.iface.Name, 30*time.Second, s.bgStopCh)
+			entries, _ := protocol.ListenCDP(s.iface.Name, 30*time.Second, bg)
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				before := len(s.state.CDPNeighbors)
@@ -2154,7 +2212,7 @@ func (s *Scanner) reverifyIPv4() {
 }
 
 // backgroundARPMonitor continuously monitors ARP traffic for spoofing
-func (s *Scanner) backgroundARPMonitor() {
+func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 	if s.arpResult == nil {
 		return
 	}
@@ -2185,7 +2243,7 @@ func (s *Scanner) backgroundARPMonitor() {
 	cycle := 0
 	for {
 		select {
-		case <-s.bgStopCh:
+		case <-bg:
 			return
 		default:
 		}
@@ -2196,7 +2254,7 @@ func (s *Scanner) backgroundARPMonitor() {
 			s.reverifyHostsAndConflicts()
 		}
 
-		alerts, observed, err := protocol.MonitorARP(s.iface.Name, baseline, gatewayIP, 5*time.Second, s.bgStopCh)
+		alerts, observed, err := protocol.MonitorARP(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
 		if err != nil {
 			log.Printf("ARP monitor error: %v", err)
 			continue
@@ -2395,7 +2453,7 @@ func (s *Scanner) processDHCPv6Results(servers []models.DHCPv6ServerInfo) {
 }
 
 // backgroundNDPMonitor continuously monitors NDP traffic for spoofing
-func (s *Scanner) backgroundNDPMonitor() {
+func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 	if s.ndpResult == nil {
 		return
 	}
@@ -2413,12 +2471,12 @@ func (s *Scanner) backgroundNDPMonitor() {
 
 	for {
 		select {
-		case <-s.bgStopCh:
+		case <-bg:
 			return
 		default:
 		}
 
-		alerts, observed, err := protocol.MonitorNDP(s.iface.Name, baseline, gatewayIPv6, 5*time.Second, s.bgStopCh)
+		alerts, observed, err := protocol.MonitorNDP(s.iface.Name, baseline, gatewayIPv6, 5*time.Second, bg)
 		if err != nil {
 			log.Printf("NDP monitor error: %v", err)
 			continue

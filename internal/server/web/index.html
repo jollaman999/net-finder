@@ -1667,7 +1667,9 @@ function updateStatus(data) {
   desc.textContent = progressMessage(p);
   pct.textContent = (p.percent || 0) + '%';
   document.getElementById('btnScan').disabled = data.status === 'running';
-  document.getElementById('btnStop').disabled = data.status !== 'running';
+  // After the scan phase the background monitors and the port sweep keep
+  // running; Stop has to stay available to end them.
+  document.getElementById('btnStop').disabled = !(data.status === 'running' || data.active);
   const ns = data.noteScan || {};
   const nsEl = document.getElementById('noteScanStatus');
   if (ns.running && ns.total > 0) {
