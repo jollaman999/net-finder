@@ -132,6 +132,7 @@ func ARPScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, su
 		}
 		targets = append(targets, netutil.ExpandCIDR(subnet)...)
 	}
+	targets = resolveGatewaysViaKernel(iface, targets, result)
 	if len(targets) == 0 {
 		close(done)
 		wg.Wait()
@@ -255,6 +256,7 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 			localIPs = append(localIPs, ip)
 		}
 	}
+	localIPs = resolveGatewaysViaKernel(iface, localIPs, result)
 	if len(localIPs) == 0 {
 		close(done)
 		wg.Wait()
@@ -293,6 +295,24 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 	close(done)
 	wg.Wait()
 	return result, nil
+}
+
+// resolveGatewaysViaKernel takes the gateways out of targets and records
+// them in result from the kernel's neighbour table instead (see
+// netutil.IsGateway for why the scanner must not ARP a gateway itself).
+// It returns the targets left to ARP.
+func resolveGatewaysViaKernel(iface *net.Interface, targets []net.IP, result *ARPResult) []net.IP {
+	rest := targets[:0:0]
+	for _, ip := range targets {
+		if !netutil.IsGateway(ip) {
+			rest = append(rest, ip)
+			continue
+		}
+		if mac := netutil.ResolveViaKernel(ip, iface.Name); mac != nil {
+			result.Add(ip, mac)
+		}
+	}
+	return rest
 }
 
 func sendARPRequest(sock *netutil.RawSocket, iface *net.Interface, srcIP net.IP, srcMAC net.HardwareAddr, dstIP net.IP) error {

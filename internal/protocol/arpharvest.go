@@ -189,7 +189,7 @@ func HarvestRemoteMACs(iface *net.Interface, subnets []*net.IPNet, localIP net.I
 
 		send := func(ips []net.IP) {
 			for _, t := range ips {
-				if t.Equal(srcIP) {
+				if t.Equal(srcIP) || netutil.IsGateway(t) {
 					continue
 				}
 				netutil.ARPAcquire()
@@ -277,8 +277,8 @@ func pickFreeIP(sock *netutil.RawSocket, iface *net.Interface, mac net.HardwareA
 
 	var cands []net.IP
 	for i := len(hosts) - 1; i >= 0 && len(cands) < 8; i-- {
-		if last := hosts[i].To4()[3]; last == 1 || last == 254 {
-			continue // skip common gateway addresses
+		if last := hosts[i].To4()[3]; last == 1 || last == 254 || netutil.IsGateway(hosts[i]) {
+			continue // skip gateway addresses
 		}
 		cands = append(cands, hosts[i])
 	}
