@@ -114,7 +114,11 @@ func main() {
 	// point the kernel drops packets belonging to everything else on the box.
 	// Only the scan's own port is exempted; the rest stays tracked.
 	if err := netutil.InstallScanNotrack(protocol.SYNScanSrcPort()); err != nil {
-		log.Printf("SYN scan is not exempt from conntrack (%v); a full port sweep may fill the conntrack table", err)
+		log.Printf("SYN scan is not exempt from conntrack (%v)", err)
+		if limit, why := netutil.ConntrackSafeSYNRate(); limit > 0 && limit < *synRate {
+			log.Printf("Lowering -syn-rate from %d to %d so the sweep cannot fill the conntrack table (%s)", *synRate, limit, why)
+			netutil.SetSYNScanRate(limit)
+		}
 	}
 
 	// Get network interface

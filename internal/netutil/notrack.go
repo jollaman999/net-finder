@@ -3,6 +3,7 @@ package netutil
 import (
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -111,4 +112,39 @@ func portInUse(port int) bool {
 	}
 	ln.Close()
 	return false
+}
+
+// Without the exemption every SYN holds a conntrack entry for the SYN_SENT
+// timeout. ConntrackSafeSYNRate returns the send rate at which those entries
+// stay within a quarter of the table, leaving the rest to the host's own
+// traffic, and the figures it used. It returns 0 when the host has no
+// conntrack table to fill (the module is not loaded).
+func ConntrackSafeSYNRate() (int, string) {
+	max, err := readProcInt(conntrackMaxFile)
+	if err != nil || max <= 0 {
+		return 0, ""
+	}
+	timeout, err := readProcInt(conntrackSynSentFile)
+	if err != nil || timeout <= 0 {
+		timeout = 120
+	}
+	rate := max / 4 / timeout
+	if rate < minSafeSYNRate {
+		rate = minSafeSYNRate
+	}
+	return rate, fmt.Sprintf("nf_conntrack_max %d, SYN_SENT timeout %ds", max, timeout)
+}
+
+const (
+	conntrackMaxFile     = "/proc/sys/net/netfilter/nf_conntrack_max"
+	conntrackSynSentFile = "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_syn_sent"
+	minSafeSYNRate       = 10
+)
+
+func readProcInt(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(b)))
 }
