@@ -1438,12 +1438,16 @@ func sendEmailStartTLS(cfg models.AlertConfig, addr, from, msg string) error {
 	}
 	defer client.Close()
 
-	// Try STARTTLS if server supports it
+	// Try STARTTLS if server supports it. With authentication on, a server
+	// that does not offer it gets nothing: a man in the middle can strip the
+	// STARTTLS line from the greeting to make the session plaintext.
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		tlsCfg := &tls.Config{ServerName: cfg.SmtpHost}
 		if err := client.StartTLS(tlsCfg); err != nil {
 			return fmt.Errorf("STARTTLS failed: %v", err)
 		}
+	} else if cfg.SmtpAuth {
+		return fmt.Errorf("%s does not offer STARTTLS; not sending over plaintext with authentication on", addr)
 	}
 
 	if cfg.SmtpAuth && cfg.SmtpUser != "" && cfg.SmtpPass != "" {
