@@ -1038,6 +1038,12 @@ func (s *Scanner) backgroundResolveNotes(bg <-chan struct{}) {
 		if h.Note != "" {
 			continue
 		}
+		// Gateways are left out of the 1-65535 sweep: 65535 SYNs in a few
+		// seconds land on the router's control plane, where policing (CoPP)
+		// can drop the routing protocols' own packets with them.
+		if ip := net.ParseIP(h.IP); ip != nil && netutil.IsGateway(ip) {
+			continue
+		}
 		if h.IPVersion == 4 {
 			v4ips = append(v4ips, h.IP)
 		} else {
