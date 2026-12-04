@@ -1157,6 +1157,11 @@ func tryHTTP(ip, port string) *webProbeResult {
 		}
 		return nil
 	}
+	// The third redirect opened a connection for a fourth request that is
+	// never sent.
+	if conn != nil {
+		conn.Close()
+	}
 	return nil
 }
 
