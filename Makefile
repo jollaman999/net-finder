@@ -8,7 +8,7 @@ VERSION   := $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 
 .PHONY: all build clean install uninstall run dev deps fmt vet \
-        docker-build docker-push docker-run docker-up docker-down
+        update docker-build docker-push docker-run docker-up docker-down
 
 all: build
 
@@ -34,6 +34,10 @@ dev:
 deps:
 	$(GO) mod download
 	$(GO) mod tidy
+
+update:
+	go get -u ./...
+	go mod tidy
 
 fmt:
 	$(GO) fmt ./...

@@ -30,7 +30,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
 ## Requirements
 
 - Linux
-- Go 1.21+
+- Go 1.27+
 - Root privileges (required for raw packet capture)
 
 No external C libraries are needed. Net Finder uses Linux AF_PACKET raw sockets directly, producing a fully static binary with no runtime dependencies.
@@ -50,6 +50,7 @@ Other targets:
 ```bash
 make clean       # Remove the binary
 make deps        # Download and tidy Go modules
+make update      # Upgrade Go modules to their latest versions
 make fmt         # Format source code
 make vet         # Run go vet
 ```

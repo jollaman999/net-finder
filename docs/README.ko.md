@@ -28,7 +28,7 @@
 ## 요구 사항
 
 - Linux
-- Go 1.21 이상
+- Go 1.27 이상
 - root 권한 (원시 패킷 캡처에 필요)
 
 외부 C 라이브러리가 필요 없습니다. Linux AF_PACKET raw socket을 직접 사용하여 런타임 의존성 없는 완전 정적 바이너리를 생성합니다.
@@ -46,6 +46,7 @@ Makefile에 `CGO_ENABLED=0`이 기본 설정되어 있어, 완전 정적 바이�
 ```bash
 make clean       # 바이너리 삭제
 make deps        # Go 모듈 다운로드 및 정리
+make update      # Go 모듈을 최신 버전으로 업그레이드
 make fmt         # 소스 코드 포맷팅
 make vet         # go vet 실행
 ```
