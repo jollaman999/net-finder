@@ -701,6 +701,12 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	if s.mode() != models.IPModeIPv4 {
 		go s.backgroundNDPMonitor(bg)
 	}
+	// The ARP monitor starts the re-verification loop; with no ARP monitor
+	// (IPv6 only) start it here, or IPv6 hosts, alerts and baselines are never
+	// re-checked and only grow.
+	if s.mode() == models.IPModeIPv6 {
+		go s.reverifyLoop(bg)
+	}
 
 	// Background note resolution (full port scan -> HTTP title)
 	go s.backgroundResolveNotes(bg)
@@ -2043,10 +2049,13 @@ func (s *Scanner) reverifyLoop(bg <-chan struct{}) {
 func (s *Scanner) reverifyHostsAndConflicts() {
 	s.bgScanBegin()
 	defer s.bgScanEnd()
-	if s.localIP != nil {
+	// Each family only in a mode that includes it: the mode can be changed
+	// from the UI while both addresses are known.
+	mode := s.mode()
+	if s.localIP != nil && mode != models.IPModeIPv6 {
 		s.reverifyIPv4()
 	}
-	if s.linkLocalIPv6 != nil {
+	if s.linkLocalIPv6 != nil && mode != models.IPModeIPv4 {
 		s.reverifyIPv6()
 	}
 }
