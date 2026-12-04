@@ -1254,13 +1254,12 @@ func identifyService(response, ip string) string {
 
 // extractTitle pulls <title> from HTML, filtering out useless titles.
 func extractTitle(body, ip string) string {
-	lower := strings.ToLower(body)
-	start := strings.Index(lower, "<title>")
+	start := indexFoldASCII(body, "<title>")
 	if start == -1 {
 		return ""
 	}
 	start += 7
-	end := strings.Index(lower[start:], "</title>")
+	end := indexFoldASCII(body[start:], "</title>")
 	if end == -1 {
 		return ""
 	}
@@ -1370,6 +1369,33 @@ func extractFromServer(headers string) string {
 	return ""
 }
 
+// indexFoldASCII is strings.Index with ASCII letters matched regardless of
+// case. The offset it returns is into s itself: strings.ToLower(s) can change
+// the length of s (an invalid UTF-8 byte becomes a three-byte U+FFFD), so an
+// offset found in the lowered copy can run past the end of s.
+func indexFoldASCII(s, substr string) int {
+	n := len(substr)
+	for i := 0; i+n <= len(s); i++ {
+		j := 0
+		for ; j < n; j++ {
+			a, b := s[i+j], substr[j]
+			if 'A' <= a && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if 'A' <= b && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				break
+			}
+		}
+		if j == n {
+			return i
+		}
+	}
+	return -1
+}
+
 // extractFromJSON identifies a service from a JSON response body.
 func extractFromJSON(body string) string {
 	get := func(key string) string {
@@ -1377,7 +1403,7 @@ func extractFromJSON(body string) string {
 		idx := strings.Index(body, pattern)
 		if idx == -1 {
 			// try case-insensitive
-			idx = strings.Index(strings.ToLower(body), strings.ToLower(pattern))
+			idx = indexFoldASCII(body, pattern)
 			if idx == -1 {
 				return ""
 			}
