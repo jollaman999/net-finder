@@ -2022,6 +2022,24 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 //   - clears ARPAlerts for resolved IPs
 const maxHostMisses = 5
 
+// reverifyInterval is how often known hosts and conflicts are re-probed.
+const reverifyInterval = 30 * time.Second
+
+// reverifyLoop runs reverifyHostsAndConflicts every reverifyInterval until bg
+// closes. A pass that takes longer than the interval delays the next one.
+func (s *Scanner) reverifyLoop(bg <-chan struct{}) {
+	t := time.NewTicker(reverifyInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-bg:
+			return
+		case <-t.C:
+			s.reverifyHostsAndConflicts()
+		}
+	}
+}
+
 func (s *Scanner) reverifyHostsAndConflicts() {
 	s.bgScanBegin()
 	defer s.bgScanEnd()
@@ -2349,19 +2367,18 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 		s.state.Mu.RUnlock()
 	}
 
+	// Re-verify hosts and conflicts every ~30s in a goroutine of its own.
+	// It used to run inline every sixth cycle, and while its ARP probes went
+	// out (10/s, so N hosts took N/10 s) no capture was open: spoofing in that
+	// window went unseen.
+	go s.reverifyLoop(bg)
+
 	var backoff retryBackoff
-	cycle := 0
 	for {
 		select {
 		case <-bg:
 			return
 		default:
-		}
-
-		// Every 6 cycles (~30s), re-verify hosts and conflicts
-		cycle++
-		if cycle%6 == 0 {
-			s.reverifyHostsAndConflicts()
 		}
 
 		alerts, observed, err := protocol.MonitorARP(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
