@@ -1811,6 +1811,20 @@ func sortHostsByIP(hosts []models.HostEntry) {
 }
 
 // lookupVendor resolves a MAC address string to its vendor name
+// vendorsFor looks up the vendor of every MAC in macs. A MAC missing from the
+// local OUI tables makes Lookup ask an online API (up to two 5s requests),
+// so callers do this before taking state.Mu, never while holding it: every
+// API read and the other monitors wait on that lock.
+func (s *Scanner) vendorsFor(macs []string) map[string]string {
+	out := make(map[string]string, len(macs))
+	for _, m := range macs {
+		if _, ok := out[m]; !ok {
+			out[m] = s.lookupVendor(m)
+		}
+	}
+	return out
+}
+
 func (s *Scanner) lookupVendor(macStr string) string {
 	if s.oui != nil {
 		if hw, err := net.ParseMAC(macStr); err == nil {
@@ -2099,6 +2113,14 @@ func (s *Scanner) reverifyIPv4() {
 		return aliveL3[ip]
 	}
 
+	var seenMACs []string
+	for _, set := range currentMACs {
+		for m := range set {
+			seenMACs = append(seenMACs, m)
+		}
+	}
+	vendors := s.vendorsFor(seenMACs)
+
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
 
@@ -2138,9 +2160,7 @@ func (s *Scanner) reverifyIPv4() {
 		for m := range set {
 			curMAC = m
 			if s.oui != nil {
-				if hw, err := net.ParseMAC(m); err == nil {
-					curVendor = s.oui.Lookup(hw)
-				}
+				curVendor = vendors[m]
 			}
 			break
 		}
@@ -2270,6 +2290,11 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 		s.ingestObserved(observed, baseline)
 
 		if len(alerts) > 0 {
+			var alertMACs []string
+			for _, a := range alerts {
+				alertMACs = append(append(alertMACs, a.OldMACs...), a.NewMAC)
+			}
+			vendors := s.vendorsFor(alertMACs)
 			var newARPAlerts []models.ARPSpoofAlert
 			s.state.Mu.Lock()
 			for _, a := range alerts {
@@ -2287,9 +2312,9 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 				if !merged {
 					a.Subnet = s.findSubnet(net.ParseIP(a.IP))
 					for _, m := range a.OldMACs {
-						a.OldVendors = append(a.OldVendors, s.lookupVendor(m))
+						a.OldVendors = append(a.OldVendors, vendors[m])
 					}
-					a.NewVendor = s.lookupVendor(a.NewMAC)
+					a.NewVendor = vendors[a.NewMAC]
 					var conflictMACs []string
 					for _, m := range a.OldMACs {
 						conflictMACs = append(conflictMACs, strings.ToLower(m))
@@ -2492,6 +2517,11 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 		s.ingestObservedV6(observed, baseline)
 
 		if len(alerts) > 0 {
+			var alertMACs []string
+			for _, a := range alerts {
+				alertMACs = append(append(alertMACs, a.OldMACs...), a.NewMAC)
+			}
+			vendors := s.vendorsFor(alertMACs)
 			var newNDPAlerts []models.NDPSpoofAlert
 			s.state.Mu.Lock()
 			for _, a := range alerts {
@@ -2508,9 +2538,9 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 				}
 				if !merged {
 					for _, m := range a.OldMACs {
-						a.OldVendors = append(a.OldVendors, s.lookupVendor(m))
+						a.OldVendors = append(a.OldVendors, vendors[m])
 					}
-					a.NewVendor = s.lookupVendor(a.NewMAC)
+					a.NewVendor = vendors[a.NewMAC]
 					s.state.NDPAlerts = append(s.state.NDPAlerts, a)
 					if !s.emailedNDPKeys[key] {
 						s.emailedNDPKeys[key] = true
