@@ -60,9 +60,15 @@ type Scanner struct {
 	// IP is not asked again until hostnameRetry has passed: every new host
 	// used to re-query all unnamed ones (PTR, NetBIOS, mDNS, TLS, SMTP), which
 	// on a LAN of silent hosts took minutes and held up the ARP monitor.
-	hostnameMiss   map[string]time.Time
-	emailedARPKeys map[string]bool
-	emailedNDPKeys map[string]bool
+	hostnameMiss map[string]time.Time
+	// When a spoofing alert (IP:new MAC) or a conflict resolution was last
+	// mailed, guarded by state.Mu. The same one is mailed again only after
+	// repeatMailWindow: an IP handed to another device (DHCP, a replaced
+	// box) is flagged, re-verified as resolved and flagged again every cycle,
+	// and used to mail both every time.
+	emailedARPKeys      map[string]time.Time
+	emailedNDPKeys      map[string]time.Time
+	emailedResolvedKeys map[string]time.Time
 
 	// Background note scanning progress
 	noteScanTotal   int
@@ -125,12 +131,13 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 			Status: "idle",
 			IPMode: ipMode,
 		},
-		hostnameMap:    make(map[string]string),
-		hostnameMiss:   make(map[string]time.Time),
-		emailedARPKeys: make(map[string]bool),
-		emailedNDPKeys: make(map[string]bool),
-		hostMissCount:  make(map[string]int),
-		subnetIDs:      protocol.NewSubnetIdentityStore(),
+		hostnameMap:         make(map[string]string),
+		hostnameMiss:        make(map[string]time.Time),
+		emailedARPKeys:      make(map[string]time.Time),
+		emailedNDPKeys:      make(map[string]time.Time),
+		emailedResolvedKeys: make(map[string]time.Time),
+		hostMissCount:       make(map[string]int),
+		subnetIDs:           protocol.NewSubnetIdentityStore(),
 	}
 }
 
@@ -488,8 +495,11 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	}()
 	stopped := func() bool { return closed(stop) }
 
-	s.emailedARPKeys = make(map[string]bool)
-	s.emailedNDPKeys = make(map[string]bool)
+	s.state.Mu.Lock()
+	s.emailedARPKeys = make(map[string]time.Time)
+	s.emailedNDPKeys = make(map[string]time.Time)
+	s.emailedResolvedKeys = make(map[string]time.Time)
+	s.state.Mu.Unlock()
 
 	s.state.Mu.Lock()
 	s.state.Status = "running"
@@ -2125,12 +2135,12 @@ func (s *Scanner) reverifyIPv6() {
 			}
 		}
 		if stale {
-			delete(s.emailedNDPKeys, a.IP+":"+a.NewMAC)
 			continue
 		}
 		keptAlerts = append(keptAlerts, a)
 	}
 	s.state.NDPAlerts = keptAlerts
+	pruneMailed(s.emailedNDPKeys, time.Now())
 }
 
 func (s *Scanner) reverifyIPv4() {
@@ -2335,16 +2345,55 @@ func (s *Scanner) reverifyIPv4() {
 			}
 		}
 		if stale {
-			delete(s.emailedARPKeys, a.IP+":"+a.NewMAC)
 			continue
 		}
 		keptAlerts = append(keptAlerts, a)
 	}
 	s.state.ARPAlerts = keptAlerts
 
-	if len(resolved) > 0 && s.alertMgr != nil && len(resolvedEntries) > 0 {
-		go s.alertMgr.SendConflictResolvedAlerts(resolvedEntries)
+	now := time.Now()
+	pruneMailed(s.emailedARPKeys, now)
+	pruneMailed(s.emailedResolvedKeys, now)
+	var mailResolved []models.ConflictResolvedEntry
+	for _, e := range resolvedEntries {
+		if mailDue(s.emailedResolvedKeys, resolvedMailKey(e), now) {
+			mailResolved = append(mailResolved, e)
+		}
 	}
+	if len(resolved) > 0 && s.alertMgr != nil && len(mailResolved) > 0 {
+		go s.alertMgr.SendConflictResolvedAlerts(mailResolved)
+	}
+}
+
+// repeatMailWindow is how long the same alert is not mailed again.
+const repeatMailWindow = 24 * time.Hour
+
+// mailDue reports whether the alert under key is to be mailed now, and
+// records it as mailed if so.
+func mailDue(mailed map[string]time.Time, key string, now time.Time) bool {
+	if t, ok := mailed[key]; ok && now.Sub(t) < repeatMailWindow {
+		return false
+	}
+	mailed[key] = now
+	return true
+}
+
+// pruneMailed forgets alerts mailed longer ago than repeatMailWindow.
+func pruneMailed(mailed map[string]time.Time, now time.Time) {
+	for k, t := range mailed {
+		if now.Sub(t) >= repeatMailWindow {
+			delete(mailed, k)
+		}
+	}
+}
+
+func resolvedMailKey(e models.ConflictResolvedEntry) string {
+	prev := make([]string, len(e.PrevMACs))
+	for i, m := range e.PrevMACs {
+		prev[i] = strings.ToLower(m)
+	}
+	sort.Strings(prev)
+	return e.IP + "|" + strings.Join(prev, ",") + ">" + strings.ToLower(e.CurrentMAC)
 }
 
 // backgroundARPMonitor continuously monitors ARP traffic for spoofing
@@ -2462,8 +2511,7 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 							classifyConflicts(s.state.Conflicts)
 						}
 					}
-					if !s.emailedARPKeys[key] {
-						s.emailedARPKeys[key] = true
+					if mailDue(s.emailedARPKeys, key, time.Now()) {
 						newARPAlerts = append(newARPAlerts, a)
 					}
 				}
@@ -2659,8 +2707,7 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 					}
 					a.NewVendor = vendors[a.NewMAC]
 					s.state.NDPAlerts = append(s.state.NDPAlerts, a)
-					if !s.emailedNDPKeys[key] {
-						s.emailedNDPKeys[key] = true
+					if mailDue(s.emailedNDPKeys, key, time.Now()) {
 						newNDPAlerts = append(newNDPAlerts, a)
 					}
 				}
