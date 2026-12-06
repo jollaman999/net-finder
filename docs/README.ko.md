@@ -13,7 +13,7 @@
 - **IP 충돌 감지** - 같은 IP를 사용하는 여러 MAC 주소를 식별하고(IPv4/IPv6 모두) 분류합니다: 실제 충돌은 표시하고, 체계적인 VIP / NIC 본딩 / SDN 패턴(여러 IP에 걸친 동일 MAC, 반복되는 벤더 쌍, OpenStack 오버레이, 전부 로컬 관리 MAC)은 *VIP/본딩 추정*으로 라벨링하여 알림에서 제외합니다
 - **DHCP/DHCPv6 서버 탐지** - 네트워크의 DHCP 및 DHCPv6 서버를 발견하고 제공 IP, 서브넷 마스크, 라우터, DNS 서버 정보를 표시합니다
 - **호스트명 해석** - DNS PTR, NetBIOS, mDNS, TLS 인증서, SMTP 배너, 수동 LLDP/CDP 교차 참조를 통해 호스트명을 해석합니다. IPv6 전용 모드에서는 내부 ARP를 사용하여 MAC 주소 매칭으로 호스트명을 공유합니다
-- **서비스 탐지** - 초기 스캔 후 백그라운드에서 게이트웨이를 뺀 모든 호스트의 TCP 포트 65535개를 IPv4·IPv6 모두 SYN 스캔합니다. raw 소켓으로 보내고 응답은 AF_PACKET 에서 읽어 포트마다 연결 타임아웃을 기다리지 않습니다. 열린 포트는 HTTP/HTTPS(HTML title, `X-*-Version`/`Server` 헤더, JSON API 응답으로 식별, 리다이렉트 최대 3홉 추적) 및 주요 데이터베이스(MySQL/MariaDB, PostgreSQL, Redis, MongoDB, Memcached, MSSQL, Oracle)를 프로빙합니다. 결과는 실시간 진행 상태와 함께 점진적으로 표시됩니다
+- **서비스 탐지** - 초기 스캔 후 백그라운드에서 게이트웨이를 뺀 모든 호스트의 TCP 포트 65535개를 IPv4·IPv6 모두 SYN 스캔합니다. raw 소켓으로 보내고 응답은 AF_PACKET 에서 읽어 포트마다 연결 타임아웃을 기다리지 않습니다. 열린 포트는 HTTP/HTTPS(HTML title, `X-*-Version`/`Server` 헤더, JSON API 응답으로 식별, 리다이렉트 최대 3홉 추적) 및 주요 데이터베이스(MySQL/MariaDB, PostgreSQL, Redis, MongoDB, Memcached, MSSQL, Oracle)를 프로빙합니다. 초기 스캔 뒤에 나타난 호스트(수동 ARP/NDP, 새로 보인 서브넷의 스윕)도 나타나고 몇 초 뒤 같은 방식으로 스캔합니다. 결과는 실시간 진행 상태와 함께 점진적으로 표시됩니다
 - **OUI 벤더 조회** - IEEE OUI 데이터베이스를 사용하여 MAC 주소를 하드웨어 벤더에 매핑합니다
 - **네트워크 프로토콜 리스너**
   - **HSRP** (Hot Standby Router Protocol) - Cisco HSRP v1/v2 광고 감지
@@ -190,7 +190,7 @@ sudo ./net-finder -auto=false
    - 스푸핑 가능성을 나타내는 ARP 트래픽 이상 (IPv4)
    - 스푸핑 가능성을 나타내는 NDP 트래픽 이상 (IPv6)
    - 새로 나타난 서브넷과 호스트를 자동으로 편입 (속도 제한)
-4. **백그라운드 서비스 스캔** - 각 호스트를 2단계 TCP 포트 스캔(자주 쓰는 포트 먼저, 이후 나머지 훑기)으로 지연 기반 적응형 속도로 스캔하고, 열린 포트에 HTTP/HTTPS 및 데이터베이스 서비스를 프로빙합니다. IPv4 호스트를 먼저 스캔한 후 IPv6를 진행합니다. 결과는 웹 UI에 점진적으로 업데이트됩니다
+4. **백그라운드 서비스 스캔** - 각 호스트의 TCP 포트 65535개를 SYN 스캔하고, 열린 포트에 HTTP/HTTPS 및 데이터베이스 서비스를 프로빙합니다. IPv4 호스트를 먼저 스캔한 후 IPv6를 진행합니다. 나중에 발견된 호스트는 나타나는 대로 더해집니다. 결과는 웹 UI에 점진적으로 업데이트됩니다. 인터페이스에 그 주소 체계의 주소가 없으면 그 주소 체계는 지연 기반 적응형 connect 스캔으로 대신합니다. 같은 포트를 훑지만 포트마다 응답을 기다려야 합니다
 
 패킷 캡처는 Linux `AF_PACKET` raw socket과 커널 수준 BPF 필터를 사용하여 libpcap 없이 동작합니다. 패킷 파싱은 `gopacket/layers` (순수 Go)로 처리합니다.
 

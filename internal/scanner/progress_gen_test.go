@@ -81,7 +81,7 @@ func TestOldNoteScanLeavesNewCountersAlone(t *testing.T) {
 	close(bg)
 	finished := make(chan struct{})
 	go func() {
-		s.backgroundResolveNotes(1, bg) // the stopped generation
+		s.resolveNotes(1, bg, nil, []string{"2001:db8::1"}) // the stopped generation, mid-scan
 		close(finished)
 	}()
 	select {

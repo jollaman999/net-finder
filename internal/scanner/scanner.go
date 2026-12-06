@@ -91,6 +91,10 @@ type Scanner struct {
 	noteScanRunning bool
 	noteScanGen     uint64
 	noteScanMu      sync.RWMutex
+	// Hosts added after the scan phase, waiting for the note scan of
+	// noteScanGen; noteQueueSig is nil while no note scan takes them.
+	noteQueue    []models.HostEntry
+	noteQueueSig chan struct{}
 
 	// Count of in-flight background scan tasks (passive-discovery sweeps and
 	// periodic host/conflict reverification) surfaced in the UI status.
@@ -183,6 +187,8 @@ func (s *Scanner) Start() {
 	s.noteScanTotal, s.noteScanDone = 0, 0
 	s.noteScanRunning = false
 	s.noteScanGen = s.gen
+	s.noteQueue = nil
+	s.noteQueueSig = nil
 	s.noteScanMu.Unlock()
 	go s.run(s.gen, s.stopCh, s.bgStopCh)
 }
@@ -1089,14 +1095,108 @@ func (s *Scanner) resolveHostnames() {
 }
 
 // backgroundResolveNotes runs a full port scan + HTTP title probe in background
-// for generation gen. Its counters and notes are written only while gen is
-// still the note scan's generation.
+// for generation gen: first on every host known when the scan phase ended,
+// then on each host added after that (passive ARP/NDP, the sweep of a newly
+// seen subnet, re-verification), as addHosts queues them. Its counters and
+// notes are written only while gen is still the note scan's generation.
 // Results are applied incrementally as they are discovered.
 func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
+	// Open the queue before taking the host snapshot, so a host added in
+	// between is queued rather than missed; scanned drops the repeat.
+	sig := make(chan struct{}, 1)
+	s.noteScanMu.Lock()
+	if s.noteScanGen != gen {
+		s.noteScanMu.Unlock()
+		return
+	}
+	s.noteQueue = nil
+	s.noteQueueSig = sig
+	s.noteScanMu.Unlock()
+	defer func() {
+		s.noteScanMu.Lock()
+		if s.noteScanGen == gen {
+			s.noteQueue = nil
+			s.noteQueueSig = nil
+		}
+		s.noteScanMu.Unlock()
+	}()
+
 	s.state.Mu.RLock()
-	var v4ips, v6ips []string
-	for _, h := range s.state.Hosts {
-		if h.Note != "" {
+	hosts := append([]models.HostEntry(nil), s.state.Hosts...)
+	s.state.Mu.RUnlock()
+
+	bgStopped := func() bool {
+		select {
+		case <-bg:
+			return true
+		default:
+			return false
+		}
+	}
+
+	scanned := make(map[string]bool)
+	v4ips, v6ips := s.noteTargets(hosts, scanned)
+	s.resolveNotes(gen, bg, v4ips, v6ips)
+
+	for {
+		select {
+		case <-bg:
+			return
+		case <-sig:
+		}
+		// Hosts tend to turn up in bursts (a new subnet's sweep, a device
+		// coming up on several addresses): gather them for a moment so one
+		// SYN scan covers the lot.
+		select {
+		case <-bg:
+			return
+		case <-time.After(noteQueueDelay):
+		}
+		s.noteScanMu.Lock()
+		if s.noteScanGen != gen {
+			s.noteScanMu.Unlock()
+			return
+		}
+		queued := s.noteQueue
+		s.noteQueue = nil
+		s.noteScanMu.Unlock()
+		if bgStopped() {
+			return
+		}
+		v4ips, v6ips = s.noteTargets(queued, scanned)
+		s.resolveNotes(gen, bg, v4ips, v6ips)
+	}
+}
+
+// noteQueueDelay is how long the note scan waits after a host is queued
+// before scanning, to take the hosts that arrive with it in the same pass.
+var noteQueueDelay = 5 * time.Second
+
+// queueNoteScan hands hosts that were just added to the running note scan.
+// It does nothing before the scan phase has ended (the note scan then takes
+// them from its snapshot) or after Stop. Callers hold state.Mu, so the lock
+// order state.Mu, then noteScanMu, is kept.
+func (s *Scanner) queueNoteScan(hosts []models.HostEntry) {
+	if len(hosts) == 0 {
+		return
+	}
+	s.noteScanMu.Lock()
+	defer s.noteScanMu.Unlock()
+	if s.noteQueueSig == nil {
+		return
+	}
+	s.noteQueue = append(s.noteQueue, hosts...)
+	select {
+	case s.noteQueueSig <- struct{}{}:
+	default:
+	}
+}
+
+// noteTargets picks the hosts of hosts still to be service-scanned, split by
+// IP version, and marks them in scanned.
+func (s *Scanner) noteTargets(hosts []models.HostEntry, scanned map[string]bool) (v4ips, v6ips []string) {
+	for _, h := range hosts {
+		if h.Note != "" || scanned[h.IP] {
 			continue
 		}
 		// Gateways are left out of the 1-65535 sweep: 65535 SYNs in a few
@@ -1105,14 +1205,19 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 		if ip := net.ParseIP(h.IP); ip != nil && netutil.IsGateway(ip) {
 			continue
 		}
+		scanned[h.IP] = true
 		if h.IPVersion == 4 {
 			v4ips = append(v4ips, h.IP)
 		} else {
 			v6ips = append(v6ips, h.IP)
 		}
 	}
-	s.state.Mu.RUnlock()
+	return v4ips, v6ips
+}
 
+// resolveNotes service-scans one set of hosts for generation gen, adding
+// them to the note scan's counters.
+func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []string) {
 	totalIPs := len(v4ips) + len(v6ips)
 	if totalIPs == 0 {
 		return
@@ -1120,8 +1225,7 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 
 	s.noteScanMu.Lock()
 	if s.noteScanGen == gen {
-		s.noteScanTotal = totalIPs
-		s.noteScanDone = 0
+		s.noteScanTotal += totalIPs
 		s.noteScanRunning = true
 	}
 	s.noteScanMu.Unlock()
@@ -1822,6 +1926,7 @@ func (s *Scanner) addHosts(hosts []models.HostEntry) []models.HostEntry {
 	}
 	if len(added) > 0 {
 		sortHostsByIP(s.state.Hosts)
+		s.queueNoteScan(added)
 	}
 	return added
 }
