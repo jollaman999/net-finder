@@ -58,6 +58,10 @@ var scanZone string
 // SetScanZone records the scanning interface's name for link-local IPv6 dialling.
 func SetScanZone(iface string) { scanZone = iface }
 
+// firstContact runs before the first packet a lookup sends to the host
+// itself, so the kernel's ARP request for it stays within -arp-rate.
+var firstContact = func(ip string) { netutil.PaceKernelARP(net.ParseIP(ip), scanZone) }
+
 // dialTarget builds the address to dial for a scanned host. A link-local IPv6
 // address needs its interface appended ("fe80::1%eth0"); connecting without one
 // fails with EINVAL, so the SYN scan would find open ports that nothing could
@@ -107,6 +111,8 @@ func ResolveHostnames(ips []string) []models.HostnameEntry {
 
 				hostname = resolveDNSPTR(resolver, ip)
 				if hostname == "" {
+					// NetBIOS is the first packet to the host itself.
+					firstContact(ip)
 					hostname = resolveNetBIOS(ip)
 				}
 				if hostname == "" {
