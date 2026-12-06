@@ -376,7 +376,6 @@ tr.subnet-header:hover { background: var(--primary-light); }
   align-items: center;
   justify-content: center;
 }
-.modal.modal-wide { max-width: 900px; }
 .auth-overlay { z-index: 300; background: var(--bg); }
 .auth-overlay .modal { max-width: 380px; }
 .auth-hint { font-size: 12px; color: var(--text-secondary); margin: 0 0 12px; line-height: 1.5; word-break: break-word; }
@@ -384,6 +383,26 @@ tr.subnet-header:hover { background: var(--primary-light); }
 .cmp-section h4 { margin: 0 0 6px; font-size: 14px; }
 .cmp-section table { width: 100%; font-size: 12px; }
 .cmp-summary { margin-bottom: 12px; font-size: 13px; color: var(--text-secondary); }
+.cmp-file { font-weight: 600; color: var(--text); }
+.data-page .settings-section { max-width: 900px; }
+.data-csv { margin-top: 16px; max-width: 520px; }
+.data-row { display: flex; gap: 8px; align-items: center; }
+.data-row .form-input { flex: 1; }
+.data-row .btn { white-space: nowrap; }
+.drop-zone {
+  border: 2px dashed var(--border);
+  border-radius: 6px;
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.drop-zone:hover, .drop-zone:focus { outline: none; border-color: var(--primary); color: var(--text); }
+.drop-zone.drag { border-color: var(--primary); background: var(--primary-light); color: var(--primary); }
+#compareBody:not(:empty) { margin-top: 16px; }
 .modal {
   background: var(--surface);
   border-radius: 8px;
@@ -613,11 +632,7 @@ tr.subnet-header:hover { background: var(--primary-light); }
       <option value="ipv6">IPv6</option>
     </select>
     <button class="btn btn-warning" id="btnSettings" onclick="openSettings('general')" data-i18n="btn_settings">Settings</button>
-    <button class="btn" onclick="exportJSON()" data-i18n="btn_export_json">Export JSON</button>
-    <button class="btn" onclick="exportCSV()" data-i18n="btn_export_csv">Export CSV</button>
-    <button class="btn" onclick="document.getElementById('compareFile').click()" data-i18n="btn_compare">Compare</button>
-    <input type="file" id="compareFile" accept=".json,application/json" style="display:none" onchange="compareWithFile(this)">
-    <button class="btn" id="btnAccount" onclick="openSettings('account')" style="display:none" title="Account"></button>
+    <button class="btn" id="btnData" onclick="openDataPage()" data-i18n="btn_data">Export / Compare</button>
     <button class="btn" id="btnLogout" onclick="logout()" style="display:none" data-i18n="btn_logout">Log out</button>
     <select id="langSelect" class="lang-select" onchange="setLanguage(this.value)">
       <option value="en">EN</option>
@@ -892,17 +907,6 @@ tr.subnet-header:hover { background: var(--primary-light); }
   </div>
 </div>
 
-<!-- Compare Modal -->
-<div class="modal-overlay" id="compareModal" style="display:none">
-  <div class="modal modal-wide">
-    <div class="modal-header">
-      <h3 data-i18n="cmp_title">Compare with an export</h3>
-      <button onclick="closeCompareModal()">&times;</button>
-    </div>
-    <div class="modal-body" id="compareBody"></div>
-  </div>
-</div>
-
 <!-- Login / first setup -->
 <div class="modal-overlay auth-overlay" id="authOverlay" style="display:none">
   <div class="modal">
@@ -1160,6 +1164,57 @@ tr.subnet-header:hover { background: var(--primary-light); }
   </div>
 </div>
 
+<!-- Export / compare view: replaces the dashboard while the URL hash is #data -->
+<div class="container" id="dataView" style="display:none">
+  <div class="settings-head">
+    <button class="btn" onclick="closeSettings()" data-i18n="set_back">&larr; Dashboard</button>
+    <h2 data-i18n="data_title">Export / Compare</h2>
+  </div>
+
+  <div class="tab-content data-page">
+    <div class="settings-section">
+      <h3 data-i18n="data_export_title">Export</h3>
+      <p data-i18n="data_json_desc">JSON saves every list in one file. Compare below reads such a file back.</p>
+      <div class="settings-actions"><button class="btn btn-primary" id="btnExportJSON" onclick="exportJSON()" data-i18n="data_json_btn">Export JSON</button></div>
+      <div class="form-group data-csv">
+        <label class="form-label" for="csvList" data-i18n="data_csv_label">CSV: choose a list</label>
+        <div class="data-row">
+          <select class="form-input" id="csvList">
+            <option value="hosts" data-i18n="tab_hosts">Hosts</option>
+            <option value="conflicts" data-i18n="tab_conflicts">IP Conflicts</option>
+            <option value="dhcp" data-i18n="tab_dhcp">DHCP Servers</option>
+            <option value="dhcpv6" data-i18n="h_dhcpv6_servers">DHCPv6 Servers</option>
+            <option value="hsrp">HSRP</option>
+            <option value="vrrp">VRRP</option>
+            <option value="lldp" data-i18n="h_lldp">LLDP Neighbors</option>
+            <option value="cdp" data-i18n="h_cdp">CDP Neighbors</option>
+            <option value="arp" data-i18n="h_arp_alerts">ARP Spoofing Alerts</option>
+            <option value="dns" data-i18n="h_dns_alerts">DNS Spoofing Alerts</option>
+            <option value="ndp" data-i18n="h_ndp_alerts">NDP Spoofing Alerts</option>
+          </select>
+          <button class="btn btn-primary" id="btnExportCSV" onclick="exportCSV()" data-i18n="data_csv_btn">Export CSV</button>
+        </div>
+        <div class="field-hint" data-i18n="data_csv_hint">Hosts and IP conflicts follow the dashboard's IPv4/IPv6 view, subnet checkboxes and search box. The other lists are exported in full.</div>
+        <div id="csvMsg"></div>
+      </div>
+    </div>
+
+    <div class="settings-section">
+      <h3 data-i18n="data_cmp_title">Compare</h3>
+      <p data-i18n="data_cmp_desc">Lists what changed between an exported JSON file and now.</p>
+      <div class="drop-zone" id="compareDrop" role="button" tabindex="0"
+           onclick="document.getElementById('compareFile').click()"
+           onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.click(); }"
+           ondragenter="compareDrag(event, true)" ondragover="compareDrag(event, true)" ondragleave="compareDrag(event, false)" ondrop="compareDrop(event)">
+        <span data-i18n="data_drop">Drag an exported JSON file here, or click to choose one</span>
+      </div>
+      <input type="file" id="compareFile" accept=".json,application/json" style="display:none" onchange="compareWithFile(this.files && this.files[0]); this.value = ''">
+      <div id="compareMsg"></div>
+      <div id="compareBody"></div>
+    </div>
+  </div>
+</div>
+
 <!-- Restart in progress -->
 <div class="modal-overlay auth-overlay" id="restartOverlay" style="display:none">
   <div class="modal">
@@ -1176,9 +1231,18 @@ const i18n = {
     btn_scan: 'Start Scan',
     btn_stop: 'Stop Scan',
     dark_mode: 'Dark',
-    btn_export_json: 'Export JSON',
-    btn_export_csv: 'Export CSV',
-    btn_compare: 'Compare',
+    btn_data: 'Export / Compare',
+    data_title: 'Export / Compare',
+    data_export_title: 'Export',
+    data_json_desc: 'JSON saves every list (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) in one file. Compare below reads such a file back.',
+    data_json_btn: 'Export JSON',
+    data_csv_label: 'CSV: choose a list',
+    data_csv_btn: 'Export CSV',
+    data_csv_hint: 'Hosts and IP conflicts follow the dashboard\'s IPv4/IPv6 view, subnet checkboxes and search box. The other lists are exported in full.',
+    data_cmp_title: 'Compare',
+    data_cmp_desc: 'Lists what changed between an exported JSON file and now: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts.',
+    data_drop: 'Drag an exported JSON file here, or click to choose one',
+    cmp_file: 'Base file: {0}',
     btn_logout: 'Log out',
     auth_login_title: 'Log in',
     auth_username: 'Username',
@@ -1197,7 +1261,6 @@ const i18n = {
     auth_rate_limited: 'Too many failed attempts. Try again in {0} seconds.',
     auth_account_saved: 'Account saved. Other sessions were logged out.',
     auth_error: 'Request failed: {0}',
-    cmp_title: 'Compare with an export',
     cmp_bad_file: 'This is not a Net Finder JSON export.',
     cmp_base: 'Export of {0}',
     cmp_now: 'now',
@@ -1214,7 +1277,7 @@ const i18n = {
     cmp_field_hostname: 'Hostname',
     cmp_field_vendor: 'Vendor',
     cmp_field_note: 'Service',
-    csv_nothing: 'Nothing to export on this tab.',
+    csv_nothing: 'This list is empty.',
     status_idle: 'Idle',
     status_running: 'Scanning',
     status_done: 'Done',
@@ -1355,7 +1418,7 @@ const i18n = {
     https_key_pem: 'Private key (PEM)',
     https_key_pem_hint: 'PKCS#8, PKCS#1 or EC. An encrypted key needs its passphrase below.',
     https_key_pass: 'Key passphrase (optional)',
-    https_key_pass_hint: 'Only for an encrypted key (PKCS#8 with PBES2, or the old Proc-Type: 4,ENCRYPTED form). It decrypts the key once and is not stored; the key is saved unencrypted with mode 0600.',
+    https_key_pass_hint: 'Only for an encrypted key (PKCS#8 with PBES2, or the old Proc-Type: 4,ENCRYPTED form). It is used only to decrypt the key and is not stored; the key is saved encrypted with a key tied to this machine (key.enc).',
     https_from_file: 'Load from file...',
     https_file_too_big: 'The file is larger than 64 KB, which is too big for a certificate or key.',
     https_install_btn: 'Replace certificate',
@@ -1491,9 +1554,18 @@ const i18n = {
     btn_scan: '스캔 시작',
     btn_stop: '스캔 중지',
     dark_mode: '다크모드',
-    btn_export_json: 'JSON 내보내기',
-    btn_export_csv: 'CSV 내보내기',
-    btn_compare: '비교',
+    btn_data: '내보내기/비교',
+    data_title: '내보내기/비교',
+    data_export_title: '내보내기',
+    data_json_desc: 'JSON 은 모든 목록(호스트, 충돌, DHCP, HSRP/VRRP, LLDP/CDP, 보안 알림)을 파일 하나로 저장합니다. 아래 비교는 이 파일을 다시 읽습니다.',
+    data_json_btn: 'JSON 내보내기',
+    data_csv_label: 'CSV: 목록 고르기',
+    data_csv_btn: 'CSV 내보내기',
+    data_csv_hint: '호스트와 IP 충돌은 대시보드의 IPv4/IPv6 보기, 서브넷 선택, 검색어를 따릅니다. 나머지 목록은 전부 내보냅니다.',
+    data_cmp_title: '비교',
+    data_cmp_desc: '내보낸 JSON 파일과 지금 사이에 달라진 것을 보여 줍니다: 새로 생긴 호스트, 사라진 호스트, 같은 IP 의 MAC 변경, 호스트명·제조사·서비스 변경, IP 충돌 발생·해소.',
+    data_drop: '내보낸 JSON 파일을 여기로 끌어다 놓거나 눌러서 고르세요',
+    cmp_file: '기준 파일: {0}',
     btn_logout: '로그아웃',
     auth_login_title: '로그인',
     auth_username: '아이디',
@@ -1512,7 +1584,6 @@ const i18n = {
     auth_rate_limited: '실패가 너무 많습니다. {0}초 뒤에 다시 시도하세요.',
     auth_account_saved: '계정을 저장했습니다. 다른 세션은 로그아웃됐습니다.',
     auth_error: '요청 실패: {0}',
-    cmp_title: '내보낸 결과와 비교',
     cmp_bad_file: 'Net Finder 에서 내보낸 JSON 파일이 아닙니다.',
     cmp_base: '{0} 내보낸 결과',
     cmp_now: '지금',
@@ -1529,7 +1600,7 @@ const i18n = {
     cmp_field_hostname: '호스트명',
     cmp_field_vendor: '제조사',
     cmp_field_note: '서비스',
-    csv_nothing: '이 탭에는 내보낼 내용이 없습니다.',
+    csv_nothing: '이 목록은 비어 있습니다.',
     status_idle: '대기',
     status_running: '스캔 중',
     status_done: '완료',
@@ -1670,7 +1741,7 @@ const i18n = {
     https_key_pem: '개인 키 (PEM)',
     https_key_pem_hint: 'PKCS#8, PKCS#1, EC 형식. 암호 걸린 키는 아래에 키 비밀번호가 필요합니다.',
     https_key_pass: '키 비밀번호 (선택)',
-    https_key_pass_hint: '암호 걸린 키(PBES2 로 암호화한 PKCS#8, 또는 옛 Proc-Type: 4,ENCRYPTED 형식)일 때만 넣습니다. 키를 한 번 푸는 데만 쓰고 저장하지 않으며, 키는 암호 없이 0600 권한으로 저장됩니다.',
+    https_key_pass_hint: '암호 걸린 키(PBES2 로 암호화한 PKCS#8, 또는 옛 Proc-Type: 4,ENCRYPTED 형식)일 때만 넣습니다. 키를 푸는 데만 쓰고 저장하지 않으며, 키는 이 장비에 묶인 키로 암호화해 저장합니다 (key.enc).',
     https_from_file: '파일에서 읽기...',
     https_file_too_big: '파일이 64 KB 보다 커서 인증서나 키로 보기 어렵습니다.',
     https_install_btn: '인증서 교체',
@@ -1806,9 +1877,18 @@ const i18n = {
     btn_scan: 'スキャン開始',
     btn_stop: 'スキャン停止',
     dark_mode: 'ダーク',
-    btn_export_json: 'JSONエクスポート',
-    btn_export_csv: 'CSVエクスポート',
-    btn_compare: '比較',
+    btn_data: 'エクスポート/比較',
+    data_title: 'エクスポート/比較',
+    data_export_title: 'エクスポート',
+    data_json_desc: 'JSON はすべての一覧(ホスト、競合、DHCP、HSRP/VRRP、LLDP/CDP、セキュリティアラート)を1つのファイルに保存します。下の比較はこのファイルを読み込みます。',
+    data_json_btn: 'JSONエクスポート',
+    data_csv_label: 'CSV: 一覧を選択',
+    data_csv_btn: 'CSVエクスポート',
+    data_csv_hint: 'ホストと IP 競合はダッシュボードの IPv4/IPv6 表示、サブネットのチェック、検索語に従います。その他の一覧はすべてエクスポートします。',
+    data_cmp_title: '比較',
+    data_cmp_desc: 'エクスポートした JSON ファイルと現在の差分を表示します: 新しいホスト、消えたホスト、同じ IP の MAC 変更、ホスト名・ベンダー・サービスの変更、IP 競合の発生と解消。',
+    data_drop: 'エクスポートした JSON ファイルをここにドラッグするか、クリックして選択してください',
+    cmp_file: '基準ファイル: {0}',
     btn_logout: 'ログアウト',
     auth_login_title: 'ログイン',
     auth_username: 'ユーザー名',
@@ -1827,7 +1907,6 @@ const i18n = {
     auth_rate_limited: '失敗が多すぎます。{0} 秒後にもう一度お試しください。',
     auth_account_saved: 'アカウントを保存しました。他のセッションはログアウトされました。',
     auth_error: 'リクエストに失敗しました: {0}',
-    cmp_title: 'エクスポートと比較',
     cmp_bad_file: 'Net Finder の JSON エクスポートではありません。',
     cmp_base: '{0} のエクスポート',
     cmp_now: '現在',
@@ -1844,7 +1923,7 @@ const i18n = {
     cmp_field_hostname: 'ホスト名',
     cmp_field_vendor: 'ベンダー',
     cmp_field_note: 'サービス',
-    csv_nothing: 'このタブにはエクスポートする内容がありません。',
+    csv_nothing: 'この一覧は空です。',
     status_idle: '待機中',
     status_running: 'スキャン中',
     status_done: '完了',
@@ -1985,7 +2064,7 @@ const i18n = {
     https_key_pem: '秘密鍵 (PEM)',
     https_key_pem_hint: 'PKCS#8、PKCS#1、EC 形式。暗号化された鍵には下のパスフレーズが必要です。',
     https_key_pass: '鍵のパスフレーズ (任意)',
-    https_key_pass_hint: '暗号化された鍵 (PBES2 の PKCS#8、または旧 Proc-Type: 4,ENCRYPTED 形式) の場合のみ。鍵の復号に一度だけ使い、保存しません。鍵は暗号化なしで権限 0600 で保存されます。',
+    https_key_pass_hint: '暗号化された鍵 (PBES2 の PKCS#8、または旧 Proc-Type: 4,ENCRYPTED 形式) の場合のみ。鍵の復号にだけ使い、保存しません。鍵はこの機器に結び付いた鍵で暗号化して保存します (key.enc)。',
     https_from_file: 'ファイルから読み込む...',
     https_file_too_big: 'ファイルが 64 KB を超えており、証明書や鍵としては大きすぎます。',
     https_install_btn: '証明書を置き換える',
@@ -2121,9 +2200,18 @@ const i18n = {
     btn_scan: '开始扫描',
     btn_stop: '停止扫描',
     dark_mode: '暗色',
-    btn_export_json: '导出 JSON',
-    btn_export_csv: '导出 CSV',
-    btn_compare: '对比',
+    btn_data: '导出/对比',
+    data_title: '导出/对比',
+    data_export_title: '导出',
+    data_json_desc: 'JSON 将所有列表(主机、冲突、DHCP、HSRP/VRRP、LLDP/CDP、安全告警)保存到一个文件中。下方的对比会读取这种文件。',
+    data_json_btn: '导出 JSON',
+    data_csv_label: 'CSV: 选择列表',
+    data_csv_btn: '导出 CSV',
+    data_csv_hint: '主机和 IP 冲突遵循仪表盘的 IPv4/IPv6 视图、子网勾选和搜索词。其他列表全部导出。',
+    data_cmp_title: '对比',
+    data_cmp_desc: '显示导出的 JSON 文件与当前之间的变化: 新增主机、消失的主机、同一 IP 的 MAC 变更、主机名/厂商/服务变更, 以及新的和已解决的 IP 冲突。',
+    data_drop: '将导出的 JSON 文件拖到这里, 或点击选择文件',
+    cmp_file: '基准文件: {0}',
     btn_logout: '退出登录',
     auth_login_title: '登录',
     auth_username: '用户名',
@@ -2142,7 +2230,6 @@ const i18n = {
     auth_rate_limited: '失败次数过多，请在 {0} 秒后重试。',
     auth_account_saved: '账户已保存，其他会话已退出登录。',
     auth_error: '请求失败：{0}',
-    cmp_title: '与导出结果对比',
     cmp_bad_file: '这不是 Net Finder 导出的 JSON 文件。',
     cmp_base: '{0} 的导出',
     cmp_now: '当前',
@@ -2159,7 +2246,7 @@ const i18n = {
     cmp_field_hostname: '主机名',
     cmp_field_vendor: '厂商',
     cmp_field_note: '服务',
-    csv_nothing: '此标签页没有可导出的内容。',
+    csv_nothing: '此列表为空。',
     status_idle: '空闲',
     status_running: '扫描中',
     status_done: '完成',
@@ -2300,7 +2387,7 @@ const i18n = {
     https_key_pem: '私钥 (PEM)',
     https_key_pem_hint: 'PKCS#8、PKCS#1 或 EC 格式。加密的私钥需要在下面填写其口令。',
     https_key_pass: '私钥口令 (可选)',
-    https_key_pass_hint: '仅用于加密的私钥 (PBES2 加密的 PKCS#8，或旧的 Proc-Type: 4,ENCRYPTED 格式)。只用于解密一次，不会保存；私钥以不加密的形式按 0600 权限保存。',
+    https_key_pass_hint: '仅用于加密的私钥 (PBES2 加密的 PKCS#8，或旧的 Proc-Type: 4,ENCRYPTED 格式)。只用于解密私钥，不会保存；私钥用与本机绑定的密钥加密后保存 (key.enc)。',
     https_from_file: '从文件读取...',
     https_file_too_big: '文件超过 64 KB，作为证书或私钥太大。',
     https_install_btn: '替换证书',
@@ -2467,6 +2554,7 @@ function applyLanguage() {
   if (settingsState) renderRestartCard();
   if (settingsTabOpen === 'logs') renderLogs();
   if (settingsTabOpen === 'https') { renderCertificate(); renderHTTPSRunning(); }
+  if (compareResult) renderCompare();
   // Re-render dynamic content
   if (rawHosts.length > 0 || rawConflicts.length > 0) {
     renderSubnetFilter('hosts', knownSubnets.hosts);
@@ -2492,7 +2580,6 @@ function initLanguage() {
 }
 
 // -- State --
-let currentTab = 'hosts';
 let pollTimer = null;
 let displayMode = 'ipv4';
 
@@ -2557,7 +2644,6 @@ function toggleTheme() {
 
 // -- Tabs --
 function switchTab(tab) {
-  currentTab = tab;
   document.querySelectorAll('#tabBar .tab').forEach(t => t.classList.remove('active'));
   document.querySelector(`#tabBar .tab[data-tab="${tab}"]`).classList.add('active');
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -2606,7 +2692,6 @@ function showLogin(setupPending) {
   loggedIn = false;
   settingsTabOpen = '';
   ['accCurrent', 'accPass', 'accPass2', 'httpsOffCur', 'renewCur', 'instCur', 'instKeyPass', 'instKey'].forEach(id => { document.getElementById(id).value = ''; });
-  document.getElementById('btnAccount').style.display = 'none';
   document.getElementById('btnLogout').style.display = 'none';
   document.getElementById('authTitle').textContent = t('auth_login_title');
   document.getElementById('authTitle').setAttribute('data-i18n', 'auth_login_title');
@@ -2631,9 +2716,6 @@ function enterApp(sess) {
   csrfToken = sess.csrf;
   currentUser = sess.username || '';
   document.getElementById('authOverlay').style.display = 'none';
-  const b = document.getElementById('btnAccount');
-  b.textContent = currentUser;
-  b.style.display = '';
   document.getElementById('btnLogout').style.display = '';
   loggedIn = true;
   api('/api/version').then(r => r.json()).then(d => { document.getElementById('versionTag').textContent = d.version; }).catch(() => {});
@@ -2721,7 +2803,6 @@ async function saveAccount() {
     if (res.status !== 200) { authMsg('accountMsg', false, authErrorText(res, 'auth_wrong_current')); return; }
     csrfToken = res.data.csrf;
     currentUser = res.data.username;
-    document.getElementById('btnAccount').textContent = currentUser;
     ['accCurrent', 'accPass', 'accPass2'].forEach(id => { document.getElementById(id).value = ''; });
     authMsg('accountMsg', true, t('auth_account_saved'));
   } catch (e) {
@@ -2763,13 +2844,24 @@ function closeSettings() {
   route();
 }
 
+function openDataPage() {
+  location.hash = '#data';
+}
+
+// showView shows one of the three screens (dashboard, settings, export /
+// compare) and hides the other two.
+function showView(id) {
+  for (const v of ['dashboardView', 'settingsView', 'dataView']) {
+    document.getElementById(v).style.display = v === id ? '' : 'none';
+  }
+}
+
 function route() {
   const m = location.hash.match(/^#settings(?:\/([\w-]*))?$/);
   if (!m) {
     stopLogsTimer();
     settingsTabOpen = '';
-    document.getElementById('settingsView').style.display = 'none';
-    document.getElementById('dashboardView').style.display = '';
+    showView(location.hash === '#data' ? 'dataView' : 'dashboardView');
     return;
   }
   let id = m[1];
@@ -2779,8 +2871,7 @@ function route() {
   }
   if (id !== 'logs') stopLogsTimer();
   const entering = document.getElementById('settingsView').style.display === 'none';
-  document.getElementById('dashboardView').style.display = 'none';
-  document.getElementById('settingsView').style.display = '';
+  showView('settingsView');
   renderSettingsTabs(id);
   document.querySelectorAll('.settings-panel').forEach(p => p.classList.toggle('active', p.id === 'settings-' + id));
   if (!loggedIn) return;
@@ -3095,7 +3186,7 @@ function renderHTTPSRunning() {
 
 function fmtCertTime(s) {
   const d = new Date(s);
-  return isNaN(d) ? String(s) : d.toLocaleString();
+  return isNaN(d) ? String(s) : d.toLocaleString(currentLang);
 }
 
 function renderCertificate() {
@@ -4337,9 +4428,9 @@ function toggleNote(ip) {
 }
 
 // -- Export / compare --
-// A JSON export is a snapshot of every list the screens show. The compare
-// button reads one back and lists what changed between it and now; nothing
-// is stored on the server.
+// The #data page. A JSON export is a snapshot of every list the screens
+// show; the compare section reads one back and lists what changed between it
+// and now. Nothing is stored on the server.
 const EXPORT_FORMAT = 'net-finder-export';
 
 async function collectSnapshot() {
@@ -4396,9 +4487,9 @@ function csvCell(v) {
 }
 function csvLine(cells) { return cells.map(csvCell).join(','); }
 
-// Hosts and conflicts are taken from the data, not the table, so rows in a
-// collapsed subnet are included; the subnet checkboxes and the search box
-// apply as they do on screen.
+// Hosts and conflicts are taken from the dashboard's lists, not its table,
+// so rows in a collapsed subnet are included; the IPv4/IPv6 view, the subnet
+// checkboxes and the search box apply as they do on screen.
 function shownRows(tableId, panelKey, items, text) {
   const filter = (activeFilter[tableId] || '').toLowerCase();
   return items
@@ -4407,40 +4498,91 @@ function shownRows(tableId, panelKey, items, text) {
     .sort((a, b) => compareIP(a.ip, b.ip));
 }
 
-function tableToCSV(table) {
-  const lines = [];
-  const head = [...table.querySelectorAll('thead th')].map(th => th.innerText.trim());
-  if (head.length) lines.push(csvLine(head));
-  for (const tr of table.querySelectorAll('tbody tr')) {
-    if (tr.classList.contains('subnet-header') || tr.classList.contains('vendor-subheader')) continue;
-    lines.push(csvLine([...tr.children].map(td => td.innerText.trim().replace(/\s*\n\s*/g, ' / '))));
-  }
-  return lines.length > 1 ? lines.join('\r\n') : '';
+const joinList = (v, sep) => (v || []).join(sep || ' ');
+
+function lldpAddr(e) { return e.mgmtAddr || lookupMAC(e.sourceMAC) || lookupMAC(e.chassisID) || ''; }
+function cdpAddrs(e) {
+  const addrs = e.addresses || [];
+  if (addrs.length) return addrs;
+  const ip = lookupMAC(e.sourceMAC);
+  return ip ? [ip] : [];
 }
 
-function exportCSV() {
-  let out = '';
-  if (currentTab === 'hosts') {
-    const rows = shownRows('hosts-table', 'hosts', rawHosts,
-      h => `${h.ip} ${h.hostname||''} ${h.note||''} ${h.mac} ${h.vendor} ${(h.bondMACs||[]).join(' ')}`);
-    if (rows.length) out = [csvLine(['IP', 'Hostname', 'Service', 'MAC', 'Vendor', 'Subnet', 'Bond MACs'])]
-      .concat(rows.map(h => csvLine([h.ip, h.hostname, h.note, h.mac, h.vendor, h.subnet, (h.bondMACs||[]).join(' ')]))).join('\r\n');
-  } else if (currentTab === 'conflicts') {
-    const rows = shownRows('conflicts-table', 'conflicts', rawConflicts,
-      c => `${c.ip} ${c.hostname||''} ${(c.macs||[]).join(' ')} ${(c.vendors||[]).join(' ')}`);
-    if (rows.length) out = [csvLine(['IP', 'Hostname', 'MACs', 'Vendors', 'Subnet', 'Kind'])]
-      .concat(rows.map(c => csvLine([c.ip, c.hostname, (c.macs||[]).join(' '), (c.vendors||[]).join(' / '), c.subnet, c.kind||'conflict']))).join('\r\n');
-  } else {
-    const parts = [];
-    for (const table of document.querySelectorAll('#panel-' + currentTab + ' table')) {
-      const csv = tableToCSV(table);
-      if (csv) parts.push(csvLine([table.id.replace(/-table$/, '')]) + '\r\n' + csv);
-    }
-    out = parts.join('\r\n\r\n');
-  }
-  if (!out) { alert(t('csv_nothing')); return; }
+const spoofHead = ['Severity', 'Type', 'Target IP', 'Known MACs', 'Known Vendors', 'Attacker MAC', 'Attacker Vendor', 'Packets', 'First Seen', 'Last Seen'];
+const spoofRow = a => [a.severity, a.alertType, a.ip, joinList(a.oldMACs), joinList(a.oldVendors, ' / '), a.newMAC, a.newVendor, a.count || 1, a.firstSeen || a.timestamp, a.timestamp];
+
+// csvLists is one entry per list the CSV export offers. Lists with a url are
+// fetched when exported, whatever the dashboard is showing; rows() reads the
+// dashboard's own lists instead.
+const csvLists = {
+  hosts: {
+    rows: () => shownRows('hosts-table', 'hosts', rawHosts,
+      h => `${h.ip} ${h.hostname||''} ${h.note||''} ${h.mac} ${h.vendor} ${(h.bondMACs||[]).join(' ')}`),
+    head: ['IP', 'Hostname', 'Service', 'MAC', 'Vendor', 'Subnet', 'Bond MACs'],
+    row: h => [h.ip, h.hostname, h.note, h.mac, h.vendor, h.subnet, joinList(h.bondMACs)],
+  },
+  conflicts: {
+    rows: () => shownRows('conflicts-table', 'conflicts', rawConflicts,
+      c => `${c.ip} ${c.hostname||''} ${(c.macs||[]).join(' ')} ${(c.vendors||[]).join(' ')}`),
+    head: ['IP', 'Hostname', 'MACs', 'Vendors', 'Subnet', 'Kind'],
+    row: c => [c.ip, c.hostname, joinList(c.macs), joinList(c.vendors, ' / '), c.subnet, c.kind || 'conflict'],
+  },
+  dhcp: {
+    url: '/api/dhcp',
+    head: ['Server IP', 'Server MAC', 'Vendor', 'Offered IP', 'Subnet Mask', 'Gateway', 'DNS', 'Lease Time (s)'],
+    row: s => [s.serverIP, s.serverMAC, s.vendor, s.offeredIP, s.subnetMask, s.router, joinList(s.dns), s.leaseTime],
+  },
+  dhcpv6: {
+    url: '/api/dhcpv6',
+    head: ['Server IP', 'Server MAC', 'Vendor', 'DNS', 'Domains', 'Preference', 'Valid Lifetime (s)'],
+    row: s => [s.serverIP, s.serverMAC, s.vendor, joinList(s.dnsServers), joinList(s.domainSearch), s.preference, s.validLifetime],
+  },
+  hsrp: {
+    url: '/api/hsrp',
+    head: ['Version', 'Group', 'State', 'Priority', 'Virtual IP', 'Source IP', 'Source MAC', 'Hello (s)', 'Hold (s)', 'Time'],
+    row: e => [e.version, e.group, e.state, e.priority, e.virtualIP, e.sourceIP, e.sourceMAC, e.helloTime, e.holdTime, e.timestamp],
+  },
+  vrrp: {
+    url: '/api/vrrp',
+    head: ['Version', 'Router ID', 'Priority', 'Virtual IPs', 'Source IP', 'Source MAC', 'Adver Int (s)', 'Time'],
+    row: e => [e.version, e.routerID, e.priority, joinList(e.ipAddresses), e.sourceIP, e.sourceMAC, e.adverInt, e.timestamp],
+  },
+  lldp: {
+    url: '/api/lldp',
+    head: ['Chassis ID', 'Port ID', 'System Name', 'System Desc', 'Mgmt Address', 'Source MAC', 'TTL', 'Time'],
+    row: e => [e.chassisID, e.portID, e.sysName, e.sysDesc, lldpAddr(e), e.sourceMAC, e.ttl, e.timestamp],
+  },
+  cdp: {
+    url: '/api/cdp',
+    head: ['Device ID', 'Addresses', 'Source MAC', 'Port ID', 'Platform', 'Version', 'Native VLAN', 'Time'],
+    row: e => [e.deviceID, joinList(cdpAddrs(e)), e.sourceMAC, e.portID, e.platform, e.version, e.nativeVLAN || '', e.timestamp],
+  },
+  arp: { url: '/api/security/arp', head: spoofHead, row: spoofRow },
+  dns: {
+    url: '/api/security/dns',
+    head: ['Severity', 'Type', 'Domain', 'Message', 'Server 1', 'Response 1', 'Server 2', 'Response 2', 'Time'],
+    row: a => [a.severity, a.alertType, a.domain, a.message, a.server1, a.response1, a.server2, a.response2, a.timestamp],
+  },
+  ndp: { url: '/api/security/ndp', head: spoofHead.concat('Subnet'), row: a => spoofRow(a).concat(a.subnet) },
+};
+
+// buildCSV returns the CSV text of a list, or '' when it has no rows.
+async function buildCSV(id) {
+  const list = csvLists[id];
+  if (!list) return '';
+  const data = list.url ? await fetchJSON(list.url) : list.rows();
+  const rows = Array.isArray(data) ? data : [];
+  if (!rows.length) return '';
+  return [csvLine(list.head)].concat(rows.map(r => csvLine(list.row(r)))).join('\r\n');
+}
+
+async function exportCSV() {
+  const id = document.getElementById('csvList').value;
+  authMsg('csvMsg', true, '');
+  const out = await buildCSV(id);
+  if (!out) { authMsg('csvMsg', false, t('csv_nothing')); return; }
   // A BOM so Excel reads the file as UTF-8 (hostnames, Korean vendor names).
-  downloadText(`net-finder-${currentTab}-${fileStamp()}.csv`, 'text/csv;charset=utf-8', '﻿' + out + '\r\n');
+  downloadText(`net-finder-${id}-${fileStamp()}.csv`, 'text/csv;charset=utf-8', '﻿' + out + '\r\n');
 }
 
 const normMAC = m => (m || '').toLowerCase();
@@ -4468,11 +4610,17 @@ function diffSnapshots(before, now) {
 }
 
 function cmpTable(head, rows) {
-  return '<table><thead><tr>' + head.map(h => `<th>${esc(h)}</th>`).join('') + '</tr></thead><tbody>'
-    + rows.map(r => '<tr>' + r.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>').join('') + '</tbody></table>';
+  return '<div style="overflow-x:auto"><table><thead><tr>' + head.map(h => `<th>${esc(h)}</th>`).join('') + '</tr></thead><tbody>'
+    + rows.map(r => '<tr>' + r.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>').join('') + '</tbody></table></div>';
 }
 
-function renderCompare(before, d) {
+// The last comparison, kept so a language change can draw it again.
+let compareResult = null;
+
+function renderCompare() {
+  const body = document.getElementById('compareBody');
+  if (!compareResult) { body.innerHTML = ''; return; }
+  const { name, before, diff: d } = compareResult;
   const sections = [
     ['cmp_added', d.added, ['IP', 'MAC', 'Vendor', 'Hostname'], h => [h.ip, h.mac, h.vendor, h.hostname]],
     ['cmp_removed', d.removed, ['IP', 'MAC', 'Vendor', 'Hostname'], h => [h.ip, h.mac, h.vendor, h.hostname]],
@@ -4483,7 +4631,8 @@ function renderCompare(before, d) {
     ['cmp_conflict_resolved', d.conflictResolved, ['IP', 'MACs'], c => [c.ip, (c.macs||[]).join(', ')]],
   ];
   const when = new Date(before.exportedAt);
-  let html = `<div class="cmp-summary">${esc(t('cmp_base').replace('{0}', isNaN(when) ? (before.exportedAt || '?') : when.toLocaleString()))} &rarr; ${esc(t('cmp_now'))}<br>`
+  let html = `<div class="cmp-summary"><span class="cmp-file">${esc(t('cmp_file').replace('{0}', name))}</span><br>`
+    + `${esc(t('cmp_base').replace('{0}', isNaN(when) ? (before.exportedAt || '?') : when.toLocaleString(currentLang)))} &rarr; ${esc(t('cmp_now'))}<br>`
     + sections.map(([k, rows]) => `${esc(t(k))} ${rows.length}`).join(' &middot; ') + '</div>';
   const any = sections.some(([, rows]) => rows.length);
   if (!any) html += `<p>${esc(t('cmp_none'))}</p>`;
@@ -4491,32 +4640,41 @@ function renderCompare(before, d) {
     if (!rows.length) continue;
     html += `<div class="cmp-section"><h4>${esc(t(k))} (${rows.length})</h4>${cmpTable(head, rows.map(row))}</div>`;
   }
-  document.getElementById('compareBody').innerHTML = html;
-  document.getElementById('compareModal').style.display = '';
+  body.innerHTML = html;
 }
 
-async function compareWithFile(input) {
-  const file = input.files && input.files[0];
-  input.value = '';
+async function compareWithFile(file) {
   if (!file) return;
+  authMsg('compareMsg', true, '');
   let before;
   try { before = JSON.parse(await file.text()); } catch (e) { before = null; }
   if (!before || before.format !== EXPORT_FORMAT || !Array.isArray(before.hosts)) {
-    alert(t('cmp_bad_file'));
+    compareResult = null;
+    renderCompare();
+    authMsg('compareMsg', false, file.name + ': ' + t('cmp_bad_file'));
     return;
   }
   const now = await collectSnapshot();
-  renderCompare(before, diffSnapshots(before, now));
+  compareResult = { name: file.name, before, diff: diffSnapshots(before, now) };
+  renderCompare();
 }
 
-function closeCompareModal() {
-  document.getElementById('compareModal').style.display = 'none';
+function compareDrag(e, over) {
+  e.preventDefault();
+  document.getElementById('compareDrop').classList.toggle('drag', over);
 }
-document.addEventListener('keydown', function(e) {
-  if (e.key === 'Escape' && document.getElementById('compareModal').style.display !== 'none') {
-    closeCompareModal();
-  }
-});
+
+function compareDrop(e) {
+  e.preventDefault();
+  document.getElementById('compareDrop').classList.remove('drag');
+  compareWithFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]);
+}
+
+// A file dropped beside the drop zone would make the browser leave the page
+// to show the file.
+['dragover', 'drop'].forEach(type => document.addEventListener(type, e => {
+  if (document.getElementById('dataView').style.display !== 'none') e.preventDefault();
+}));
 
 // -- Init --
 initTheme();

@@ -31,7 +31,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
 - **Settings screen** - The Settings button in the header opens tabs for the General options (the command-line values below), logs, email alerts, HTTPS, the account and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs
 - **HTTPS** - The web UI is served over HTTPS by default with a self-signed certificate made on first start; `http://` on the same port redirects to it. The certificate can be renewed or replaced with your own from the settings screen without a restart
 - **Login** - The web UI and API need a login. One account; on first start a random initial password is written to a file only root can read, and the first login with it sets the real username and password. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
-- **Export and compare** - Export JSON saves every list the dashboard shows (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; Export CSV saves the table of the current tab, honouring its subnet checkboxes and search. Compare reads a JSON export back and lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
+- **Export and compare** - The Export / Compare button in the header opens a page of its own, from the dashboard or the settings screen. Export JSON saves every list (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; for CSV you pick one list, whatever tab is open, and hosts and IP conflicts follow the dashboard's IPv4/IPv6 view, subnet checkboxes and search. Drag a JSON export onto the compare box (or click it to choose the file) and the page lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
 ## Requirements
 
@@ -144,7 +144,7 @@ The web dashboard opens automatically at `https://localhost:9090` (or your chose
 2. Open the dashboard (`https://<host>:9090`; `http://` redirects there), accept the browser's warning about the self-signed certificate (see [HTTPS](#https)), leave the username empty and log in with that password.
 3. Choose your username and password (at least 8 characters). The initial password stops working and its file is deleted.
 
-Change the username or password in the Account tab of the settings screen (the button with your username in the header opens it). If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
+Change the username or password in the Account tab of the settings screen. If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
 
 A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes, and no more than 20 failures are accepted per 15 minutes in all.
 
