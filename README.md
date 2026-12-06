@@ -26,6 +26,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
+- **Settings screen** - The Settings button in the header opens tabs for the General options (the command-line values below), email alerts, the account and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs
 - **Login** - The web UI and API need a login. One account; on first start a random initial password is written to a file only root can read, and the first login with it sets the real username and password. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
 - **Export and compare** - Export JSON saves every list the dashboard shows (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; Export CSV saves the table of the current tab, honouring its subnet checkboxes and search. Compare reads a JSON export back and lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
@@ -140,7 +141,7 @@ The web dashboard opens automatically at `http://localhost:9090` (or your chosen
 2. Open the dashboard, leave the username empty and log in with that password.
 3. Choose your username and password (at least 8 characters). The initial password stops working and its file is deleted.
 
-Change the username or password from the button with your username in the header. If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
+Change the username or password in the Account tab of the settings screen (the button with your username in the header opens it). If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
 
 A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes, and no more than 20 failures are accepted per 15 minutes in all.
 
