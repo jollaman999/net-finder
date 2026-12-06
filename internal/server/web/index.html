@@ -530,6 +530,17 @@ tr.subnet-header:hover { background: var(--primary-light); }
 .log-view .lv-warn { color: var(--warning); }
 .log-view .lv-error { color: var(--danger); }
 .log-view .log-empty { color: var(--text-secondary); font-family: inherit; }
+.cert-table { margin-bottom: 8px; }
+.cert-table th { width: 170px; cursor: default; position: static; font-weight: 500; color: var(--text-secondary); background: transparent; vertical-align: top; }
+.cert-table th:hover, .cert-table tr:hover { background: transparent; }
+.cert-table td { word-break: break-word; }
+.cert-fp { font-family: 'Courier New', monospace; font-size: 12px; word-break: break-all; }
+.cert-pem { margin: 6px 0 4px; font-size: 13px; }
+.cert-pem summary { cursor: pointer; margin-bottom: 6px; }
+.cert-pem .cmd { max-height: 260px; overflow: auto; }
+.pem-input { font-family: 'Courier New', monospace; font-size: 12px; min-height: 120px; resize: vertical; white-space: pre; }
+.pem-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.pem-row .field-hint { margin-top: 0; }
 .cmd { font-family: 'Courier New', monospace; font-size: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 10px; margin: 4px 0 10px; overflow-x: auto; white-space: pre; }
 @media (max-width: 768px) {
   .container { padding: 8px; }
@@ -556,6 +567,7 @@ tr.subnet-header:hover { background: var(--primary-light); }
   .empty-state { padding: 24px 12px; }
   .empty-state p { font-size: 13px; }
   #panel-security h3 { font-size: 14px; }
+  .cert-table th { width: 110px; }
   .modal { width: 95%; }
   .modal-header { padding: 12px 14px; }
   .modal-body { padding: 14px; }
@@ -1044,6 +1056,70 @@ tr.subnet-header:hover { background: var(--primary-light); }
       <div class="alert-list" id="alertList" style="margin-top:16px;padding:12px 0 0"></div>
     </div>
 
+    <!-- HTTPS -->
+    <div class="settings-panel" id="settings-https">
+      <div class="settings-section">
+        <h3 data-i18n="https_title">HTTPS</h3>
+        <form id="httpsForm" style="max-width:420px" novalidate onsubmit="event.preventDefault(); saveHTTPSSettings()">
+          <div class="form-group">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="set-https-enabled" onchange="onHTTPSToggle()"> <span data-i18n="set_https_enabled">Serve the web UI over HTTPS</span></label>
+            <div class="field-hint" data-i18n="https_enabled_hint">Takes effect after a restart. Plain http:// requests to the same port are redirected to https://.</div>
+            <div class="field-hint" id="httpsRunning"></div>
+          </div>
+          <div class="form-group" id="httpsOffPass" style="display:none">
+            <label class="form-label" for="httpsOffCur" data-i18n="https_cur_pass">Current password</label>
+            <input class="form-input" id="httpsOffCur" type="password" autocomplete="current-password">
+            <div class="field-hint" data-i18n="https_off_hint">Turning HTTPS off needs your current password. The login and everything else then travel unencrypted.</div>
+          </div>
+          <div class="settings-actions"><button class="btn btn-primary" type="submit" id="btnHTTPSSave" data-i18n="btn_save">Save</button></div>
+          <div id="httpsMsg"></div>
+        </form>
+      </div>
+      <div class="settings-section">
+        <h3 data-i18n="https_cert_title">Certificate</h3>
+        <p class="field-hint" id="certSelfSignedNote" style="display:none" data-i18n="https_self_signed_note"></p>
+        <div style="overflow-x:auto"><table class="cert-table"><tbody id="certRows"></tbody></table></div>
+        <details class="cert-pem" id="certPemBox">
+          <summary data-i18n="https_pem_show">Certificate (PEM)</summary>
+          <div class="cmd" id="certPem"></div>
+          <button type="button" class="btn" onclick="copyCertPem()" data-i18n="https_copy">Copy</button>
+        </details>
+        <div id="certMsg"></div>
+      </div>
+      <div class="settings-section">
+        <h3 data-i18n="https_renew_title">New self-signed certificate</h3>
+        <p data-i18n="https_renew_desc"></p>
+        <form id="renewForm" style="max-width:420px" onsubmit="event.preventDefault(); renewCertificate()">
+          <div class="form-group"><label class="form-label" for="renewCur" data-i18n="https_cur_pass">Current password</label><input class="form-input" id="renewCur" type="password" autocomplete="current-password"></div>
+          <div class="settings-actions"><button class="btn btn-warning" type="submit" id="btnRenew" data-i18n="https_renew_btn">Make a new certificate</button></div>
+          <div id="renewMsg"></div>
+        </form>
+      </div>
+      <div class="settings-section">
+        <h3 data-i18n="https_install_title">Use my own certificate</h3>
+        <p data-i18n="https_install_desc"></p>
+        <form id="installForm" onsubmit="event.preventDefault(); installCertificate()">
+          <div class="form-group">
+            <label class="form-label" for="instCert" data-i18n="https_cert_pem">Certificate chain (PEM)</label>
+            <textarea class="form-input pem-input" id="instCert" spellcheck="false" autocomplete="off"></textarea>
+            <div class="pem-row"><button type="button" class="btn" onclick="readPemFile('instCert')" data-i18n="https_from_file">Load from file...</button><span class="field-hint" data-i18n="https_cert_pem_hint"></span></div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="instKey" data-i18n="https_key_pem">Private key (PEM)</label>
+            <textarea class="form-input pem-input" id="instKey" spellcheck="false" autocomplete="off"></textarea>
+            <div class="pem-row"><button type="button" class="btn" onclick="readPemFile('instKey')" data-i18n="https_from_file">Load from file...</button><span class="field-hint" data-i18n="https_key_pem_hint"></span></div>
+          </div>
+          <div class="settings-grid">
+            <div class="form-group"><label class="form-label" for="instKeyPass" data-i18n="https_key_pass">Key passphrase (optional)</label><input class="form-input" id="instKeyPass" type="password" autocomplete="off"><div class="field-hint" data-i18n="https_key_pass_hint"></div></div>
+            <div class="form-group"><label class="form-label" for="instCur" data-i18n="https_cur_pass">Current password</label><input class="form-input" id="instCur" type="password" autocomplete="current-password"></div>
+          </div>
+          <div class="settings-actions"><button class="btn btn-primary" type="submit" id="btnInstall" data-i18n="https_install_btn">Replace certificate</button></div>
+          <div id="installMsg"></div>
+        </form>
+        <input type="file" id="pemFile" accept=".pem,.crt,.cer,.key,.txt" style="display:none">
+      </div>
+    </div>
+
     <!-- Account -->
     <div class="settings-panel" id="settings-account">
       <form id="accountForm" style="max-width:420px" onsubmit="event.preventDefault(); saveAccount()">
@@ -1074,7 +1150,7 @@ tr.subnet-header:hover { background: var(--primary-light); }
       </div>
       <div class="settings-section">
         <h3 data-i18n="set_file_title">Settings file</h3>
-        <p data-i18n="set_file_desc">The values of the General and Logs tabs are saved in:</p>
+        <p data-i18n="set_file_desc">The values of the General, Logs and HTTPS tabs are saved in:</p>
         <div class="cmd">~/.config/net-finder/settings.json</div>
         <p data-i18n="set_docker_compose">With docker compose:</p>
         <div class="cmd">./config/settings.json</div>
@@ -1241,6 +1317,56 @@ const i18n = {
     set_tab_account: 'Account',
     set_tab_service: 'Service',
     set_tab_logs: 'Logs',
+    set_tab_https: 'HTTPS',
+    set_https_enabled: 'Serve the web UI over HTTPS',
+    https_title: 'HTTPS',
+    https_enabled_hint: 'Takes effect after a restart. Plain http:// requests to the same port are redirected to https://.',
+    https_running_on: 'Running now: HTTPS.',
+    https_running_off: 'Running now: plain HTTP.',
+    https_cur_pass: 'Current password',
+    https_off_hint: 'Turning HTTPS off needs your current password. The login and everything else then travel unencrypted.',
+    https_cur_pass_required: 'Enter your current password.',
+    https_cert_title: 'Certificate',
+    https_self_signed_note: 'This certificate is self-signed, so browsers warn about it on the first visit. Check that the SHA-256 fingerprint below matches the one in the Net Finder log, then continue past the warning, or replace it with a certificate from your own CA.',
+    https_col_subject: 'Subject',
+    https_col_issuer: 'Issuer',
+    https_col_self: 'Self-signed',
+    https_col_hosts: 'Names',
+    https_col_from: 'Valid from',
+    https_col_until: 'Expires',
+    https_col_days: 'Days remaining',
+    https_col_fp: 'SHA-256 fingerprint',
+    https_yes: 'Yes',
+    https_no: 'No',
+    https_days_left: '{0} days',
+    https_expired: 'Expired',
+    https_no_cert: 'No certificate yet. Net Finder makes one when it starts with HTTPS on, or make one below.',
+    https_pem_show: 'Certificate (PEM)',
+    https_copy: 'Copy',
+    https_copied: 'Copied.',
+    https_renew_title: 'New self-signed certificate',
+    https_renew_desc: 'Makes a new self-signed certificate for this machine\'s current names and addresses and uses it at once, without a restart. Browsers warn again for the new certificate.',
+    https_renew_btn: 'Make a new certificate',
+    https_renew_confirm: 'Replace the certificate with a new self-signed one?',
+    https_install_title: 'Use my own certificate',
+    https_install_desc: 'Paste a certificate and its private key in PEM, or load them from files. It is used at once, without a restart.',
+    https_cert_pem: 'Certificate chain (PEM)',
+    https_cert_pem_hint: 'The server certificate first, then any intermediate certificates.',
+    https_key_pem: 'Private key (PEM)',
+    https_key_pem_hint: 'PKCS#8, PKCS#1 or EC. An encrypted key needs its passphrase below.',
+    https_key_pass: 'Key passphrase (optional)',
+    https_key_pass_hint: 'Only for an encrypted key (PKCS#8 with PBES2, or the old Proc-Type: 4,ENCRYPTED form). It decrypts the key once and is not stored; the key is saved unencrypted with mode 0600.',
+    https_from_file: 'Load from file...',
+    https_file_too_big: 'The file is larger than 64 KB, which is too big for a certificate or key.',
+    https_install_btn: 'Replace certificate',
+    https_need_both: 'Paste both the certificate and the private key.',
+    https_key_pass_required: 'The private key is encrypted. Enter its passphrase.',
+    https_key_pass_wrong: 'The key passphrase is wrong.',
+    https_bad_cert: 'Certificate refused: {0}',
+    https_warning: 'Warning: {0}',
+    https_replaced_live: 'Certificate replaced. New connections use it now; this page keeps the old one until it reconnects. Reload the page to check the new one.',
+    https_replaced_later: 'Certificate saved. HTTPS is not running now, so it is used when Net Finder starts with HTTPS on.',
+    set_restart_scheme: 'Net Finder comes back on {0}. This page opens the new address once it answers:',
     set_log_title: 'Logging',
     set_log_level: 'Log level',
     set_log_level_hint: 'Applies as soon as it is saved. Debug also logs web requests, except the dashboard\'s own polling.',
@@ -1322,7 +1448,7 @@ const i18n = {
     set_docker_compose: 'With docker compose:',
     set_forgot_after: 'Then start Net Finder again, leave the username empty and log in with the password from the new initial-password file in the config folder.',
     set_file_title: 'Settings file',
-    set_file_desc: 'The values of the General and Logs tabs are saved in:',
+    set_file_desc: 'The values of the General, Logs and HTTPS tabs are saved in:',
     set_file_flags: 'A flag given on the command line wins over the file, and the General tab shows that value as locked.',
     alert_subnets: 'Subnets to monitor',
     alert_subnets_all: 'All subnets',
@@ -1506,6 +1632,56 @@ const i18n = {
     set_tab_account: '계정',
     set_tab_service: '서비스',
     set_tab_logs: '로그',
+    set_tab_https: 'HTTPS',
+    set_https_enabled: '웹 UI 를 HTTPS 로 제공',
+    https_title: 'HTTPS',
+    https_enabled_hint: '재시작하면 반영됩니다. 같은 포트로 온 평문 http:// 요청은 https:// 로 넘어갑니다.',
+    https_running_on: '지금 동작: HTTPS.',
+    https_running_off: '지금 동작: 평문 HTTP.',
+    https_cur_pass: '현재 비밀번호',
+    https_off_hint: 'HTTPS 를 끄려면 현재 비밀번호가 필요합니다. 끄면 로그인과 모든 내용이 암호화 없이 오갑니다.',
+    https_cur_pass_required: '현재 비밀번호를 입력하세요.',
+    https_cert_title: '인증서',
+    https_self_signed_note: '자체 서명 인증서라 처음 접속할 때 브라우저가 경고합니다. 아래 SHA-256 지문이 Net Finder 로그에 찍힌 지문과 같은지 확인한 뒤 경고를 넘기거나, 직접 발급한 인증서로 교체하세요.',
+    https_col_subject: '주체',
+    https_col_issuer: '발급자',
+    https_col_self: '자체 서명',
+    https_col_hosts: '이름',
+    https_col_from: '유효 시작',
+    https_col_until: '만료',
+    https_col_days: '남은 날',
+    https_col_fp: 'SHA-256 지문',
+    https_yes: '예',
+    https_no: '아니요',
+    https_days_left: '{0}일',
+    https_expired: '만료됨',
+    https_no_cert: '아직 인증서가 없습니다. HTTPS 를 켠 채 시작하면 만들어지고, 아래에서 만들 수도 있습니다.',
+    https_pem_show: '인증서 (PEM)',
+    https_copy: '복사',
+    https_copied: '복사했습니다.',
+    https_renew_title: '새 자체 서명 인증서',
+    https_renew_desc: '이 장비의 지금 이름과 주소로 새 자체 서명 인증서를 만들어 재시작 없이 바로 씁니다. 새 인증서라 브라우저가 다시 경고합니다.',
+    https_renew_btn: '새 인증서 만들기',
+    https_renew_confirm: '인증서를 새 자체 서명 인증서로 바꿀까요?',
+    https_install_title: '내 인증서로 교체',
+    https_install_desc: '인증서와 개인 키를 PEM 으로 붙여 넣거나 파일에서 읽어 옵니다. 재시작 없이 바로 씁니다.',
+    https_cert_pem: '인증서 체인 (PEM)',
+    https_cert_pem_hint: '서버 인증서를 먼저, 그 뒤에 중간 인증서를 넣습니다.',
+    https_key_pem: '개인 키 (PEM)',
+    https_key_pem_hint: 'PKCS#8, PKCS#1, EC 형식. 암호 걸린 키는 아래에 키 비밀번호가 필요합니다.',
+    https_key_pass: '키 비밀번호 (선택)',
+    https_key_pass_hint: '암호 걸린 키(PBES2 로 암호화한 PKCS#8, 또는 옛 Proc-Type: 4,ENCRYPTED 형식)일 때만 넣습니다. 키를 한 번 푸는 데만 쓰고 저장하지 않으며, 키는 암호 없이 0600 권한으로 저장됩니다.',
+    https_from_file: '파일에서 읽기...',
+    https_file_too_big: '파일이 64 KB 보다 커서 인증서나 키로 보기 어렵습니다.',
+    https_install_btn: '인증서 교체',
+    https_need_both: '인증서와 개인 키를 모두 넣으세요.',
+    https_key_pass_required: '개인 키에 암호가 걸려 있습니다. 키 비밀번호가 필요합니다.',
+    https_key_pass_wrong: '키 비밀번호가 틀렸습니다.',
+    https_bad_cert: '인증서를 받지 않았습니다: {0}',
+    https_warning: '경고: {0}',
+    https_replaced_live: '인증서를 바꿨습니다. 새 연결부터 새 인증서를 쓰고, 이 페이지는 다시 연결할 때까지 옛 인증서를 씁니다. 새 인증서를 확인하려면 페이지를 새로 고치세요.',
+    https_replaced_later: '인증서를 저장했습니다. 지금은 HTTPS 가 돌지 않으므로 HTTPS 를 켠 채 시작할 때 씁니다.',
+    set_restart_scheme: 'Net Finder 가 {0} 로 다시 뜹니다. 응답하면 이 페이지가 새 주소를 엽니다:',
     set_log_title: '로그 설정',
     set_log_level: '로그 수준',
     set_log_level_hint: '저장하면 바로 반영됩니다. 디버그는 웹 요청도 한 줄씩 남깁니다(대시보드의 주기적 조회는 빼고).',
@@ -1587,7 +1763,7 @@ const i18n = {
     set_docker_compose: 'docker compose 로 실행했으면:',
     set_forgot_after: '그다음 Net Finder 를 다시 시작하고, 아이디는 비워 둔 채 설정 폴더에 새로 생긴 initial-password 파일의 비밀번호로 로그인합니다.',
     set_file_title: '설정 파일',
-    set_file_desc: '일반 탭과 로그 탭의 값은 여기에 저장됩니다:',
+    set_file_desc: '일반·로그·HTTPS 탭의 값은 여기에 저장됩니다:',
     set_file_flags: '명령줄에 준 플래그가 파일보다 우선하고, 일반 탭에는 그 값이 잠금으로 표시됩니다.',
     alert_subnets: '감시 대역',
     alert_subnets_all: '전체 대역',
@@ -1771,6 +1947,56 @@ const i18n = {
     set_tab_account: 'アカウント',
     set_tab_service: 'サービス',
     set_tab_logs: 'ログ',
+    set_tab_https: 'HTTPS',
+    set_https_enabled: 'Web UI を HTTPS で提供',
+    https_title: 'HTTPS',
+    https_enabled_hint: '再起動後に反映されます。同じポートへの平文 http:// リクエストは https:// にリダイレクトされます。',
+    https_running_on: '現在の動作: HTTPS。',
+    https_running_off: '現在の動作: 平文 HTTP。',
+    https_cur_pass: '現在のパスワード',
+    https_off_hint: 'HTTPS をオフにするには現在のパスワードが必要です。オフにするとログインを含むすべての通信が暗号化されません。',
+    https_cur_pass_required: '現在のパスワードを入力してください。',
+    https_cert_title: '証明書',
+    https_self_signed_note: '自己署名証明書のため、初回アクセス時にブラウザーが警告します。下の SHA-256 フィンガープリントが Net Finder のログと一致することを確認してから進むか、独自の CA の証明書に置き換えてください。',
+    https_col_subject: 'サブジェクト',
+    https_col_issuer: '発行者',
+    https_col_self: '自己署名',
+    https_col_hosts: '名前',
+    https_col_from: '有効期間の開始',
+    https_col_until: '有効期限',
+    https_col_days: '残り日数',
+    https_col_fp: 'SHA-256 フィンガープリント',
+    https_yes: 'はい',
+    https_no: 'いいえ',
+    https_days_left: '{0} 日',
+    https_expired: '期限切れ',
+    https_no_cert: 'まだ証明書がありません。HTTPS をオンにして起動すると作成されます。下で作成することもできます。',
+    https_pem_show: '証明書 (PEM)',
+    https_copy: 'コピー',
+    https_copied: 'コピーしました。',
+    https_renew_title: '新しい自己署名証明書',
+    https_renew_desc: 'このマシンの現在の名前とアドレスで新しい自己署名証明書を作成し、再起動せずにすぐ使います。新しい証明書のため、ブラウザーは再び警告します。',
+    https_renew_btn: '新しい証明書を作成',
+    https_renew_confirm: '証明書を新しい自己署名証明書に置き換えますか?',
+    https_install_title: '独自の証明書を使う',
+    https_install_desc: '証明書と秘密鍵を PEM で貼り付けるか、ファイルから読み込みます。再起動せずにすぐ使います。',
+    https_cert_pem: '証明書チェーン (PEM)',
+    https_cert_pem_hint: 'サーバー証明書を先に、その後に中間証明書を入れます。',
+    https_key_pem: '秘密鍵 (PEM)',
+    https_key_pem_hint: 'PKCS#8、PKCS#1、EC 形式。暗号化された鍵には下のパスフレーズが必要です。',
+    https_key_pass: '鍵のパスフレーズ (任意)',
+    https_key_pass_hint: '暗号化された鍵 (PBES2 の PKCS#8、または旧 Proc-Type: 4,ENCRYPTED 形式) の場合のみ。鍵の復号に一度だけ使い、保存しません。鍵は暗号化なしで権限 0600 で保存されます。',
+    https_from_file: 'ファイルから読み込む...',
+    https_file_too_big: 'ファイルが 64 KB を超えており、証明書や鍵としては大きすぎます。',
+    https_install_btn: '証明書を置き換える',
+    https_need_both: '証明書と秘密鍵の両方を入力してください。',
+    https_key_pass_required: '秘密鍵は暗号化されています。パスフレーズを入力してください。',
+    https_key_pass_wrong: '鍵のパスフレーズが違います。',
+    https_bad_cert: '証明書を受け付けませんでした: {0}',
+    https_warning: '警告: {0}',
+    https_replaced_live: '証明書を置き換えました。新しい接続から新しい証明書を使います。このページは再接続するまで古い証明書のままです。ページを再読み込みして確認してください。',
+    https_replaced_later: '証明書を保存しました。現在 HTTPS は動作していないため、HTTPS をオンにして起動したときに使われます。',
+    set_restart_scheme: 'Net Finder は {0} で再起動します。応答があればこのページが新しいアドレスを開きます:',
     set_log_title: 'ログ設定',
     set_log_level: 'ログレベル',
     set_log_level_hint: '保存するとすぐに反映されます。デバッグではWebリクエストも1行ずつ記録します(ダッシュボードの定期取得は除く)。',
@@ -1852,7 +2078,7 @@ const i18n = {
     set_docker_compose: 'docker compose の場合:',
     set_forgot_after: 'その後 Net Finder を再び起動し、ユーザー名は空欄のまま、設定フォルダーに新しく作られた initial-password ファイルのパスワードでログインします。',
     set_file_title: '設定ファイル',
-    set_file_desc: '一般タブとログタブの値の保存先:',
+    set_file_desc: '一般・ログ・HTTPS タブの値の保存先:',
     set_file_flags: 'コマンドラインで指定したフラグがファイルより優先され、一般タブではその値がロック表示されます。',
     alert_subnets: '監視サブネット',
     alert_subnets_all: '全サブネット',
@@ -2036,6 +2262,56 @@ const i18n = {
     set_tab_account: '账户',
     set_tab_service: '服务',
     set_tab_logs: '日志',
+    set_tab_https: 'HTTPS',
+    set_https_enabled: '通过 HTTPS 提供 Web 界面',
+    https_title: 'HTTPS',
+    https_enabled_hint: '重启后生效。发到同一端口的明文 http:// 请求会重定向到 https://。',
+    https_running_on: '当前运行：HTTPS。',
+    https_running_off: '当前运行：明文 HTTP。',
+    https_cur_pass: '当前密码',
+    https_off_hint: '关闭 HTTPS 需要当前密码。关闭后登录及所有内容都以不加密的方式传输。',
+    https_cur_pass_required: '请输入当前密码。',
+    https_cert_title: '证书',
+    https_self_signed_note: '这是自签名证书，首次访问时浏览器会发出警告。请确认下面的 SHA-256 指纹与 Net Finder 日志中的一致后继续访问，或换成你自己的 CA 签发的证书。',
+    https_col_subject: '主体',
+    https_col_issuer: '颁发者',
+    https_col_self: '自签名',
+    https_col_hosts: '名称',
+    https_col_from: '生效时间',
+    https_col_until: '到期时间',
+    https_col_days: '剩余天数',
+    https_col_fp: 'SHA-256 指纹',
+    https_yes: '是',
+    https_no: '否',
+    https_days_left: '{0} 天',
+    https_expired: '已过期',
+    https_no_cert: '还没有证书。在开启 HTTPS 的情况下启动时会生成，也可以在下面生成。',
+    https_pem_show: '证书 (PEM)',
+    https_copy: '复制',
+    https_copied: '已复制。',
+    https_renew_title: '新的自签名证书',
+    https_renew_desc: '按本机当前的名称和地址生成新的自签名证书，无需重启立即使用。由于是新证书，浏览器会再次警告。',
+    https_renew_btn: '生成新证书',
+    https_renew_confirm: '要用新的自签名证书替换当前证书吗?',
+    https_install_title: '使用自己的证书',
+    https_install_desc: '以 PEM 格式粘贴证书和私钥，或从文件读取。无需重启立即使用。',
+    https_cert_pem: '证书链 (PEM)',
+    https_cert_pem_hint: '先放服务器证书，再放中间证书。',
+    https_key_pem: '私钥 (PEM)',
+    https_key_pem_hint: 'PKCS#8、PKCS#1 或 EC 格式。加密的私钥需要在下面填写其口令。',
+    https_key_pass: '私钥口令 (可选)',
+    https_key_pass_hint: '仅用于加密的私钥 (PBES2 加密的 PKCS#8，或旧的 Proc-Type: 4,ENCRYPTED 格式)。只用于解密一次，不会保存；私钥以不加密的形式按 0600 权限保存。',
+    https_from_file: '从文件读取...',
+    https_file_too_big: '文件超过 64 KB，作为证书或私钥太大。',
+    https_install_btn: '替换证书',
+    https_need_both: '请同时填写证书和私钥。',
+    https_key_pass_required: '私钥已加密，请输入私钥口令。',
+    https_key_pass_wrong: '私钥口令错误。',
+    https_bad_cert: '证书未被接受：{0}',
+    https_warning: '警告：{0}',
+    https_replaced_live: '证书已替换。新连接立即使用新证书；此页面在重新连接前仍使用旧证书。请刷新页面查看新证书。',
+    https_replaced_later: '证书已保存。当前未运行 HTTPS，将在开启 HTTPS 启动时使用。',
+    set_restart_scheme: 'Net Finder 将以 {0} 重新启动。响应后此页面会打开新地址:',
     set_log_title: '日志设置',
     set_log_level: '日志级别',
     set_log_level_hint: '保存后立即生效。调试级别还会为 Web 请求记录一行（仪表板的定期轮询除外）。',
@@ -2117,7 +2393,7 @@ const i18n = {
     set_docker_compose: '使用 docker compose 时:',
     set_forgot_after: '然后重新启动 Net Finder，用户名留空，使用配置目录中新生成的 initial-password 文件里的密码登录。',
     set_file_title: '设置文件',
-    set_file_desc: '常规选项卡和日志选项卡的值保存在:',
+    set_file_desc: '常规、日志和 HTTPS 选项卡的值保存在:',
     set_file_flags: '命令行指定的参数优先于文件，常规选项卡会将该值显示为锁定。',
     alert_subnets: '监控子网',
     alert_subnets_all: '所有子网',
@@ -2190,6 +2466,7 @@ function applyLanguage() {
   });
   if (settingsState) renderRestartCard();
   if (settingsTabOpen === 'logs') renderLogs();
+  if (settingsTabOpen === 'https') { renderCertificate(); renderHTTPSRunning(); }
   // Re-render dynamic content
   if (rawHosts.length > 0 || rawConflicts.length > 0) {
     renderSubnetFilter('hosts', knownSubnets.hosts);
@@ -2328,7 +2605,7 @@ function showLogin(setupPending) {
   csrfToken = '';
   loggedIn = false;
   settingsTabOpen = '';
-  ['accCurrent', 'accPass', 'accPass2'].forEach(id => { document.getElementById(id).value = ''; });
+  ['accCurrent', 'accPass', 'accPass2', 'httpsOffCur', 'renewCur', 'instCur', 'instKeyPass', 'instKey'].forEach(id => { document.getElementById(id).value = ''; });
   document.getElementById('btnAccount').style.display = 'none';
   document.getElementById('btnLogout').style.display = 'none';
   document.getElementById('authTitle').textContent = t('auth_login_title');
@@ -2461,6 +2738,7 @@ const settingsTabs = [
   { id: 'general', label: 'set_tab_general', open: loadGeneralSettings },
   { id: 'logs', label: 'set_tab_logs', open: openLogSettings },
   { id: 'alerts', label: 'set_tab_alerts', open: openAlertSettings },
+  { id: 'https', label: 'set_tab_https', open: openHTTPSSettings },
   { id: 'account', label: 'set_tab_account', open: openAccountSettings },
   { id: 'service', label: 'set_tab_service', open: null },
 ];
@@ -2779,11 +3057,198 @@ function renderLogs() {
   if (atBottom) view.scrollTop = view.scrollHeight;
 }
 
+// -- HTTPS tab --
+let certData = null;
+
+async function openHTTPSSettings() {
+  ['httpsMsg', 'certMsg', 'renewMsg', 'installMsg'].forEach(id => authMsg(id, true, ''));
+  ['httpsOffCur', 'renewCur', 'instCur', 'instKeyPass'].forEach(id => { document.getElementById(id).value = ''; });
+  const [st] = await Promise.all([loadSettingsState(), loadCertificate()]);
+  if (!st) { authMsg('httpsMsg', false, t('auth_error').replace('{0}', '/api/settings')); return; }
+  document.getElementById('set-https-enabled').checked = !!st.settings.https.enabled;
+  onHTTPSToggle();
+}
+
+function onHTTPSToggle() {
+  const stored = settingsState && settingsState.settings.https.enabled;
+  const off = stored && !document.getElementById('set-https-enabled').checked;
+  document.getElementById('httpsOffPass').style.display = off ? '' : 'none';
+}
+
+async function loadCertificate() {
+  try {
+    const r = await api('/api/certificate');
+    if (!r.ok) throw new Error(String(r.status));
+    certData = await r.json();
+  } catch (e) {
+    certData = null;
+    authMsg('certMsg', false, t('auth_error').replace('{0}', e.message));
+  }
+  renderCertificate();
+  renderHTTPSRunning();
+}
+
+function renderHTTPSRunning() {
+  const el = document.getElementById('httpsRunning');
+  el.textContent = certData ? t(certData.httpsRunning ? 'https_running_on' : 'https_running_off') : '';
+}
+
+function fmtCertTime(s) {
+  const d = new Date(s);
+  return isNaN(d) ? String(s) : d.toLocaleString();
+}
+
+function renderCertificate() {
+  const rows = document.getElementById('certRows');
+  const c = certData;
+  const has = !!(c && c.fingerprintSha256);
+  document.getElementById('certPemBox').style.display = has ? '' : 'none';
+  document.getElementById('certSelfSignedNote').style.display = has && c.selfSigned ? '' : 'none';
+  if (!has) {
+    rows.innerHTML = c ? '<tr><td>' + esc(t('https_no_cert')) + '</td></tr>' : '';
+    document.getElementById('certPem').textContent = '';
+    return;
+  }
+  const days = c.daysRemaining;
+  const daysCls = days < 0 ? 'text-danger' : days <= 30 ? 'text-warning' : '';
+  const daysText = days < 0 ? t('https_expired') : t('https_days_left').replace('{0}', days);
+  const row = (key, html) => '<tr><th>' + esc(t(key)) + '</th><td>' + html + '</td></tr>';
+  rows.innerHTML = row('https_col_subject', esc(c.subject))
+    + row('https_col_issuer', esc(c.issuer))
+    + row('https_col_self', esc(t(c.selfSigned ? 'https_yes' : 'https_no')))
+    + row('https_col_hosts', esc((c.hosts || []).join(', ')))
+    + row('https_col_from', esc(fmtCertTime(c.notBefore)))
+    + row('https_col_until', esc(fmtCertTime(c.notAfter)))
+    + row('https_col_days', '<span id="certDays" class="' + daysCls + '" style="font-weight:600">' + esc(daysText) + '</span>')
+    + row('https_col_fp', '<span class="cert-fp" id="certFp">' + esc(c.fingerprintSha256) + '</span>');
+  document.getElementById('certPem').textContent = c.certPem;
+}
+
+async function copyCertPem() {
+  const text = (certData && certData.certPem) || '';
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const sel = window.getSelection(), range = document.createRange();
+    range.selectNodeContents(document.getElementById('certPem'));
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.execCommand('copy');
+  }
+  authMsg('certMsg', true, t('https_copied'));
+}
+
+function httpsErrorText(res) {
+  const code = res.data.code;
+  if (code === 'reauth_required') return t('https_cur_pass_required');
+  if (code === 'key_pass_required') return t('https_key_pass_required');
+  if (code === 'key_pass_wrong') return t('https_key_pass_wrong');
+  if (code === 'bad_certificate') return t('https_bad_cert').replace('{0}', res.data.error || '');
+  return authErrorText(res, 'auth_wrong_current');
+}
+
+async function saveHTTPSSettings() {
+  const st = settingsState;
+  if (!st) return;
+  const want = document.getElementById('set-https-enabled').checked;
+  if (want === st.settings.https.enabled) { authMsg('httpsMsg', true, t('set_no_change')); return; }
+  const body = { https: { enabled: want } };
+  if (!want) {
+    const cur = document.getElementById('httpsOffCur');
+    if (!cur.value) { authMsg('httpsMsg', false, t('https_cur_pass_required')); cur.focus(); return; }
+    body.currentPassword = cur.value; // hook:allow (a field name; the value is what the user typed)
+  }
+  const btn = document.getElementById('btnHTTPSSave');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/settings', 'PUT', body);
+    if (res.status !== 200) { authMsg('httpsMsg', false, httpsErrorText(res)); return; }
+    document.getElementById('httpsOffCur').value = '';
+    st.settings = res.data.settings;
+    await loadSettingsState();
+    onHTTPSToggle();
+    authMsg('httpsMsg', true, t(res.data.restartRequired ? 'set_saved_restart' : 'set_saved'));
+  } catch (e) {
+    authMsg('httpsMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function certReplacedText(d) {
+  let text = t(d.httpsRunning ? 'https_replaced_live' : 'https_replaced_later');
+  if (d.warning) text += ' ' + t('https_warning').replace('{0}', d.warning);
+  return text;
+}
+
+async function renewCertificate() {
+  const cur = document.getElementById('renewCur');
+  if (!cur.value) { authMsg('renewMsg', false, t('https_cur_pass_required')); cur.focus(); return; }
+  if (!confirm(t('https_renew_confirm'))) return;
+  const btn = document.getElementById('btnRenew');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/certificate/renew', 'POST', { currentPassword: cur.value }); // hook:allow (a field name; the value is what the user typed)
+    if (res.status !== 200) { authMsg('renewMsg', false, httpsErrorText(res)); return; }
+    cur.value = '';
+    await loadCertificate();
+    authMsg('renewMsg', true, certReplacedText(res.data));
+  } catch (e) {
+    authMsg('renewMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function installCertificate() {
+  const certPem = document.getElementById('instCert').value.trim();
+  const keyPem = document.getElementById('instKey').value.trim();
+  const cur = document.getElementById('instCur');
+  if (!certPem || !keyPem) { authMsg('installMsg', false, t('https_need_both')); return; }
+  if (!cur.value) { authMsg('installMsg', false, t('https_cur_pass_required')); cur.focus(); return; }
+  const btn = document.getElementById('btnInstall');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/certificate', 'PUT', {
+      certPem, keyPem,
+      keyPassphrase: document.getElementById('instKeyPass').value,
+      currentPassword: cur.value,
+    });
+    if (res.status !== 200) {
+      authMsg('installMsg', false, httpsErrorText(res));
+      if (res.data.code === 'key_pass_required' || res.data.code === 'key_pass_wrong') document.getElementById('instKeyPass').focus();
+      return;
+    }
+    ['instCert', 'instKey', 'instKeyPass', 'instCur'].forEach(id => { document.getElementById(id).value = ''; });
+    await loadCertificate();
+    authMsg('installMsg', true, certReplacedText(res.data));
+  } catch (e) {
+    authMsg('installMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function readPemFile(targetId) {
+  const input = document.getElementById('pemFile');
+  input.value = '';
+  input.onchange = async () => {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    if (f.size > 64 * 1024) { authMsg('installMsg', false, t('https_file_too_big')); return; }
+    document.getElementById(targetId).value = await f.text();
+  };
+  input.click();
+}
+
 // restartServer asks the server to re-exec itself, then waits for the new
 // process. Sessions live in memory, so the new process answers /api/session
 // as logged out; the old one, still up for a second, answers logged in.
 async function restartServer() {
   if (!confirm(t('set_restart_confirm'))) return;
+  await loadSettingsState();
+  const pendingHTTPS = ((settingsState && settingsState.pendingRestart) || []).find(p => p.name === 'https.enabled');
+  const newProto = pendingHTTPS ? (pendingHTTPS.stored ? 'https:' : 'http:') : location.protocol;
   let res;
   try {
     res = await api('/api/restart', { method: 'POST' });
@@ -2797,6 +3262,7 @@ async function restartServer() {
   const status = document.getElementById('restartStatus');
   status.textContent = t('set_restart_wait');
   document.getElementById('restartOverlay').style.display = '';
+  if (newProto !== location.protocol) { await restartToScheme(newProto); return; }
   let back = false;
   for (let i = 0; i < 60 && !back; i++) {
     await new Promise(r => setTimeout(r, 1000));
@@ -2817,6 +3283,30 @@ async function restartServer() {
     showLogin(false);
     authMsg('loginMsg', false, t('set_restart_timeout'));
   }
+}
+
+// restartToScheme follows a restart that turns HTTPS on or off: it waits
+// for the new process and opens the same host and port under the new scheme.
+async function restartToScheme(proto) {
+  const target = proto + '//' + location.host + location.pathname + '#settings/https';
+  const status = document.getElementById('restartStatus');
+  status.innerHTML = esc(t('set_restart_scheme').replace('{0}', proto.replace(':', '').toUpperCase()))
+    + '<br><a href="' + escAttr(target) + '">' + esc(target) + '</a>';
+  let up = false;
+  for (let i = 0; i < 60 && !up; i++) {
+    await new Promise(r => setTimeout(r, 1000));
+    try {
+      const r = await fetch('/api/session', { cache: 'no-store', redirect: 'manual' });
+      if (r.type === 'opaqueredirect' || !r.ok) up = true;
+      else if (!(await r.json()).loggedIn) up = true;
+    } catch (e) {
+      if (proto === 'http:') {
+        await new Promise(r => setTimeout(r, 8000));
+        up = true;
+      }
+    }
+  }
+  location.href = target;
 }
 
 // -- Scan controls --

@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"net-finder/internal/auth"
 	"net-finder/internal/logx"
 	"net-finder/internal/netutil"
 	"net-finder/internal/settings"
@@ -20,6 +21,7 @@ var execProcess = syscall.Exec
 // settingsAPI serves /api/settings and /api/restart.
 type settingsAPI struct {
 	store       *settings.Store
+	am          *auth.Manager
 	running     settings.Settings
 	locked      []string
 	ifaceExists func(string) bool
@@ -32,12 +34,13 @@ type settingsAPI struct {
 	restarting   atomic.Bool
 }
 
-func newSettingsAPI(st *settings.Store, running settings.Settings, locked []string) *settingsAPI {
+func newSettingsAPI(st *settings.Store, am *auth.Manager, running settings.Settings, locked []string) *settingsAPI {
 	if locked == nil {
 		locked = []string{}
 	}
 	return &settingsAPI{
 		store:        st,
+		am:           am,
 		running:      running,
 		locked:       locked,
 		ifaceExists:  settings.InterfaceExists,
@@ -63,11 +66,19 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 				"pendingRestart": settings.PendingRestart(a.running, stored, a.locked),
 			})
 		case http.MethodPut:
-			var p settings.Patch
+			var body struct {
+				settings.Patch
+				CurrentPassword string `json:"currentPassword"`
+			}
 			dec := json.NewDecoder(r.Body)
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&p); err != nil {
+			if err := dec.Decode(&body); err != nil {
 				jsonError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+				return
+			}
+			p := body.Patch
+			if p.HTTPS != nil && p.HTTPS.Enabled != nil && !*p.HTTPS.Enabled && a.store.Get().HTTPS.Enabled &&
+				!reauth(w, r, a.am, body.CurrentPassword) {
 				return
 			}
 			stored, changes, err := a.store.Update(p, a.locked, a.ifaceExists)

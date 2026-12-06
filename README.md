@@ -26,7 +26,8 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
-- **Settings screen** - The Settings button in the header opens tabs for the General options (the command-line values below), email alerts, the account and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs
+- **Settings screen** - The Settings button in the header opens tabs for the General options (the command-line values below), logs, email alerts, HTTPS, the account and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs
+- **HTTPS** - The web UI is served over HTTPS by default with a self-signed certificate made on first start; `http://` on the same port redirects to it. The certificate can be renewed or replaced with your own from the settings screen without a restart
 - **Login** - The web UI and API need a login. One account; on first start a random initial password is written to a file only root can read, and the first login with it sets the real username and password. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
 - **Export and compare** - Export JSON saves every list the dashboard shows (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; Export CSV saves the table of the current tab, honouring its subnet checkboxes and search. Compare reads a JSON export back and lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
@@ -133,12 +134,12 @@ sudo ./net-finder -mode ipv4
 sudo ./net-finder -auto=false
 ```
 
-The web dashboard opens automatically at `http://localhost:9090` (or your chosen port).
+The web dashboard opens automatically at `https://localhost:9090` (or your chosen port). The browser warns about the self-signed certificate on the first visit; see [HTTPS](#https).
 
 ### First login
 
 1. On the first start Net Finder writes a random password to `~/.config/net-finder/initial-password` (mode 0600; for root that is `/root/.config/net-finder/`). With `docker compose` the file appears as `./config/initial-password`. The log names the file but never prints the password.
-2. Open the dashboard, leave the username empty and log in with that password.
+2. Open the dashboard (`https://<host>:9090`; `http://` redirects there), accept the browser's warning about the self-signed certificate (see [HTTPS](#https)), leave the username empty and log in with that password.
 3. Choose your username and password (at least 8 characters). The initial password stops working and its file is deleted.
 
 Change the username or password in the Account tab of the settings screen (the button with your username in the header opens it). If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
@@ -160,6 +161,18 @@ Log lines go to stderr as before, now with a level: `2026/12/06 11:52:16 [INFO] 
 | Compress | on | Rotated files are gzipped |
 
 The log file is created with mode 0600 and its folder with mode 0700.
+
+### HTTPS
+
+The web UI is served over HTTPS by default, so the password and the session cookie never cross the network in the clear.
+
+- On the first start Net Finder makes a self-signed certificate (ECDSA P-256, valid 825 days) for `localhost`, the host name and the machine's addresses, and keeps it in `~/.config/net-finder/tls/` as `cert.pem` and `key.pem` (mode 0600 each, folder 0700; `./config/tls/` with `docker compose`). The log prints its SHA-256 fingerprint.
+- Because the certificate is self-signed, the browser warns on the first visit. Check that the fingerprint matches the one in the log or the HTTPS tab, then continue. The certificate is limited by name constraints to this machine's own names and addresses, so trusting it in the browser or the OS cannot make it vouch for any other site.
+- `http://` addresses keep working: plain HTTP to the same port is answered with a 307 redirect to `https://` on that port, for host names and addresses the certificate covers.
+- The HTTPS tab of the settings screen shows the certificate (subject, issuer, names, validity, days left), makes a new self-signed one, or replaces it with your own certificate chain and private key in PEM (the server certificate first). An encrypted key is accepted with its passphrase in two forms: PKCS#8 `ENCRYPTED PRIVATE KEY` with PBES2 (PBKDF2 and AES-CBC, as `openssl genpkey ... -aes256` and `openssl pkcs8 -topk8 -v2 aes-256-cbc` write it), and the older `Proc-Type: 4,ENCRYPTED` form (`openssl ec -aes256`, `openssl rsa -aes256`). The passphrase only decrypts the key, which is stored unencrypted with mode 0600; it is not stored or logged. Renewing and replacing apply to new connections at once, without a restart, and need the current password. A certificate saved while HTTPS is off is used once HTTPS is on.
+- A stored certificate that is missing, unreadable, expired or does not match its key is replaced with a new self-signed one at start, and the log says why. If no certificate can be prepared, Net Finder stops instead of falling back to plain HTTP.
+- `Strict-Transport-Security` (30 days) is sent only with a certificate issued by a CA, never with the self-signed one.
+- To turn HTTPS off, untick it in the HTTPS tab (this needs the current password) and restart, or set `"https": {"enabled": false}` in `settings.json` and restart. The restart button opens the page again on the new scheme.
 
 ## How It Works
 
@@ -207,10 +220,13 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/security/dns` | GET | DNS spoofing alerts |
 | `/api/mode` | GET | Current IP version mode |
 | `/api/interfaces` | GET | Available network interfaces |
-| `/api/settings` | GET/PUT | Saved settings, the values running now, the fields locked by command-line flags and the saved values waiting for a restart; PUT changes only the fields it sends |
+| `/api/settings` | GET/PUT | Saved settings, the values running now, the fields locked by command-line flags and the saved values waiting for a restart; PUT changes only the fields it sends, and turning `https.enabled` off also needs `currentPassword` (a wrong one is 403 with `code: "bad_credentials"`) |
 | `/api/restart` | GET/POST | POST restarts Net Finder in place (same binary, arguments and environment) so saved settings take effect |
 | `/api/logs` | GET | The last log lines kept in memory: `?lines=N` (default 200, at most 2000) returns `{lines: [{time, level, message}], max, file: {enabled, path, size}}` |
 | `/api/logs/download` | GET | The current log file as a `text/plain` attachment, or the lines kept in memory when no file is written |
+| `/api/certificate` | GET | The HTTPS certificate in use: `{fingerprintSha256, subject, issuer, selfSigned, hosts, notBefore, notAfter, daysRemaining, certPem, httpsEnabled, httpsRunning}`. The private key is never returned |
+| `/api/certificate` | PUT | Replace the certificate with `{certPem, keyPem, keyPassphrase, currentPassword}`; returns `{certificate, previousFingerprintSha256, warning, httpsRunning}` |
+| `/api/certificate/renew` | POST | Make a new self-signed certificate with `{currentPassword}`; returns `{certificate, previousFingerprintSha256, httpsRunning}` |
 | `/api/alerts` | GET/POST/DELETE | Manage email alert configurations |
 | `/api/alerts/test` | POST | Send a test alert email |
 

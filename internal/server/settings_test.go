@@ -28,7 +28,7 @@ func newSettingsServer(t *testing.T, running settings.Settings, locked []string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := newSettingsAPI(st, running, locked)
+	api := newSettingsAPI(st, am, running, locked)
 	api.ifaceExists = func(n string) bool { return n == "eth0" }
 	api.restartDelay = 10 * time.Millisecond
 	api.cleanup = func() {}

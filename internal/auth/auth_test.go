@@ -189,6 +189,32 @@ func TestChangeAccount(t *testing.T) {
 	}
 }
 
+func TestVerifyPassword(t *testing.T) {
+	m, s, _, _ := setUp(t)
+	ip := "192.0.2.60"
+	if err := m.VerifyPassword(s.Token, "correct horse", ip); err != nil {
+		t.Fatalf("right password: %v", err)
+	}
+	if err := m.VerifyPassword("no such token", "correct horse", ip); !errors.Is(err, ErrNotSetup) {
+		t.Fatalf("unknown session: %v", err)
+	}
+	for i := 0; i < ipFreeFails; i++ {
+		if err := m.VerifyPassword(s.Token, "wrong", ip); !errors.Is(err, ErrBadCredentials) {
+			t.Fatalf("try %d: %v", i+1, err)
+		}
+	}
+	// The failures lock the address out, for this and for login.
+	if err := m.VerifyPassword(s.Token, "correct horse", ip); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("after %d failures: %v", ipFreeFails, err)
+	}
+	if _, err := m.Login("admin", "correct horse", ip); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("login after %d failures: %v", ipFreeFails, err)
+	}
+	if m.Session(s.Token) == nil {
+		t.Fatal("a wrong password ended the session")
+	}
+}
+
 func TestLogout(t *testing.T) {
 	m, s, _, _ := setUp(t)
 	m.Logout(s.Token)

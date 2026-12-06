@@ -23,6 +23,7 @@ import (
 	"net-finder/internal/scanner"
 	"net-finder/internal/server"
 	"net-finder/internal/settings"
+	"net-finder/internal/tlscert"
 )
 
 var version string
@@ -140,6 +141,28 @@ func main() {
 	}
 	if initialPassPath != "" {
 		logx.Infof("No web UI account yet: log in with the password in %s (leave the username empty) to set one up", initialPassPath)
+	}
+
+	certs := tlscert.New(configDir)
+	if run.HTTPS.Enabled {
+		reason, err := certs.LoadOrCreate(time.Now())
+		if err != nil {
+			logx.Fatalf("HTTPS certificate in %s: %v (to serve plain HTTP instead, set \"https\": {\"enabled\": false} in %s)", certs.Dir(), err, store.Path())
+		}
+		leaf := certs.Current().Leaf
+		if reason != "" {
+			logx.Infof("Made a new self-signed HTTPS certificate in %s: %s", certs.Dir(), reason)
+		}
+		logx.Infof("HTTPS certificate: SHA-256 %s, valid until %s, for %s",
+			tlscert.Fingerprint(leaf), leaf.NotAfter.Format(time.RFC3339), strings.Join(tlscert.Hosts(leaf), ", "))
+	} else {
+		// Say why a certificate that is there cannot be used; having none
+		// yet is normal while HTTPS is off.
+		_, statErr := os.Stat(filepath.Join(certs.Dir(), "cert.pem"))
+		if problem := certs.Load(time.Now()); problem != "" && statErr == nil {
+			logx.Infof("Stored HTTPS certificate in %s is not usable (%s); a new one is made when HTTPS is turned on", certs.Dir(), problem)
+		}
+		logx.Infof("HTTPS is off (%s): the web UI is served over plain HTTP", store.Path())
 	}
 
 	mode := models.IPMode(run.Mode)
@@ -295,13 +318,21 @@ func main() {
 	}
 
 	// Try to open browser
-	addr := fmt.Sprintf("http://localhost:%d", run.Port)
+	scheme := "http"
+	if run.HTTPS.Enabled {
+		scheme = "https"
+	}
+	addr := fmt.Sprintf("%s://localhost:%d", scheme, run.Port)
 	go func() {
 		time.Sleep(500 * time.Millisecond)
 		openBrowser(addr)
 	}()
 
-	logx.Infof("Web server starting: %s", addr)
+	if run.HTTPS.Enabled {
+		logx.Infof("Web server starting: %s (http:// on the same port redirects to it)", addr)
+	} else {
+		logx.Infof("Web server starting: %s", addr)
+	}
 	if err := server.StartWebServer(server.Config{
 		Port:     run.Port,
 		Scanner:  sc,
@@ -312,13 +343,15 @@ func main() {
 		Settings: store,
 		Running:  run,
 		Locked:   locked,
+		TLS:      certs,
 	}); err != nil {
 		fatalf("Web server failed: %v", err)
 	}
 }
 
 // configDirPath is ~/.config/net-finder, where the alert rules, the web UI
-// account and settings.json are kept (the docker image mounts ./config there).
+// account, settings.json and the HTTPS certificate are kept (the docker
+// image mounts ./config there).
 func configDirPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

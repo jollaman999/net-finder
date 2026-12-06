@@ -24,7 +24,8 @@
   - **DNS 스푸핑 탐지** - 여러 DNS 서버의 응답을 비교하여 불일치 및 비정상적으로 빠른 응답을 감지
 - **이메일 알림** - 서브넷별 이메일 알림 설정 (IPv4/IPv6 이벤트 별도 선택), 암호화된 설정 저장 (AES-256-GCM)
 - **웹 대시보드** - 실시간 스캔 진행률, 호스트 목록, 충돌 알림, 프로토콜 정보를 표시하는 싱글 페이지 웹 UI, 다국어 지원 (한국어, 영어, 일본어, 중국어)
-- **설정 화면** - 상단의 설정 버튼으로 엽니다. 일반(아래 명령줄 옵션과 같은 값), 알림(이메일), 계정, 서비스(그 자리에서 재시작) 탭이 있고, 재시작해야 반영되는 저장값은 탭 위에 따로 보여 줍니다
+- **설정 화면** - 상단의 설정 버튼으로 엽니다. 일반(아래 명령줄 옵션과 같은 값), 로그, 알림(이메일), HTTPS, 계정, 서비스(그 자리에서 재시작) 탭이 있고, 재시작해야 반영되는 저장값은 탭 위에 따로 보여 줍니다
+- **HTTPS** - 웹 UI 는 기본으로 HTTPS 로 제공되고, 처음 시작할 때 자체 서명 인증서를 만듭니다. 같은 포트의 `http://` 는 https 로 넘어갑니다. 인증서는 설정 화면에서 재시작 없이 재발급하거나 내 인증서로 교체할 수 있습니다
 - **로그인** - 웹 UI 와 API 는 로그인해야 씁니다. 계정은 하나이고, 처음 시작할 때 root 만 읽을 수 있는 파일에 무작위 초기 비밀번호를 쓰며, 그 비밀번호로 처음 로그인하면 실제 아이디·비밀번호를 정합니다. 세션은 HttpOnly 쿠키와 CSRF 토큰을 쓰고, 로그인 실패는 횟수를 제한합니다
 - **내보내기와 비교** - JSON 내보내기는 화면의 모든 목록(호스트, 충돌, DHCP, HSRP/VRRP, LLDP/CDP, 보안 알림)을 파일 하나로 저장합니다. CSV 내보내기는 지금 탭의 표를 서브넷 선택과 검색어를 반영해 저장합니다. 비교는 예전 JSON 을 읽어 그 뒤 달라진 것을 보여 줍니다: 새로 생긴 호스트, 사라진 호스트, 같은 IP 의 MAC 변경, 호스트명·제조사·서비스 변경, IP 충돌 발생·해소. 서버에는 아무것도 저장하지 않습니다
 
@@ -128,12 +129,12 @@ sudo ./net-finder -mode ipv4
 sudo ./net-finder -auto=false
 ```
 
-웹 대시보드는 `http://localhost:9090` (또는 지정한 포트)에서 자동으로 열립니다.
+웹 대시보드는 `https://localhost:9090` (또는 지정한 포트)에서 자동으로 열립니다. 처음 접속할 때 자체 서명 인증서라 브라우저가 경고합니다. [HTTPS](#https) 를 보세요.
 
 ### 첫 로그인
 
 1. 처음 시작하면 Net Finder 가 무작위 비밀번호를 `~/.config/net-finder/initial-password` 에 씁니다 (권한 0600, root 로 실행하면 `/root/.config/net-finder/`). `docker compose` 로 실행하면 `./config/initial-password` 에 생깁니다. 로그에는 파일 위치만 나오고 비밀번호는 나오지 않습니다.
-2. 대시보드를 열고 아이디는 비워 둔 채 그 비밀번호로 로그인합니다.
+2. 대시보드(`https://<호스트>:9090`, `http://` 로 열어도 그리로 넘어감)를 열고 자체 서명 인증서에 대한 브라우저 경고를 넘긴 뒤([HTTPS](#https) 참고), 아이디는 비워 둔 채 그 비밀번호로 로그인합니다.
 3. 쓸 아이디와 비밀번호(8자 이상)를 정합니다. 초기 비밀번호는 더 이상 쓸 수 없고 파일은 지워집니다.
 
 아이디·비밀번호는 설정 화면의 계정 탭에서 바꿉니다 (상단의 아이디 버튼이 그 탭을 엽니다). 비밀번호를 잊었으면 Net Finder 를 멈추고 `sudo ./net-finder -reset-password` (docker 는 `docker compose run --rm net-finder -reset-password`) 를 실행한 뒤 1번부터 다시 합니다.
@@ -155,6 +156,18 @@ sudo ./net-finder -auto=false
 | 압축 | 켬 | 이름을 바꾼 옛 파일을 gzip 으로 압축 |
 
 로그 파일은 권한 0600, 폴더는 0700 으로 만듭니다.
+
+### HTTPS
+
+웹 UI 는 기본으로 HTTPS 로 제공되어 비밀번호와 세션 쿠키가 네트워크에 평문으로 다니지 않습니다.
+
+- 처음 시작할 때 `localhost`, 호스트명, 장비의 주소로 자체 서명 인증서(ECDSA P-256, 825일)를 만들어 `~/.config/net-finder/tls/` 에 `cert.pem`, `key.pem` 으로 둡니다 (둘 다 권한 0600, 폴더 0700, `docker compose` 는 `./config/tls/`). 로그에 SHA-256 지문이 찍힙니다.
+- 자체 서명 인증서라 처음 접속할 때 브라우저가 경고합니다. 지문이 로그나 HTTPS 탭의 지문과 같은지 확인하고 넘어가세요. 이 인증서는 이름 제약(Name Constraints)으로 이 장비의 이름과 주소에만 쓰이게 묶여 있어서, 브라우저나 OS 에 신뢰시켜도 다른 사이트를 보증하지 못합니다.
+- `http://` 주소도 그대로 열립니다. 같은 포트로 온 평문 HTTP 는 그 포트의 `https://` 로 307 리다이렉트합니다. 인증서에 들어 있는 호스트명·주소일 때만 보냅니다.
+- 설정 화면의 HTTPS 탭에서 인증서(주체, 발급자, 이름, 유효 기간, 남은 날)를 보고, 새 자체 서명 인증서를 만들거나, 내 인증서 체인과 개인 키(PEM, 서버 인증서를 먼저)로 교체합니다. 암호 걸린 키는 키 비밀번호와 함께 두 형식을 받습니다: PBES2(PBKDF2 와 AES-CBC)로 암호화한 PKCS#8 `ENCRYPTED PRIVATE KEY`(`openssl genpkey ... -aes256`, `openssl pkcs8 -topk8 -v2 aes-256-cbc` 가 쓰는 형식)와 옛 `Proc-Type: 4,ENCRYPTED` 형식(`openssl ec -aes256`, `openssl rsa -aes256`). 키 비밀번호는 키를 푸는 데만 쓰고 저장하거나 로그에 남기지 않으며, 키는 암호 없이 권한 0600 으로 저장합니다. 재발급과 교체는 재시작 없이 새 연결부터 바로 반영되고, 현재 비밀번호가 필요합니다. HTTPS 가 꺼져 있을 때 저장한 인증서는 HTTPS 를 켜면 씁니다.
+- 저장된 인증서가 없거나, 읽을 수 없거나, 만료됐거나, 키와 짝이 맞지 않으면 시작할 때 새 자체 서명 인증서를 만들고 이유를 로그에 남깁니다. 인증서를 준비하지 못하면 평문 HTTP 로 내려가지 않고 멈춥니다.
+- `Strict-Transport-Security`(30일)는 CA 가 발급한 인증서일 때만 보내고, 자체 서명 인증서일 때는 보내지 않습니다.
+- HTTPS 를 끄려면 HTTPS 탭에서 체크를 풀고 저장한 뒤(현재 비밀번호 필요) 재시작하거나, `settings.json` 의 `"https": {"enabled": false}` 로 바꾸고 재시작합니다. 재시작 버튼은 바뀐 스킴으로 페이지를 다시 엽니다.
 
 ## 동작 방식
 
@@ -200,10 +213,13 @@ sudo ./net-finder -auto=false
 | `/api/security/dns` | GET | DNS 스푸핑 알림 |
 | `/api/mode` | GET | 현재 IP 버전 모드 |
 | `/api/interfaces` | GET | 사용 가능한 네트워크 인터페이스 |
-| `/api/settings` | GET/PUT | 저장된 설정, 지금 도는 값, 명령줄 플래그로 잠긴 칸, 재시작을 기다리는 저장값. PUT 은 보낸 칸만 바꿈 |
+| `/api/settings` | GET/PUT | 저장된 설정, 지금 도는 값, 명령줄 플래그로 잠긴 칸, 재시작을 기다리는 저장값. PUT 은 보낸 칸만 바꾸고, `https.enabled` 를 끌 때는 `currentPassword` 도 필요 (틀리면 403, `code: "bad_credentials"`) |
 | `/api/restart` | GET/POST | POST 는 같은 실행 파일·인자·환경으로 그 자리에서 다시 시작해 저장한 설정을 반영 |
 | `/api/logs` | GET | 메모리에 남긴 최근 로그 줄. `?lines=N`(기본 200, 최대 2000), 응답은 `{lines: [{time, level, message}], max, file: {enabled, path, size}}` |
 | `/api/logs/download` | GET | 지금 쓰는 로그 파일을 `text/plain` 첨부로 내려줌. 파일 저장이 꺼져 있으면 메모리에 남긴 줄 |
+| `/api/certificate` | GET | 지금 쓰는 HTTPS 인증서: `{fingerprintSha256, subject, issuer, selfSigned, hosts, notBefore, notAfter, daysRemaining, certPem, httpsEnabled, httpsRunning}`. 개인 키는 주지 않음 |
+| `/api/certificate` | PUT | `{certPem, keyPem, keyPassphrase, currentPassword}` 로 인증서 교체. 응답은 `{certificate, previousFingerprintSha256, warning, httpsRunning}` |
+| `/api/certificate/renew` | POST | `{currentPassword}` 로 새 자체 서명 인증서를 만듦. 응답은 `{certificate, previousFingerprintSha256, httpsRunning}` |
 | `/api/alerts` | GET/POST/DELETE | 이메일 알림 설정 관리 |
 | `/api/alerts/test` | POST | 테스트 알림 이메일 발송 |
 

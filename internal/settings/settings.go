@@ -52,11 +52,17 @@ type Log struct {
 	File  LogFile `json:"file"`
 }
 
+// HTTPS is whether the web UI is served over HTTPS.
+type HTTPS struct {
+	Enabled bool `json:"enabled"`
+}
+
 // Settings is the whole file. General is embedded so its fields sit at the
 // top level of the JSON; later sections go in their own objects.
 type Settings struct {
 	General
-	Log Log `json:"log"`
+	Log   Log   `json:"log"`
+	HTTPS HTTPS `json:"https"`
 }
 
 // GeneralPatch is a partial update of General: a nil field is left alone.
@@ -88,10 +94,16 @@ type LogPatch struct {
 	File  *LogFilePatch `json:"file,omitempty"`
 }
 
+// HTTPSPatch is a partial update of HTTPS.
+type HTTPSPatch struct {
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
 // Patch is a partial update of Settings, shaped like it.
 type Patch struct {
 	GeneralPatch
-	Log *LogPatch `json:"log,omitempty"`
+	Log   *LogPatch   `json:"log,omitempty"`
+	HTTPS *HTTPSPatch `json:"https,omitempty"`
 }
 
 // Defaults are the values used when neither the file nor the command line
@@ -113,7 +125,7 @@ func Defaults() Settings {
 			MaxAgeDays: 30,
 			Compress:   true,
 		},
-	}}
+	}, HTTPS: HTTPS{Enabled: true}}
 }
 
 // LogDir is the directory the log file goes in when no path is set.
@@ -224,6 +236,10 @@ var fields = []field{
 		func(s *Settings) any { return s.Log.File.Compress },
 		func(d, s *Settings) { d.Log.File.Compress = s.Log.File.Compress },
 		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).Compress, &s.Log.File.Compress) }},
+	{"https.enabled", "", AppliedRestart,
+		func(s *Settings) any { return s.HTTPS.Enabled },
+		func(d, s *Settings) { d.HTTPS.Enabled = s.HTTPS.Enabled },
+		func(p *Patch, s *Settings) bool { return p.HTTPS != nil && patchOne(p.HTTPS.Enabled, &s.HTTPS.Enabled) }},
 }
 
 // Log file limits accepted by Validate.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"net-finder/internal/models"
 	"net-finder/internal/scanner"
 	"net-finder/internal/settings"
+	"net-finder/internal/tlscert"
 )
 
 //go:embed web/index.html
@@ -31,6 +33,10 @@ type Config struct {
 	Settings *settings.Store
 	Running  settings.Settings // values the process started with
 	Locked   []string          // settings fields set on the command line
+
+	// TLS is the HTTPS certificate. It is served when Running.HTTPS is on,
+	// and can be replaced from the web UI either way.
+	TLS *tlscert.Store
 }
 
 // StartWebServer starts the HTTP server with API endpoints
@@ -39,8 +45,11 @@ func StartWebServer(cfg Config) error {
 	currentIface, version := cfg.Iface, cfg.Version
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
-	newSettingsAPI(cfg.Settings, cfg.Running, cfg.Locked).register(mux)
+	newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked).register(mux)
 	registerLogs(mux)
+	if cfg.TLS != nil {
+		(&certAPI{certs: cfg.TLS, am: am, settings: cfg.Settings, running: cfg.Running.HTTPS.Enabled, now: time.Now}).register(mux)
+	}
 
 	// Serve SPA
 	webSub, err := fs.Sub(webFS, "web")
@@ -296,12 +305,22 @@ func StartWebServer(cfg Config) error {
 	// from another site, the login form included.
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%d", port),
-		Handler:           logMiddleware(http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux)))),
+		Handler:           logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
-	return server.ListenAndServe()
+	if !cfg.Running.HTTPS.Enabled {
+		return server.ListenAndServe()
+	}
+	if cfg.TLS == nil || cfg.TLS.Current() == nil {
+		return fmt.Errorf("HTTPS is on but no certificate is loaded")
+	}
+	ln, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	return serveHTTPS(ln, server, port, cfg.TLS)
 }
 
 // alertView is an alert rule as the API hands it out: the SMTP password is

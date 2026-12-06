@@ -372,6 +372,33 @@ func (m *Manager) ChangeAccount(token, current, username, password, ip string) (
 	return m.restartSessionsLocked(username), nil
 }
 
+// VerifyPassword checks the account's current password for the session
+// behind token, before a change that needs it again. Failures count
+// against ip's login rate limit.
+func (m *Manager) VerifyPassword(token, password, ip string) error {
+	now := m.now()
+	m.mu.Lock()
+	s := m.sessions[token]
+	acct := m.acct
+	if s == nil || s.Setup || acct == nil {
+		m.mu.Unlock()
+		return ErrNotSetup
+	}
+	if !m.limit.allow(ip, now) {
+		m.mu.Unlock()
+		return ErrRateLimited
+	}
+	m.mu.Unlock()
+
+	if !m.verify(acct, password) {
+		m.mu.Lock()
+		m.limit.fail(ip, m.now())
+		m.mu.Unlock()
+		return ErrBadCredentials
+	}
+	return nil
+}
+
 func (m *Manager) saveLocked(a *account) error {
 	b, err := json.MarshalIndent(a, "", "  ")
 	if err != nil {

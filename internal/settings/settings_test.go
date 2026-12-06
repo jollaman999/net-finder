@@ -384,3 +384,38 @@ func TestUpdateLog(t *testing.T) {
 		t.Fatalf("size 0: %v", err)
 	}
 }
+
+func TestHTTPS(t *testing.T) {
+	dir := t.TempDir()
+	// A file written before HTTPS existed turns it on, like a new install.
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(`{"port": 8080}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := st.Get()
+	if !running.HTTPS.Enabled || running.Port != 8080 {
+		t.Fatalf("old file: %+v", running)
+	}
+
+	got, changes, err := st.Update(Patch{HTTPS: &HTTPSPatch{Enabled: ptr(false)}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Change{{"https.enabled", true, false, "restart"}}; !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes %+v, want %+v", changes, want)
+	}
+	if want := []Pending{{"https.enabled", true, false}}; !reflect.DeepEqual(PendingRestart(running, got, nil), want) {
+		t.Fatalf("pending %+v", PendingRestart(running, got, nil))
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, FileName))
+	if !strings.Contains(string(b), `"https": {`) || !strings.Contains(string(b), `"enabled": false`) {
+		t.Fatalf("file:\n%s", b)
+	}
+	again, err := Load(dir)
+	if err != nil || again.Get().HTTPS.Enabled {
+		t.Fatalf("reloaded %+v %v", again.Get().HTTPS, err)
+	}
+}
