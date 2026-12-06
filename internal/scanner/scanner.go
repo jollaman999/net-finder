@@ -155,6 +155,13 @@ func (s *Scanner) Start() {
 	s.active = true
 	s.stopCh = make(chan struct{})
 	s.bgStopCh = make(chan struct{})
+	s.state.Mu.Lock()
+	s.state.Status = "running"
+	s.state.Progress = models.ProgressInfo{}
+	s.state.Mu.Unlock()
+	s.noteScanMu.Lock()
+	s.noteScanTotal, s.noteScanDone = 0, 0
+	s.noteScanMu.Unlock()
 	go s.run(s.gen, s.stopCh, s.bgStopCh)
 }
 
@@ -502,7 +509,6 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.state.Mu.Unlock()
 
 	s.state.Mu.Lock()
-	s.state.Status = "running"
 	s.state.Hosts = nil
 	s.state.Conflicts = nil
 	s.state.DHCPServers = nil
