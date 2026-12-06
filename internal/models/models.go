@@ -128,12 +128,12 @@ type NDPSpoofAlert struct {
 	NewVendor  string   `json:"newVendor,omitempty"`
 	OldMACs    []string `json:"oldMACs,omitempty"`
 	OldVendors []string `json:"oldVendors,omitempty"`
-	AlertType string `json:"alertType"`
-	Severity  string `json:"severity"`
-	Message   string `json:"message"`
-	Count     int    `json:"count"`
-	FirstSeen string `json:"firstSeen"`
-	Timestamp string `json:"timestamp"`
+	AlertType  string   `json:"alertType"`
+	Severity   string   `json:"severity"`
+	Message    string   `json:"message"`
+	Count      int      `json:"count"`
+	FirstSeen  string   `json:"firstSeen"`
+	Timestamp  string   `json:"timestamp"`
 }
 
 // HSRPEntry represents an HSRP advertisement
@@ -201,13 +201,13 @@ type ARPSpoofAlert struct {
 	NewVendor  string   `json:"newVendor,omitempty"`
 	OldMACs    []string `json:"oldMACs,omitempty"`
 	OldVendors []string `json:"oldVendors,omitempty"`
-	AlertType string `json:"alertType"`
-	Severity  string `json:"severity"`
-	Message   string `json:"message"`
-	Count     int    `json:"count"`
-	FirstSeen string `json:"firstSeen"`
-	Timestamp string `json:"timestamp"`
-	Subnet    string `json:"subnet"`
+	AlertType  string   `json:"alertType"`
+	Severity   string   `json:"severity"`
+	Message    string   `json:"message"`
+	Count      int      `json:"count"`
+	FirstSeen  string   `json:"firstSeen"`
+	Timestamp  string   `json:"timestamp"`
+	Subnet     string   `json:"subnet"`
 }
 
 // DNSSpoofAlert represents a DNS spoofing alert
@@ -225,22 +225,22 @@ type DNSSpoofAlert struct {
 
 // ScanState holds all scan results
 type ScanState struct {
-	Mu              sync.RWMutex       `json:"-"`
-	Status          string             `json:"status"`
-	Progress        ProgressInfo       `json:"progress"`
-	Hosts           []HostEntry        `json:"hosts"`
-	Conflicts       []ConflictEntry    `json:"conflicts"`
-	DHCPServers     []DHCPServerJSON   `json:"dhcpServers"`
-	DHCPv6Servers   []DHCPv6ServerJSON `json:"dhcpv6Servers"`
-	HSRPEntries     []HSRPEntry        `json:"hsrpEntries"`
-	VRRPEntries     []VRRPEntry        `json:"vrrpEntries"`
-	LLDPNeighbors   []LLDPNeighbor     `json:"lldpNeighbors"`
-	CDPNeighbors    []CDPNeighbor      `json:"cdpNeighbors"`
-	Hostnames       []HostnameEntry    `json:"hostnames"`
-	ARPAlerts       []ARPSpoofAlert    `json:"arpAlerts"`
-	DNSAlerts       []DNSSpoofAlert    `json:"dnsAlerts"`
-	NDPAlerts       []NDPSpoofAlert    `json:"ndpAlerts"`
-	IPMode          IPMode             `json:"ipMode"`
+	Mu            sync.RWMutex       `json:"-"`
+	Status        string             `json:"status"`
+	Progress      ProgressInfo       `json:"progress"`
+	Hosts         []HostEntry        `json:"hosts"`
+	Conflicts     []ConflictEntry    `json:"conflicts"`
+	DHCPServers   []DHCPServerJSON   `json:"dhcpServers"`
+	DHCPv6Servers []DHCPv6ServerJSON `json:"dhcpv6Servers"`
+	HSRPEntries   []HSRPEntry        `json:"hsrpEntries"`
+	VRRPEntries   []VRRPEntry        `json:"vrrpEntries"`
+	LLDPNeighbors []LLDPNeighbor     `json:"lldpNeighbors"`
+	CDPNeighbors  []CDPNeighbor      `json:"cdpNeighbors"`
+	Hostnames     []HostnameEntry    `json:"hostnames"`
+	ARPAlerts     []ARPSpoofAlert    `json:"arpAlerts"`
+	DNSAlerts     []DNSSpoofAlert    `json:"dnsAlerts"`
+	NDPAlerts     []NDPSpoofAlert    `json:"ndpAlerts"`
+	IPMode        IPMode             `json:"ipMode"`
 }
 
 // InterfaceInfo for the API
@@ -261,13 +261,13 @@ type AlertConfig struct {
 	EventsV4  []string `json:"eventsV4"`          // IPv4 events (empty = all)
 	EventsV6  []string `json:"eventsV6"`          // IPv6 events (empty = all)
 	Events    []string `json:"events,omitempty"`  // deprecated, migration only
-	Type     string   `json:"type"`             // "email"
-	SmtpHost string   `json:"smtpHost,omitempty"`
-	SmtpPort int      `json:"smtpPort,omitempty"`
-	SmtpFrom string   `json:"smtpFrom,omitempty"` // sender address (From)
-	SmtpTo   string   `json:"smtpTo,omitempty"`
-	SmtpSSL  bool     `json:"smtpSSL,omitempty"`
-	SmtpAuth bool     `json:"smtpAuth,omitempty"`
-	SmtpUser string   `json:"smtpUser,omitempty"` // auth credentials
-	SmtpPass string   `json:"smtpPass,omitempty"`
+	Type      string   `json:"type"`              // "email"
+	SmtpHost  string   `json:"smtpHost,omitempty"`
+	SmtpPort  int      `json:"smtpPort,omitempty"`
+	SmtpFrom  string   `json:"smtpFrom,omitempty"` // sender address (From)
+	SmtpTo    string   `json:"smtpTo,omitempty"`
+	SmtpSSL   bool     `json:"smtpSSL,omitempty"`
+	SmtpAuth  bool     `json:"smtpAuth,omitempty"`
+	SmtpUser  string   `json:"smtpUser,omitempty"` // auth credentials
+	SmtpPass  string   `json:"smtpPass,omitempty"`
 }

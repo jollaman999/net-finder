@@ -65,8 +65,8 @@ func BPFFilterTCPToPort(port uint16) []bpf.RawInstruction {
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x0800, SkipTrue: 0, SkipFalse: 6},
 		bpf.LoadAbsolute{Off: offIPProto, Size: 1},
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 6, SkipTrue: 0, SkipFalse: 4}, // TCP
-		bpf.LoadMemShift{Off: 14},           // X = IP header length
-		bpf.LoadIndirect{Off: 16, Size: 2},  // TCP dst port (14 + IHL + 2)
+		bpf.LoadMemShift{Off: 14},                                          // X = IP header length
+		bpf.LoadIndirect{Off: 16, Size: 2},                                 // TCP dst port (14 + IHL + 2)
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: uint32(port), SkipTrue: 0, SkipFalse: 1},
 		bpf.RetConstant{Val: 65536},
 		bpf.RetConstant{Val: 0},
@@ -158,8 +158,8 @@ func BPFFilterNDP() []bpf.RawInstruction {
 		bpf.LoadAbsolute{Off: offEtherType, Size: 2},
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x86DD, SkipTrue: 0, SkipFalse: 5},
 		bpf.LoadAbsolute{Off: offIP6NextHdr, Size: 1},
-		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 58, SkipTrue: 0, SkipFalse: 3}, // ICMPv6
-		bpf.LoadAbsolute{Off: offIP6UDPSrc, Size: 1},                          // ICMPv6 type at offset 54
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 58, SkipTrue: 0, SkipFalse: 3},  // ICMPv6
+		bpf.LoadAbsolute{Off: offIP6UDPSrc, Size: 1},                         // ICMPv6 type at offset 54
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 135, SkipTrue: 1, SkipFalse: 0}, // NS
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 136, SkipTrue: 0, SkipFalse: 1}, // NA
 		bpf.RetConstant{Val: 65536},
@@ -190,7 +190,7 @@ func BPFFilterDHCPv6() []bpf.RawInstruction {
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x86DD, SkipTrue: 0, SkipFalse: 8},
 		bpf.LoadAbsolute{Off: offIP6NextHdr, Size: 1},
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 17, SkipTrue: 0, SkipFalse: 6}, // UDP
-		bpf.LoadAbsolute{Off: offIP6UDPSrc, Size: 2},                          // src port
+		bpf.LoadAbsolute{Off: offIP6UDPSrc, Size: 2},                        // src port
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 546, SkipTrue: 3, SkipFalse: 0},
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 547, SkipTrue: 2, SkipFalse: 0},
 		bpf.LoadAbsolute{Off: offIP6UDPDst, Size: 2}, // dst port

@@ -400,8 +400,8 @@ func synHeader(srcPort, dstPort uint16, seq uint32, buf []byte) []byte {
 	binary.BigEndian.PutUint16(b[0:], srcPort)
 	binary.BigEndian.PutUint16(b[2:], dstPort)
 	binary.BigEndian.PutUint32(b[4:], seq)
-	b[12] = 5 << 4 // data offset: 5 32-bit words
-	b[13] = 0x02   // SYN
+	b[12] = 5 << 4                           // data offset: 5 32-bit words
+	b[13] = 0x02                             // SYN
 	binary.BigEndian.PutUint16(b[14:], 1024) // window
 	return b
 }
