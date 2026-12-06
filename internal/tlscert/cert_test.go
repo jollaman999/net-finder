@@ -490,3 +490,108 @@ func TestIssuedByCA(t *testing.T) {
 		t.Fatal("a CA-issued certificate does not count as one")
 	}
 }
+
+// The key and the certificate are two files. A failed write of the second
+// (a full disk, a crash) used to leave a new key beside the old certificate:
+// the pair no longer matched, and the next start replaced it with a new
+// self-signed certificate, losing an installed CA-issued one.
+func TestPutFailureKeepsThePair(t *testing.T) {
+	cfg := t.TempDir()
+	s := New(cfg)
+	if _, err := s.LoadOrCreate(testNow); err != nil {
+		t.Fatal(err)
+	}
+	old := Fingerprint(s.Current().Leaf)
+
+	writeFile = func(path string, data []byte) error {
+		if strings.HasPrefix(filepath.Base(path), certFile) {
+			return errors.New("no space left on device")
+		}
+		return writeFileAtomic(path, data)
+	}
+	defer func() { writeFile = writeFileAtomic }()
+	if _, err := s.Renew(testNow); err == nil {
+		t.Fatal("Renew reported success although the certificate was not written")
+	}
+	if got := Fingerprint(s.Current().Leaf); got != old {
+		t.Error("the certificate in use changed although it was not stored")
+	}
+	s2 := New(cfg)
+	if p := s2.Load(testNow); p != "" {
+		t.Fatalf("the stored pair no longer loads: %s", p)
+	}
+	if got := Fingerprint(s2.Current().Leaf); got != old {
+		t.Error("the stored certificate is not the old one")
+	}
+}
+
+// A write of the pair that stopped part way, at each point a crash could
+// leave it, loads as one whole pair: the new one when both new files were
+// complete, the old one otherwise.
+func TestLoadFinishesAnInterruptedPut(t *testing.T) {
+	stages := []struct {
+		name    string
+		leave   func(dir string) // turn a finished put back into a stopped one
+		wantNew bool
+	}{
+		{"new key only", func(dir string) {
+			// cert.pem.new was never written: undo the renames and drop it.
+			mv(t, filepath.Join(dir, keyFile), filepath.Join(dir, keyFile+newSuffix))
+			os.Remove(filepath.Join(dir, certFile))
+		}, false},
+		{"both new, none renamed", func(dir string) {
+			mv(t, filepath.Join(dir, keyFile), filepath.Join(dir, keyFile+newSuffix))
+			mv(t, filepath.Join(dir, certFile), filepath.Join(dir, certFile+newSuffix))
+		}, true},
+		{"key renamed, certificate not", func(dir string) {
+			mv(t, filepath.Join(dir, certFile), filepath.Join(dir, certFile+newSuffix))
+		}, true},
+	}
+	for _, st := range stages {
+		t.Run(st.name, func(t *testing.T) {
+			cfg := t.TempDir()
+			s := New(cfg)
+			if _, err := s.LoadOrCreate(testNow); err != nil {
+				t.Fatal(err)
+			}
+			dir := s.Dir()
+			oldCert, _ := os.ReadFile(filepath.Join(dir, certFile))
+			oldKey, _ := os.ReadFile(filepath.Join(dir, keyFile))
+			oldFP := Fingerprint(s.Current().Leaf)
+			if _, err := s.Renew(testNow); err != nil {
+				t.Fatal(err)
+			}
+			newFP := Fingerprint(s.Current().Leaf)
+			st.leave(dir)
+			if !st.wantNew {
+				// The old pair is what a put that stopped early leaves.
+				os.WriteFile(filepath.Join(dir, certFile), oldCert, 0600)
+				os.WriteFile(filepath.Join(dir, keyFile), oldKey, 0600)
+			}
+
+			s2 := New(cfg)
+			if p := s2.Load(testNow); p != "" {
+				t.Fatalf("does not load: %s", p)
+			}
+			want := oldFP
+			if st.wantNew {
+				want = newFP
+			}
+			if got := Fingerprint(s2.Current().Leaf); got != want {
+				t.Errorf("loaded the wrong pair (new wanted: %v)", st.wantNew)
+			}
+			for _, f := range []string{keyFile + newSuffix, certFile + newSuffix} {
+				if _, err := os.Stat(filepath.Join(dir, f)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s left behind", f)
+				}
+			}
+		})
+	}
+}
+
+func mv(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}

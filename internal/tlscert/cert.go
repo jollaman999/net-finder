@@ -134,8 +134,14 @@ func (s *Store) LoadOrCreate(now time.Time) (reason string, err error) {
 }
 
 func (s *Store) read(now time.Time) (*tls.Certificate, string) {
-	certPEM, err1 := os.ReadFile(filepath.Join(s.dir, certFile))
-	keyPEM, err2 := os.ReadFile(filepath.Join(s.dir, keyFile))
+	s.mu.Lock()
+	err := s.finishPut()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Sprintf("cannot finish replacing the certificate in %s: %v", s.dir, err)
+	}
+	certPEM, err1 := os.ReadFile(s.path(certFile))
+	keyPEM, err2 := os.ReadFile(s.path(keyFile))
 	switch {
 	case errors.Is(err1, os.ErrNotExist) || errors.Is(err2, os.ErrNotExist):
 		return nil, "there is no certificate in " + s.dir
@@ -198,13 +204,59 @@ func (s *Store) put(c *tls.Certificate) (*tls.Certificate, error) {
 		return nil, err
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	if err := writeFileAtomic(filepath.Join(s.dir, keyFile), keyPEM); err != nil {
+	// The pair is two files, so neither replaces the one in place until both
+	// are written in full beside them: key.pem.new first, then cert.pem.new.
+	// finishPut renames them in that order, and on the next start a
+	// cert.pem.new left over means both were complete, a key.pem.new alone
+	// means the write stopped half way and the old pair still stands.
+	keyNew, certNew := s.path(keyFile)+newSuffix, s.path(certFile)+newSuffix
+	if err := writeFile(keyNew, keyPEM); err != nil {
+		os.Remove(keyNew)
 		return nil, err
 	}
-	if err := writeFileAtomic(filepath.Join(s.dir, certFile), []byte(ChainPEM(c))); err != nil {
+	if err := writeFile(certNew, []byte(ChainPEM(c))); err != nil {
+		os.Remove(keyNew)
+		os.Remove(certNew)
+		return nil, err
+	}
+	if err := s.finishPut(); err != nil {
 		return nil, err
 	}
 	return s.set(c), nil
+}
+
+const newSuffix = ".new"
+
+func (s *Store) path(name string) string { return filepath.Join(s.dir, name) }
+
+// finishPut completes or drops a write of the pair that put began. The
+// caller holds s.mu.
+func (s *Store) finishPut() error {
+	keyNew, certNew := s.path(keyFile)+newSuffix, s.path(certFile)+newSuffix
+	if _, err := os.Stat(certNew); err != nil {
+		// No complete new pair: drop a lone new key, keep the old pair.
+		if err := os.Remove(keyNew); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := os.Rename(keyNew, s.path(keyFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err // the key was renamed already when it is gone
+	}
+	if err := os.Rename(certNew, s.path(certFile)); err != nil {
+		return err
+	}
+	syncDir(s.dir)
+	return nil
+}
+
+// syncDir makes the renames in dir durable. A failure only weakens that, so
+// it is not reported.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
 }
 
 // Check reads a certificate chain and its private key as they were pasted.
@@ -496,6 +548,9 @@ func ChainPEM(c *tls.Certificate) string {
 
 // writeFileAtomic writes data to path with mode 0600 through a temporary
 // file and a rename, so a crash leaves either the old file or the new one.
+// writeFile is writeFileAtomic; tests replace it to make a write fail.
+var writeFile = writeFileAtomic
+
 func writeFileAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
