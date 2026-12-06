@@ -265,6 +265,19 @@ func main() {
 						}
 					}
 				}
+				// Subnets behind a router send no ARP onto this link, so
+				// neither of the above finds them; the routing table names
+				// them. They are probed at L3, like any remote subnet.
+				var routed []string
+				for _, s := range netutil.RoutedSubnets(iface.Name) {
+					if !coveredBy(s, subnets) {
+						subnets = append(subnets, s)
+						routed = append(routed, s.String())
+					}
+				}
+				if len(routed) > 0 {
+					logx.Infof("Routed subnets from the routing table: %s", strings.Join(routed, ", "))
+				}
 			}
 		}
 	}
@@ -377,4 +390,15 @@ func openBrowser(url string) {
 		return
 	}
 	cmd.Start()
+}
+
+// coveredBy reports whether sn lies inside one of subnets.
+func coveredBy(sn *net.IPNet, subnets []*net.IPNet) bool {
+	ones, _ := sn.Mask.Size()
+	for _, o := range subnets {
+		if oo, _ := o.Mask.Size(); oo <= ones && o.Contains(sn.IP) {
+			return true
+		}
+	}
+	return false
 }

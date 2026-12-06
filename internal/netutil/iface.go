@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sort"
@@ -231,6 +232,60 @@ func GroupMACsByDevice(macs []net.HardwareAddr) [][]net.HardwareAddr {
 	groups = append(groups, current)
 
 	return groups
+}
+
+// RoutedSubnets returns the IPv4 networks the main routing table sends through
+// a gateway on the interface named ifaceName: routed subnets that are reached
+// past a router and so never show up in ARP on the link. Default routes,
+// on-link routes, host routes (/31, /32) and networks wider than a sweep
+// covers are left out.
+func RoutedSubnets(ifaceName string) []*net.IPNet {
+	f, err := os.Open("/proc/net/route")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	return parseRoutedSubnets(f, ifaceName)
+}
+
+func parseRoutedSubnets(r io.Reader, ifaceName string) []*net.IPNet {
+	const rtfReject = 0x0200
+	hexIP := func(s string) net.IP {
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != 4 {
+			return nil
+		}
+		// /proc/net/route stores addresses in host (little-endian) order.
+		return net.IPv4(b[3], b[2], b[1], b[0]).To4()
+	}
+
+	var out []*net.IPNet
+	seen := make(map[string]bool)
+	sc := bufio.NewScanner(r)
+	sc.Scan() // header
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) < 8 || f[0] != ifaceName {
+			continue
+		}
+		dst, gw, mask := hexIP(f[1]), hexIP(f[2]), hexIP(f[7])
+		if dst == nil || gw == nil || mask == nil || dst.IsUnspecified() || gw.IsUnspecified() {
+			continue
+		}
+		if flags, err := strconv.ParseUint(f[3], 16, 32); err != nil || flags&rtfReject != 0 {
+			continue
+		}
+		ones, bits := net.IPMask(mask).Size()
+		if bits != 32 || ones > 30 || 32-ones > maxSweepHostBits {
+			continue
+		}
+		sn := &net.IPNet{IP: dst.Mask(net.IPMask(mask)), Mask: net.IPMask(mask)}
+		if !seen[sn.String()] {
+			seen[sn.String()] = true
+			out = append(out, sn)
+		}
+	}
+	return out
 }
 
 // GetDefaultGateway reads the default gateway from /proc/net/route
