@@ -53,7 +53,9 @@ docker-push: docker-build
 	docker push $(IMAGE):latest
 
 docker-run:
-	docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN $(IMAGE):latest
+	docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN \
+		-v "$(CURDIR)/config:/root/.config/net-finder" -v /etc/machine-id:/etc/machine-id:ro \
+		$(IMAGE):latest
 
 docker-up:
 	VERSION=$(VERSION) docker compose up -d --build

@@ -69,7 +69,7 @@ make uninstall  # /usr/local/bin에서 제거
 ```bash
 make docker-build   # Docker 이미지 빌드 (alpine 기반)
 make docker-push    # 빌드 후 Docker Hub에 푸시
-make docker-run     # 컨테이너 실행 (--network host, NET_RAW/NET_ADMIN)
+make docker-run     # 컨테이너 실행 (--network host, NET_RAW/NET_ADMIN, ./config 마운트)
 make docker-up      # docker compose로 시작 (백그라운드)
 make docker-down    # docker compose 중지
 ```
@@ -78,13 +78,17 @@ Docker로 직접 실행:
 
 ```bash
 docker build -t net-finder .
-docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN net-finder
+docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN \
+  -v "$PWD/config:/root/.config/net-finder" -v /etc/machine-id:/etc/machine-id:ro \
+  net-finder
 ```
 
-원시 패킷 캡처를 위해 `--network host`가 필요합니다. 이미지 이름 뒤에 플래그를 전달할 수 있습니다:
+원시 패킷 캡처를 위해 `--network host`가 필요합니다. `./config` 마운트에 계정, HTTPS 인증서, 설정이 남아 다음 실행에도 이어지고, 초기 비밀번호도 여기에 `./config/initial-password` 로 생깁니다. `/etc/machine-id` 는 저장된 개인 키와 알림 설정을 암호화하는 데 씁니다. 이미지 이름 뒤에 플래그를 전달할 수 있습니다:
 
 ```bash
-docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN net-finder -i eth0 -p 8080
+docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN \
+  -v "$PWD/config:/root/.config/net-finder" -v /etc/machine-id:/etc/machine-id:ro \
+  net-finder -i eth0 -p 8080
 ```
 
 ## 사용법
