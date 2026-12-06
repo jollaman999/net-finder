@@ -13,15 +13,33 @@ import (
 	"net-finder/internal/auth"
 	"net-finder/internal/models"
 	"net-finder/internal/scanner"
+	"net-finder/internal/settings"
 )
 
 //go:embed web/index.html
 var webFS embed.FS
 
+// Config is what StartWebServer serves.
+type Config struct {
+	Port    int
+	Scanner *scanner.Scanner
+	Alerts  *alert.AlertManager
+	Auth    *auth.Manager
+	Iface   string // interface the scanner runs on
+	Version string
+
+	Settings *settings.Store
+	Running  settings.Settings // values the process started with
+	Locked   []string          // settings fields set on the command line
+}
+
 // StartWebServer starts the HTTP server with API endpoints
-func StartWebServer(port int, sc *scanner.Scanner, alertMgr *alert.AlertManager, am *auth.Manager, currentIface string, version string) error {
+func StartWebServer(cfg Config) error {
+	port, sc, alertMgr, am := cfg.Port, cfg.Scanner, cfg.Alerts, cfg.Auth
+	currentIface, version := cfg.Iface, cfg.Version
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
+	newSettingsAPI(cfg.Settings, cfg.Running, cfg.Locked).register(mux)
 
 	// Serve SPA
 	webSub, err := fs.Sub(webFS, "web")

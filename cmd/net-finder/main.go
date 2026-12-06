@@ -22,20 +22,23 @@ import (
 	"net-finder/internal/protocol"
 	"net-finder/internal/scanner"
 	"net-finder/internal/server"
+	"net-finder/internal/settings"
 )
 
 var version string
 
 func main() {
-	ifaceName := flag.String("i", "", "network interface (auto-detect if not specified)")
+	d := settings.Defaults()
+	ifaceName := flag.String("i", d.Interface, "network interface (auto-detect if not specified)")
+	// The -s default is settings.Defaults().Subnets, which is empty.
 	subnetStr := flag.String("s", "", "subnets to scan (comma-separated, e.g. 192.168.1.0/24,10.0.0.0/24)")
-	port := flag.Int("p", 9090, "web server port")
-	autoScan := flag.Bool("auto", true, "auto scan on start")
-	ipModeStr := flag.String("mode", "both", "IP version: ipv4, ipv6, both")
-	arpRate := flag.Int("arp-rate", 10, "max ARP packets/sec (keep low to avoid Dynamic ARP Inspection)")
-	probeRate := flag.Int("probe-rate", 100, "max routed L3 liveness probes per sec")
-	portScanRate := flag.Int("portscan-rate", 500, "ceiling for the adaptive connect-scan rate in conns/sec (fallback service scan)")
-	synRate := flag.Int("syn-rate", 20000, "SYN-scan send rate in packets/sec (full 1-65535 sweep)")
+	port := flag.Int("p", d.Port, "web server port")
+	autoScan := flag.Bool("auto", d.AutoScan, "auto scan on start")
+	ipModeStr := flag.String("mode", d.Mode, "IP version: ipv4, ipv6, both")
+	arpRate := flag.Int("arp-rate", d.ARPRate, "max ARP packets/sec (keep low to avoid Dynamic ARP Inspection)")
+	probeRate := flag.Int("probe-rate", d.ProbeRate, "max routed L3 liveness probes per sec")
+	portScanRate := flag.Int("portscan-rate", d.PortscanRate, "ceiling for the adaptive connect-scan rate in conns/sec (fallback service scan)")
+	synRate := flag.Int("syn-rate", d.SYNRate, "SYN-scan send rate in packets/sec (full 1-65535 sweep)")
 	resetPassword := flag.Bool("reset-password", false, "remove the web UI account, write a new initial password file and exit")
 
 	flag.Usage = func() {
@@ -43,6 +46,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Usage:\n  sudo %s [options]\n\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
+		fmt.Fprintf(os.Stderr, "\nA flag given here wins over the same value in ~/.config/net-finder/%s,\n"+
+			"where the web UI saves its settings.\n", settings.FileName)
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  sudo %s -i eth0 -s 192.168.1.0/24\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  sudo %s -p 9090\n", os.Args[0])
@@ -82,6 +87,33 @@ func main() {
 			"(leave the username empty) and choose a new username and password.\n", p)
 		return
 	}
+
+	// A flag given on the command line wins over settings.json, which wins
+	// over the defaults. The flags given are locked in the web UI.
+	store, err := settings.Load(configDir)
+	if err != nil {
+		log.Fatalf("Settings: %v", err)
+	}
+	given := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	fromFlags := settings.Settings{General: settings.General{
+		Port:         *port,
+		Interface:    *ifaceName,
+		Subnets:      *subnetStr,
+		Mode:         string(models.ParseIPMode(*ipModeStr)),
+		AutoScan:     *autoScan,
+		ARPRate:      *arpRate,
+		ProbeRate:    *probeRate,
+		PortscanRate: *portScanRate,
+		SYNRate:      *synRate,
+	}}
+	run, locked := settings.Resolve(store.Get(), fromFlags, given)
+	if len(locked) > 0 {
+		log.Printf("Settings: %s (set on the command line: %s)", store.Path(), strings.Join(locked, ", "))
+	} else {
+		log.Printf("Settings: %s", store.Path())
+	}
+
 	authMgr, initialPassPath, err := auth.New(configDir)
 	if err != nil {
 		log.Fatalf("Web UI account: %v", err)
@@ -90,20 +122,20 @@ func main() {
 		log.Printf("No web UI account yet: log in with the password in %s (leave the username empty) to set one up", initialPassPath)
 	}
 
-	mode := models.ParseIPMode(*ipModeStr)
+	mode := models.IPMode(run.Mode)
 
 	// Global send-rate caps so the scanner can never burst hard enough to trip
 	// switch storm-control or Dynamic ARP Inspection.
-	netutil.SetARPRate(*arpRate)
-	netutil.SetProbeRate(*probeRate)
+	netutil.SetARPRate(run.ARPRate)
+	netutil.SetProbeRate(run.ProbeRate)
 	// Port scan starts conservatively and adapts up/down within [50, ceiling]
 	// based on responsive-port latency.
 	portScanStart := 200
-	if *portScanRate < portScanStart {
-		portScanStart = *portScanRate
+	if run.PortscanRate < portScanStart {
+		portScanStart = run.PortscanRate
 	}
-	netutil.EnablePortScanAdaptive(50, *portScanRate, portScanStart)
-	netutil.SetSYNScanRate(*synRate)
+	netutil.EnablePortScanAdaptive(50, run.PortscanRate, portScanStart)
+	netutil.SetSYNScanRate(run.SYNRate)
 
 	// The exemption below is keyed on the scan's source port alone, so pick one
 	// nothing else on the host can be using and hold it for the run.
@@ -139,14 +171,14 @@ func main() {
 	// Only the scan's own port is exempted; the rest stays tracked.
 	if err := netutil.InstallScanNotrack(protocol.SYNScanSrcPort()); err != nil {
 		log.Printf("SYN scan is not exempt from conntrack (%v)", err)
-		if limit, why := netutil.ConntrackSafeSYNRate(); limit > 0 && limit < *synRate {
-			log.Printf("Lowering -syn-rate from %d to %d so the sweep cannot fill the conntrack table (%s)", *synRate, limit, why)
+		if limit, why := netutil.ConntrackSafeSYNRate(); limit > 0 && limit < run.SYNRate {
+			log.Printf("Lowering -syn-rate from %d to %d so the sweep cannot fill the conntrack table (%s)", run.SYNRate, limit, why)
 			netutil.SetSYNScanRate(limit)
 		}
 	}
 
 	// Get network interface
-	iface, err := netutil.GetInterfaceForMode(*ifaceName, mode)
+	iface, err := netutil.GetInterfaceForMode(run.Interface, mode)
 	if err != nil {
 		fatalf("Failed to detect interface: %v", err)
 	}
@@ -167,8 +199,8 @@ func main() {
 			}
 			log.Printf("No IPv4 address (proceeding with IPv6 only): %v", err)
 		} else {
-			if *subnetStr != "" {
-				subnets = netutil.ParseSubnets(*subnetStr, iface)
+			if run.Subnets != "" {
+				subnets = netutil.ParseSubnets(run.Subnets, iface)
 			} else {
 				subnets = netutil.ParseSubnets("", iface)
 				discovered, err := protocol.DiscoverSubnets(iface, 5*time.Second)
@@ -204,7 +236,7 @@ func main() {
 		} else {
 			localIPv6 = globalIP
 			linkLocalIPv6 = llIP
-			subnetsV6 = netutil.ParseSubnetsV6(*subnetStr, iface)
+			subnetsV6 = netutil.ParseSubnetsV6(run.Subnets, iface)
 		}
 	}
 
@@ -237,26 +269,36 @@ func main() {
 	alertMgr := alert.NewAlertManager()
 	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets, subnetsV6, mode, alertMgr)
 
-	if *autoScan {
+	if run.AutoScan {
 		log.Println("Auto scan starting...")
 		sc.Start()
 	}
 
 	// Try to open browser
-	addr := fmt.Sprintf("http://localhost:%d", *port)
+	addr := fmt.Sprintf("http://localhost:%d", run.Port)
 	go func() {
 		time.Sleep(500 * time.Millisecond)
 		openBrowser(addr)
 	}()
 
 	log.Printf("Web server starting: %s", addr)
-	if err := server.StartWebServer(*port, sc, alertMgr, authMgr, iface.Name, version); err != nil {
+	if err := server.StartWebServer(server.Config{
+		Port:     run.Port,
+		Scanner:  sc,
+		Alerts:   alertMgr,
+		Auth:     authMgr,
+		Iface:    iface.Name,
+		Version:  version,
+		Settings: store,
+		Running:  run,
+		Locked:   locked,
+	}); err != nil {
 		fatalf("Web server failed: %v", err)
 	}
 }
 
-// configDirPath is ~/.config/net-finder, where the alert rules and the web
-// UI account are kept (the docker image mounts ./config there).
+// configDirPath is ~/.config/net-finder, where the alert rules, the web UI
+// account and settings.json are kept (the docker image mounts ./config there).
 func configDirPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

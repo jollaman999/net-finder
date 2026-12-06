@@ -108,6 +108,8 @@ sudo ./net-finder [options]
 | `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned |
 | `-reset-password` | | Remove the web UI account, write a new initial password file and exit |
 
+The same values (all but `-reset-password`) can be changed in the web UI's settings, which saves them to `~/.config/net-finder/settings.json` (mode 0600; `./config/settings.json` with `docker compose`). A flag given on the command line wins over the file, and the settings screen shows that value as locked. Values saved from the settings screen take effect on the next restart, which the settings screen can do in place.
+
 ### Examples
 
 ```bash
@@ -188,6 +190,8 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/security/dns` | GET | DNS spoofing alerts |
 | `/api/mode` | GET | Current IP version mode |
 | `/api/interfaces` | GET | Available network interfaces |
+| `/api/settings` | GET/PUT | Saved settings, the values running now, the fields locked by command-line flags and the saved values waiting for a restart; PUT changes only the fields it sends |
+| `/api/restart` | GET/POST | POST restarts Net Finder in place (same binary, arguments and environment) so saved settings take effect |
 | `/api/alerts` | GET/POST/DELETE | Manage email alert configurations |
 | `/api/alerts/test` | POST | Send a test alert email |
 

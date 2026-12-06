@@ -1,0 +1,351 @@
+// Package settings keeps the options the web UI can change in settings.json,
+// next to the alert rules and the web UI account. A flag given on the
+// command line still wins over the file, so a deployment that runs on flags
+// keeps doing what its flags say.
+package settings
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+
+	"net-finder/internal/models"
+)
+
+// FileName is the settings file inside the config directory.
+const FileName = "settings.json"
+
+// General holds the options that used to come only from the command line.
+type General struct {
+	Port         int    `json:"port"`
+	Interface    string `json:"interface"`
+	Subnets      string `json:"subnets"`
+	Mode         string `json:"mode"`
+	AutoScan     bool   `json:"autoScan"`
+	ARPRate      int    `json:"arpRate"`
+	ProbeRate    int    `json:"probeRate"`
+	PortscanRate int    `json:"portscanRate"`
+	SYNRate      int    `json:"synRate"`
+}
+
+// Settings is the whole file. General is embedded so its fields sit at the
+// top level of the JSON; later sections go in their own objects.
+type Settings struct {
+	General
+}
+
+// GeneralPatch is a partial update of General: a nil field is left alone.
+type GeneralPatch struct {
+	Port         *int    `json:"port,omitempty"`
+	Interface    *string `json:"interface,omitempty"`
+	Subnets      *string `json:"subnets,omitempty"`
+	Mode         *string `json:"mode,omitempty"`
+	AutoScan     *bool   `json:"autoScan,omitempty"`
+	ARPRate      *int    `json:"arpRate,omitempty"`
+	ProbeRate    *int    `json:"probeRate,omitempty"`
+	PortscanRate *int    `json:"portscanRate,omitempty"`
+	SYNRate      *int    `json:"synRate,omitempty"`
+}
+
+// Patch is a partial update of Settings, shaped like it.
+type Patch struct {
+	GeneralPatch
+}
+
+// Defaults are the values used when neither the file nor the command line
+// sets one. The command-line flags take their defaults from here too.
+func Defaults() Settings {
+	return Settings{General: General{
+		Port:         9090,
+		Mode:         string(models.IPModeBoth),
+		AutoScan:     true,
+		ARPRate:      10,
+		ProbeRate:    100,
+		PortscanRate: 500,
+		SYNRate:      20000,
+	}}
+}
+
+// AppliedRestart marks a value that takes effect on the next start.
+const AppliedRestart = "restart"
+
+type field struct {
+	name    string // JSON name
+	flag    string // command-line flag, "" if there is none
+	applied string
+	get     func(*Settings) any
+	set     func(dst, src *Settings)
+	patch   func(*Patch, *Settings) bool
+}
+
+func patchOne[T any](p *T, dst *T) bool {
+	if p == nil {
+		return false
+	}
+	*dst = *p
+	return true
+}
+
+var fields = []field{
+	{"port", "p", AppliedRestart,
+		func(s *Settings) any { return s.Port },
+		func(d, s *Settings) { d.Port = s.Port },
+		func(p *Patch, s *Settings) bool { return patchOne(p.Port, &s.Port) }},
+	{"interface", "i", AppliedRestart,
+		func(s *Settings) any { return s.Interface },
+		func(d, s *Settings) { d.Interface = s.Interface },
+		func(p *Patch, s *Settings) bool { return patchOne(p.Interface, &s.Interface) }},
+	{"subnets", "s", AppliedRestart,
+		func(s *Settings) any { return s.Subnets },
+		func(d, s *Settings) { d.Subnets = s.Subnets },
+		func(p *Patch, s *Settings) bool { return patchOne(p.Subnets, &s.Subnets) }},
+	{"mode", "mode", AppliedRestart,
+		func(s *Settings) any { return s.Mode },
+		func(d, s *Settings) { d.Mode = s.Mode },
+		func(p *Patch, s *Settings) bool { return patchOne(p.Mode, &s.Mode) }},
+	{"autoScan", "auto", AppliedRestart,
+		func(s *Settings) any { return s.AutoScan },
+		func(d, s *Settings) { d.AutoScan = s.AutoScan },
+		func(p *Patch, s *Settings) bool { return patchOne(p.AutoScan, &s.AutoScan) }},
+	{"arpRate", "arp-rate", AppliedRestart,
+		func(s *Settings) any { return s.ARPRate },
+		func(d, s *Settings) { d.ARPRate = s.ARPRate },
+		func(p *Patch, s *Settings) bool { return patchOne(p.ARPRate, &s.ARPRate) }},
+	{"probeRate", "probe-rate", AppliedRestart,
+		func(s *Settings) any { return s.ProbeRate },
+		func(d, s *Settings) { d.ProbeRate = s.ProbeRate },
+		func(p *Patch, s *Settings) bool { return patchOne(p.ProbeRate, &s.ProbeRate) }},
+	{"portscanRate", "portscan-rate", AppliedRestart,
+		func(s *Settings) any { return s.PortscanRate },
+		func(d, s *Settings) { d.PortscanRate = s.PortscanRate },
+		func(p *Patch, s *Settings) bool { return patchOne(p.PortscanRate, &s.PortscanRate) }},
+	{"synRate", "syn-rate", AppliedRestart,
+		func(s *Settings) any { return s.SYNRate },
+		func(d, s *Settings) { d.SYNRate = s.SYNRate },
+		func(p *Patch, s *Settings) bool { return patchOne(p.SYNRate, &s.SYNRate) }},
+}
+
+// Resolve takes each value from the command line when its flag was given
+// (given holds flag names, as flag.Visit reports them) and from stored
+// otherwise. It also returns the JSON names of the fields the command line
+// set, in field order: those are locked against changes from the web UI.
+func Resolve(stored, flags Settings, given map[string]bool) (Settings, []string) {
+	out := stored
+	var locked []string
+	for _, f := range fields {
+		if f.flag != "" && given[f.flag] {
+			f.set(&out, &flags)
+			locked = append(locked, f.name)
+		}
+	}
+	return out, locked
+}
+
+// FieldError is a rejected value, or a change to a field the command line
+// holds (Locked).
+type FieldError struct {
+	Field  string
+	Msg    string
+	Locked bool
+}
+
+func (e *FieldError) Error() string { return e.Field + ": " + e.Msg }
+
+// Validate checks every value. ifaceExists reports whether a network
+// interface of that name is present; nil skips that check.
+func Validate(s Settings, ifaceExists func(string) bool) error {
+	if s.Port < 1 || s.Port > 65535 {
+		return &FieldError{Field: "port", Msg: fmt.Sprintf("must be 1-65535 (got %d)", s.Port)}
+	}
+	if s.Interface != "" && ifaceExists != nil && !ifaceExists(s.Interface) {
+		return &FieldError{Field: "interface", Msg: fmt.Sprintf("no network interface named %q", s.Interface)}
+	}
+	if strings.TrimSpace(s.Subnets) != "" {
+		for _, part := range strings.Split(s.Subnets, ",") {
+			if _, _, err := net.ParseCIDR(strings.TrimSpace(part)); err != nil {
+				return &FieldError{Field: "subnets", Msg: fmt.Sprintf("%q is not a CIDR such as 192.0.2.0/24", strings.TrimSpace(part))}
+			}
+		}
+	}
+	switch models.IPMode(s.Mode) {
+	case models.IPModeIPv4, models.IPModeIPv6, models.IPModeBoth:
+	default:
+		return &FieldError{Field: "mode", Msg: fmt.Sprintf("must be ipv4, ipv6 or both (got %q)", s.Mode)}
+	}
+	for _, r := range []struct {
+		name string
+		val  int
+	}{{"arpRate", s.ARPRate}, {"probeRate", s.ProbeRate}, {"portscanRate", s.PortscanRate}, {"synRate", s.SYNRate}} {
+		if r.val < 1 {
+			return &FieldError{Field: r.name, Msg: fmt.Sprintf("must be at least 1 (got %d)", r.val)}
+		}
+	}
+	return nil
+}
+
+// InterfaceExists reports whether the host has a network interface by that
+// name.
+func InterfaceExists(name string) bool {
+	_, err := net.InterfaceByName(name)
+	return err == nil
+}
+
+// Change is one value an update changed.
+type Change struct {
+	Name    string `json:"name"`
+	From    any    `json:"from"`
+	To      any    `json:"to"`
+	Applied string `json:"applied"`
+}
+
+// Pending is a stored value that differs from the one the process started
+// with and only takes effect on a restart.
+type Pending struct {
+	Name    string `json:"name"`
+	Running any    `json:"running"`
+	Stored  any    `json:"stored"`
+}
+
+// PendingRestart lists the fields whose stored value is not what the process
+// runs with. Locked fields are left out: the command line keeps winning
+// over the file, so a restart would not change them.
+func PendingRestart(running, stored Settings, locked []string) []Pending {
+	out := []Pending{}
+	for _, f := range fields {
+		if f.applied != AppliedRestart || contains(locked, f.name) {
+			continue
+		}
+		r, s := f.get(&running), f.get(&stored)
+		if !reflect.DeepEqual(r, s) {
+			out = append(out, Pending{Name: f.name, Running: r, Stored: s})
+		}
+	}
+	return out
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// Store is the settings file and its current contents.
+type Store struct {
+	path string
+	mu   sync.Mutex
+	cur  Settings
+}
+
+// Load reads dir/settings.json. A missing file gives the defaults, and a
+// field missing from the file keeps its default. A file that does not parse
+// or holds a bad value is an error naming the file, so it is never replaced
+// with defaults behind the operator's back.
+func Load(dir string) (*Store, error) {
+	st := &Store{path: filepath.Join(dir, FileName), cur: Defaults()}
+	b, err := os.ReadFile(st.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s := Defaults()
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil, fmt.Errorf("%s is damaged: %v", st.path, err)
+	}
+	// Whether an interface exists is left to startup, which reports a
+	// missing one the same way as a missing -i interface.
+	if err := Validate(s, nil); err != nil {
+		return nil, fmt.Errorf("%s: %v", st.path, err)
+	}
+	st.cur = s
+	return st, nil
+}
+
+// Path is where the file is kept.
+func (st *Store) Path() string { return st.path }
+
+// Get returns the stored settings.
+func (st *Store) Get() Settings {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.cur
+}
+
+// Update applies p, validates the result and writes the file. Setting a
+// locked field to a value other than the stored one is refused with a
+// FieldError, as is an invalid value; nothing is written then. Fields sent
+// with their current value are not reported as changes.
+func (st *Store) Update(p Patch, locked []string, ifaceExists func(string) bool) (Settings, []Change, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	next := st.cur
+	changes := []Change{}
+	for _, f := range fields {
+		if !f.patch(&p, &next) {
+			continue
+		}
+		from, to := f.get(&st.cur), f.get(&next)
+		if reflect.DeepEqual(from, to) {
+			continue
+		}
+		if contains(locked, f.name) {
+			return st.cur, nil, &FieldError{Field: f.name, Msg: "set on the command line; change it there", Locked: true}
+		}
+		changes = append(changes, Change{Name: f.name, From: from, To: to, Applied: f.applied})
+	}
+	if err := Validate(next, ifaceExists); err != nil {
+		return st.cur, nil, err
+	}
+	if len(changes) == 0 {
+		return st.cur, changes, nil
+	}
+	b, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return st.cur, nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(st.path), 0700); err != nil {
+		return st.cur, nil, err
+	}
+	if err := writeFileAtomic(st.path, append(b, '\n')); err != nil {
+		return st.cur, nil, err
+	}
+	st.cur = next
+	return next, changes, nil
+}
+
+// writeFileAtomic writes data to path with mode 0600 through a temporary
+// file and a rename, so a crash leaves either the old file or the new one.
+func writeFileAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

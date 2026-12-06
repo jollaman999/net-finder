@@ -1,0 +1,136 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"net-finder/internal/netutil"
+	"net-finder/internal/settings"
+)
+
+// execProcess replaces the process image; tests swap it out.
+var execProcess = syscall.Exec
+
+// settingsAPI serves /api/settings and /api/restart.
+type settingsAPI struct {
+	store       *settings.Store
+	running     settings.Settings
+	locked      []string
+	ifaceExists func(string) bool
+
+	restartDelay time.Duration
+	cleanup      func()
+	executable   func() (string, error)
+	exec         func(argv0 string, argv []string, envv []string) error
+	restarting   atomic.Bool
+}
+
+func newSettingsAPI(st *settings.Store, running settings.Settings, locked []string) *settingsAPI {
+	if locked == nil {
+		locked = []string{}
+	}
+	return &settingsAPI{
+		store:        st,
+		running:      running,
+		locked:       locked,
+		ifaceExists:  settings.InterfaceExists,
+		restartDelay: time.Second,
+		cleanup:      netutil.RemoveScanNotrack,
+		executable:   os.Executable,
+		exec:         execProcess,
+	}
+}
+
+func (a *settingsAPI) register(mux *http.ServeMux) {
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			stored := a.store.Get()
+			writeJSON(w, map[string]any{
+				"settings":       stored,
+				"running":        a.running,
+				"locked":         a.locked,
+				"pendingRestart": settings.PendingRestart(a.running, stored, a.locked),
+			})
+		case http.MethodPut:
+			var p settings.Patch
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&p); err != nil {
+				jsonError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+				return
+			}
+			stored, changes, err := a.store.Update(p, a.locked, a.ifaceExists)
+			var fe *settings.FieldError
+			switch {
+			case errors.As(err, &fe):
+				body := map[string]string{"error": fe.Error(), "field": fe.Field}
+				if fe.Locked {
+					body["code"] = "locked"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(body)
+				return
+			case err != nil:
+				log.Printf("Saving settings: %v", err)
+				jsonError(w, http.StatusInternalServerError, "could not save the settings")
+				return
+			}
+			if len(changes) > 0 {
+				log.Printf("Settings changed from %s: %v", clientIP(r), changes)
+			}
+			writeJSON(w, map[string]any{
+				"settings":        stored,
+				"changes":         changes,
+				"restartRequired": len(settings.PendingRestart(a.running, stored, a.locked)) > 0,
+			})
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/restart", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			// The process replaces itself, so this works the same under
+			// systemd, docker or a plain shell.
+			writeJSON(w, map[string]bool{"inPlace": true})
+		case http.MethodPost:
+			if !a.restarting.CompareAndSwap(false, true) {
+				writeJSON(w, map[string]string{"status": "restarting"})
+				return
+			}
+			log.Printf("Restart requested from %s", clientIP(r))
+			writeJSON(w, map[string]string{"status": "restarting"})
+			http.NewResponseController(w).Flush()
+			go a.restart()
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+// restart waits for the answer to reach the browser, takes the conntrack
+// exemption down as an exit would, and execs the same binary with the same
+// arguments and environment. The new process reads settings.json again.
+func (a *settingsAPI) restart() {
+	time.Sleep(a.restartDelay)
+	exe, err := a.executable()
+	if err != nil {
+		log.Printf("Restart failed: cannot find the executable: %v", err)
+		a.restarting.Store(false)
+		return
+	}
+	a.cleanup()
+	if err := a.exec(exe, os.Args, os.Environ()); err != nil {
+		log.Printf("Restart failed: exec %s: %v (the SYN scan is no longer exempt from conntrack until net-finder is restarted)", exe, err)
+		a.restarting.Store(false)
+	}
+}

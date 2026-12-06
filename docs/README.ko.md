@@ -103,6 +103,8 @@ sudo ./net-finder [옵션]
 | `-portscan-rate` | `500` | 지연 기반 적응형 포트 스캔 속도의 상한 (초당 연결 수) |
 | `-reset-password` | | 웹 UI 계정을 지우고 새 초기 비밀번호 파일을 만든 뒤 종료 |
 
+같은 값(`-reset-password` 제외)은 웹 UI 설정에서도 바꿀 수 있고, `~/.config/net-finder/settings.json`(권한 0600, `docker compose` 는 `./config/settings.json`)에 저장됩니다. 명령줄에 준 플래그가 파일보다 우선하며, 설정 화면에는 그 값이 잠금으로 표시됩니다. 설정 화면에서 저장한 값은 다음 재시작 때 반영되고, 재시작은 설정 화면에서 그 자리에서 할 수 있습니다.
+
 ### 예시
 
 ```bash
@@ -181,6 +183,8 @@ sudo ./net-finder -auto=false
 | `/api/security/dns` | GET | DNS 스푸핑 알림 |
 | `/api/mode` | GET | 현재 IP 버전 모드 |
 | `/api/interfaces` | GET | 사용 가능한 네트워크 인터페이스 |
+| `/api/settings` | GET/PUT | 저장된 설정, 지금 도는 값, 명령줄 플래그로 잠긴 칸, 재시작을 기다리는 저장값. PUT 은 보낸 칸만 바꿈 |
+| `/api/restart` | GET/POST | POST 는 같은 실행 파일·인자·환경으로 그 자리에서 다시 시작해 저장한 설정을 반영 |
 | `/api/alerts` | GET/POST/DELETE | 이메일 알림 설정 관리 |
 | `/api/alerts/test` | POST | 테스트 알림 이메일 발송 |
 
