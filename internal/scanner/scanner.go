@@ -44,6 +44,10 @@ type Scanner struct {
 	// by Stop), guarded by state.Mu. finishedAt is zero while it runs.
 	startedAt  time.Time
 	finishedAt time.Time
+	// progressGen is the generation whose run may write state.Progress,
+	// guarded by state.Mu; 0 after Stop. A run of an older generation that
+	// has not seen its stop yet must not write over the newer one's steps.
+	progressGen uint64
 
 	// One Start..Stop is a generation. stopCh ends its scan phase, bgStopCh
 	// its background work (monitors, listeners, note scan). Each goroutine is
@@ -162,6 +166,7 @@ func (s *Scanner) Start() {
 	s.state.Mu.Lock()
 	s.state.Status = "running"
 	s.state.Progress = models.ProgressInfo{}
+	s.progressGen = s.gen
 	s.startedAt = time.Now()
 	s.finishedAt = time.Time{}
 	s.state.Mu.Unlock()
@@ -182,6 +187,7 @@ func (s *Scanner) Stop() {
 	s.state.Mu.Lock()
 	s.state.Status = "idle"
 	s.state.Progress = models.ProgressInfo{}
+	s.progressGen = 0
 	if s.finishedAt.IsZero() && !s.startedAt.IsZero() {
 		s.finishedAt = time.Now()
 	}
@@ -265,14 +271,19 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
-func (s *Scanner) setProgress(phase string, percent, count int) {
+// setProgress records the step of generation gen's scan. It does nothing
+// for a generation that is no longer the current one.
+func (s *Scanner) setProgress(gen uint64, phase string, percent, count int) {
 	s.state.Mu.Lock()
+	defer s.state.Mu.Unlock()
+	if gen != s.progressGen {
+		return
+	}
 	s.state.Progress = models.ProgressInfo{
 		Phase:   phase,
 		Percent: percent,
 		Count:   count,
 	}
-	s.state.Mu.Unlock()
 }
 
 // GetStatus returns current scan status and progress
@@ -550,7 +561,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.state.Mu.Unlock()
 
 	// Phase 1: Load OUI (0-5%)
-	s.setProgress("oui_loading", 0, 0)
+	s.setProgress(gen, "oui_loading", 0, 0)
 	if stopped() {
 		return
 	}
@@ -568,13 +579,13 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	if s.subnetIDs != nil {
 		s.subnetIDs.SetOUIPool(ouiDB.OUIPrefixes())
 	}
-	s.setProgress("oui_done", 5, len(ouiDB.Vendors))
+	s.setProgress(gen, "oui_done", 5, len(ouiDB.Vendors))
 	if stopped() {
 		return
 	}
 
 	// All phases run in parallel after OUI load
-	s.setProgress("scan_parallel", 10, 0)
+	s.setProgress(gen, "scan_parallel", 10, 0)
 
 	var scanWg sync.WaitGroup
 
@@ -593,7 +604,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			}
 			// Remote (routed) subnets: discover via L3 probes, never ARP spoofing.
 			s.probeRemoteSubnets(subs)
-			s.setProgress("scan_arp_done", 30, len(s.GetHosts()))
+			s.setProgress(gen, "scan_arp_done", 30, len(s.GetHosts()))
 		}()
 	}
 
@@ -615,7 +626,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Infof("NDP scan complete: %d hosts found", len(result.Entries))
 			s.ndpResult = result
 			s.processNDPResults(result)
-			s.setProgress("scan_ndp_done", 35, len(s.GetHosts()))
+			s.setProgress(gen, "scan_ndp_done", 35, len(s.GetHosts()))
 		}()
 	}
 
@@ -711,7 +722,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	}
 
 	// Hostname resolution after all host discovery is done
-	s.setProgress("hostname_resolving", 90, len(s.GetHosts()))
+	s.setProgress(gen, "hostname_resolving", 90, len(s.GetHosts()))
 	s.resolveHostnames()
 
 	if stopped() {
@@ -729,7 +740,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	handedOver = true
 	s.running = false
 
-	s.setProgress("scan_done", 100, 0)
+	s.setProgress(gen, "scan_done", 100, 0)
 	s.state.Mu.Lock()
 	s.state.Status = "done"
 	s.finishedAt = time.Now()
