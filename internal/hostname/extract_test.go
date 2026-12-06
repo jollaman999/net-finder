@@ -36,3 +36,30 @@ func TestIndexFoldASCII(t *testing.T) {
 		}
 	}
 }
+
+// "404" in the skip list used to match inside model names, so a printer whose
+// page is titled "HP LaserJet Pro M404dn" lost its title. Status codes are
+// skipped only as a whole token.
+func TestExtractTitleStatusCodeToken(t *testing.T) {
+	cases := []struct {
+		title string
+		keep  bool
+	}{
+		{"HP LaserJet Pro M404dn", true},
+		{"Model 4040 Switch", true},
+		{"SW-1404", true},
+		{"404", false},
+		{"404 Not Found", false},
+		{"Error 404", false},
+		{"HTTP/1.1 404", false},
+		{"(404)", false},
+		{"Not Found", false},
+		{"Router Admin", true},
+	}
+	for _, c := range cases {
+		got := extractTitle("<title>"+c.title+"</title>", "192.0.2.1")
+		if (got != "") != c.keep {
+			t.Errorf("extractTitle(%q) = %q, keep %v", c.title, got, c.keep)
+		}
+	}
+}

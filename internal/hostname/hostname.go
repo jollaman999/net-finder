@@ -1279,7 +1279,7 @@ func extractTitle(body, ip string) string {
 		return ""
 	}
 	tl := strings.ToLower(title)
-	skip := []string{"document", "untitled", "welcome", "index of", "404", "not found",
+	skip := []string{"document", "untitled", "welcome", "index of", "not found",
 		"error", "forbidden", "unauthorized", "bad request", "301 moved", "302 found",
 		"page not found", "default page", "it works", "test page", "web server"}
 	for _, s := range skip {
@@ -1287,7 +1287,33 @@ func extractTitle(body, ip string) string {
 			return ""
 		}
 	}
+	// A bare status code is matched as a whole token only: "404" inside a
+	// model name such as "M404dn" is part of a real title.
+	if hasToken(tl, "404") {
+		return ""
+	}
 	return title
+}
+
+// hasToken reports whether tok occurs in s with no ASCII letter or digit
+// directly before or after it.
+func hasToken(s, tok string) bool {
+	for i := 0; ; {
+		j := strings.Index(s[i:], tok)
+		if j < 0 {
+			return false
+		}
+		j += i
+		end := j + len(tok)
+		if (j == 0 || !isAlnumASCII(s[j-1])) && (end == len(s) || !isAlnumASCII(s[end])) {
+			return true
+		}
+		i = j + 1
+	}
+}
+
+func isAlnumASCII(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // extractFromXHeaders auto-detects X-*-Version, X-*-Build, X-*-Name style headers.
