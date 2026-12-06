@@ -40,6 +40,10 @@ type Scanner struct {
 	ndpResult     *protocol.NDPResult
 
 	state models.ScanState
+	// When the current or last scan phase started and ended (by finishing or
+	// by Stop), guarded by state.Mu. finishedAt is zero while it runs.
+	startedAt  time.Time
+	finishedAt time.Time
 
 	// One Start..Stop is a generation. stopCh ends its scan phase, bgStopCh
 	// its background work (monitors, listeners, note scan). Each goroutine is
@@ -158,6 +162,8 @@ func (s *Scanner) Start() {
 	s.state.Mu.Lock()
 	s.state.Status = "running"
 	s.state.Progress = models.ProgressInfo{}
+	s.startedAt = time.Now()
+	s.finishedAt = time.Time{}
 	s.state.Mu.Unlock()
 	s.noteScanMu.Lock()
 	s.noteScanTotal, s.noteScanDone = 0, 0
@@ -176,6 +182,9 @@ func (s *Scanner) Stop() {
 	s.state.Mu.Lock()
 	s.state.Status = "idle"
 	s.state.Progress = models.ProgressInfo{}
+	if s.finishedAt.IsZero() && !s.startedAt.IsZero() {
+		s.finishedAt = time.Now()
+	}
 	s.state.Mu.Unlock()
 }
 
@@ -290,6 +299,19 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 	}
 	s.noteScanMu.RUnlock()
 
+	var startedAt, finishedAt string
+	var elapsed time.Duration
+	if !s.startedAt.IsZero() {
+		startedAt = s.startedAt.Format(time.RFC3339)
+		end := s.finishedAt
+		if end.IsZero() {
+			end = time.Now()
+		} else {
+			finishedAt = end.Format(time.RFC3339)
+		}
+		elapsed = end.Sub(s.startedAt)
+	}
+
 	return map[string]interface{}{
 		"status":     s.state.Status,
 		"progress":   s.state.Progress,
@@ -298,6 +320,9 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 		"active":     active,
 		"noteScan":   noteProgress,
 		"bgScanning": bgScanning,
+		"startedAt":  startedAt,
+		"finishedAt": finishedAt,
+		"elapsedMs":  elapsed.Milliseconds(),
 	}
 }
 
@@ -707,6 +732,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.setProgress("scan_done", 100, 0)
 	s.state.Mu.Lock()
 	s.state.Status = "done"
+	s.finishedAt = time.Now()
 	s.state.Mu.Unlock()
 
 	// Start background listeners

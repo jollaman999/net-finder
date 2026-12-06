@@ -66,6 +66,80 @@ func TestStopRightAfterStartLeavesIdle(t *testing.T) {
 	}
 }
 
+func statusTime(t *testing.T, st map[string]interface{}, key string) time.Time {
+	t.Helper()
+	v, _ := st[key].(string)
+	if v == "" {
+		return time.Time{}
+	}
+	tm, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		t.Fatalf("%s %q: %v", key, v, err)
+	}
+	return tm
+}
+
+// startedAt is empty before the first scan, set by Start and renewed by each
+// restart; finishedAt is set when the scan phase ends, by finishing or by
+// Stop, and cleared by the next Start.
+func TestStatusScanTimes(t *testing.T) {
+	s := loopbackScanner(t)
+	st := s.GetStatus()
+	if st["startedAt"] != "" || st["finishedAt"] != "" || st["elapsedMs"] != int64(0) {
+		t.Fatalf("before any scan: startedAt %q finishedAt %q elapsedMs %v, want empty, empty, 0",
+			st["startedAt"], st["finishedAt"], st["elapsedMs"])
+	}
+
+	before := time.Now().Truncate(time.Second)
+	s.Start()
+	st = s.GetStatus()
+	first := statusTime(t, st, "startedAt")
+	if first.IsZero() || first.Before(before) || first.After(time.Now()) {
+		t.Fatalf("startedAt %v right after Start, want between %v and now", st["startedAt"], before)
+	}
+	if st["finishedAt"] != "" {
+		t.Fatalf("finishedAt %q while the scan runs, want empty", st["finishedAt"])
+	}
+
+	st = waitStatus(t, s, "done")
+	done := statusTime(t, st, "finishedAt")
+	if done.IsZero() || done.Before(first) {
+		t.Fatalf("finishedAt %v after the scan, want set and not before startedAt %v", st["finishedAt"], first)
+	}
+	if !statusTime(t, st, "startedAt").Equal(first) {
+		t.Fatalf("startedAt changed from %v to %v by finishing", first, st["startedAt"])
+	}
+	ms := st["elapsedMs"].(int64)
+	time.Sleep(1100 * time.Millisecond)
+	if again := s.GetStatus()["elapsedMs"].(int64); again != ms {
+		t.Fatalf("elapsedMs went from %d to %d after the scan finished, want it fixed", ms, again)
+	}
+
+	// Stop after the scan phase only ends background work; the scan's own
+	// end time stays.
+	s.Stop()
+	if st = s.GetStatus(); !statusTime(t, st, "finishedAt").Equal(done) {
+		t.Fatalf("finishedAt %v after Stop, want %v kept", st["finishedAt"], done)
+	}
+
+	s.Start()
+	st = s.GetStatus()
+	second := statusTime(t, st, "startedAt")
+	if !second.After(first) {
+		t.Fatalf("startedAt %v after a restart, want later than %v", st["startedAt"], first)
+	}
+	if st["finishedAt"] != "" {
+		t.Fatalf("finishedAt %q after a restart, want empty", st["finishedAt"])
+	}
+
+	// Stop during the scan phase marks when it was cut short.
+	s.Stop()
+	st = s.GetStatus()
+	if st["status"] != "idle" || statusTime(t, st, "finishedAt").IsZero() {
+		t.Fatalf("after Stop mid-scan: status %v finishedAt %q, want idle and set", st["status"], st["finishedAt"])
+	}
+}
+
 // A restart drops the previous scan's service-scan counts.
 func TestStartResetsNoteScanCounts(t *testing.T) {
 	s := loopbackScanner(t)

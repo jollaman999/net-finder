@@ -342,16 +342,76 @@ header h1 { font-size: 18px; font-weight: 700; white-space: nowrap; }
   flex-wrap: wrap;
 }
 .progress-text {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
   font-size: 13px;
   color: var(--text-muted);
   min-width: 0;
 }
+#progressDesc { color: var(--text); font-weight: 500; }
 .scan-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .scan-controls .lang-select { padding: 5px 10px; font-size: 13px; }
+.scan-steps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 0;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.scan-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.scan-step + .scan-step::before {
+  content: "";
+  width: 22px;
+  height: 2px;
+  margin: 0 8px;
+  background: var(--border);
+  border-radius: var(--radius-pill);
+}
+.step-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-dim);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  font-variant-numeric: tabular-nums;
+}
+.scan-step.past { color: var(--text-muted); }
+.scan-step.past::before, .scan-step.current::before { background: var(--ok-border); }
+.scan-step.past .step-mark { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+.scan-step.current { color: var(--text); font-weight: 600; }
+.scan-step.current .step-mark {
+  color: var(--text-on-accent);
+  background: var(--accent-fill);
+  border-color: transparent;
+  animation: step-ring 1.6s ease-out infinite;
+}
+.scan-step.halted { color: var(--warn); font-weight: 600; }
+.scan-step.halted .step-mark { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+@keyframes step-ring {
+  0% { box-shadow: 0 0 0 0 var(--accent-cast); }
+  70%, 100% { box-shadow: 0 0 0 7px transparent; }
+}
 .progress-line { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 .progress-bar-container {
   flex: 1;
-  height: 10px;
+  height: 14px;
   background: var(--bg-sunken);
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-pill);
@@ -364,26 +424,112 @@ header h1 { font-size: 18px; font-weight: 700; white-space: nowrap; }
   transition: width 0.3s;
   width: 0%;
 }
+.progress-bar.live {
+  background: linear-gradient(105deg, transparent 0 35%, rgba(255, 255, 255, 0.38) 50%, transparent 65% 100%), var(--accent-fill);
+  background-size: 220% 100%, 100% 100%;
+  background-repeat: no-repeat;
+  animation: bar-sheen 1.8s linear infinite;
+}
+.progress-bar.ok { background: var(--ok); }
+.progress-bar.halted { background: var(--text-disabled); }
+@keyframes bar-sheen {
+  from { background-position: 160% 0, 0 0; }
+  to { background-position: -60% 0, 0 0; }
+}
 #progressPercent {
   min-width: 3.5em;
   text-align: right;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 8px;
+  font-size: 12px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
+.progress-meta:empty { display: none; }
+.progress-meta b { color: var(--text); font-weight: 600; }
+.bg-rows {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.bg-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.bg-row .bg-label { color: var(--text); font-weight: 500; }
+.bg-row .progress-bar-container { flex: 1 1 140px; max-width: 360px; height: 8px; }
+.bg-row .bg-count { font-variant-numeric: tabular-nums; }
+.bg-row.finished .bg-label { color: var(--text-muted); font-weight: 400; }
+.bg-rows[hidden], .bg-row[hidden], .scan-pill[hidden] { display: none; }
+.live-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  background: var(--text-disabled);
+  border-radius: 50%;
+}
+.live-dot.on { background: var(--ok); }
+.live-dot.busy { background: var(--accent); animation: dot-pulse 1.2s ease-in-out infinite; }
+.live-dot.warn { background: var(--warn); }
+.live-dot.err { background: var(--danger); }
+@keyframes dot-pulse {
+  0% { box-shadow: 0 0 0 0 var(--accent-cast); opacity: 1; }
+  60% { box-shadow: 0 0 0 5px transparent; opacity: 0.55; }
+  100% { box-shadow: 0 0 0 0 transparent; opacity: 1; }
+}
+.scan-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--accent);
+  background: var(--control);
+  border: 1px solid var(--control-edge);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.scan-pill:hover { background: var(--control-hover); }
+.scan-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.scan-pill .pill-value { color: var(--text); }
+.scan-pill .pill-label:empty { display: none; }
+.scan-pill.error { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
+@media (prefers-reduced-motion: reduce) {
+  .progress-bar.live, .live-dot.busy, .scan-step.current .step-mark { animation: none; }
+}
 .status-badge {
   display: inline-block;
-  padding: 1px 10px;
+  padding: 2px 12px;
   border: 1px solid;
   border-radius: var(--radius-pill);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
 }
 .status-idle { color: var(--text-muted); background: var(--bg-sunken); border-color: var(--border); }
 .status-running { color: var(--accent); background: var(--bg-hover); border-color: var(--accent-ring); }
 .status-done { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+.status-stopped { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+.status-error { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
 .tabs {
   display: flex;
   gap: 6px;
@@ -821,6 +967,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
   .header-controls { gap: 6px; }
   .header-controls .btn { padding: 5px 10px; font-size: 12px; }
   .progress-section { padding: 12px 14px; margin: 0 0 10px; border-radius: 20px; }
+  .scan-step + .scan-step::before { width: 12px; margin: 0 6px; }
   .tab { padding: 5px 12px; font-size: 12px; }
   .tab-content { padding: 12px; border-radius: 20px; }
   .search-box { max-width: 100%; }
@@ -858,6 +1005,11 @@ tr.subnet-header:hover { background: var(--control-hover); }
   .note-cell { font-size: 11px; }
   .progress-section { padding: 10px 12px; margin: 0 0 8px; }
   .progress-text { font-size: 12px; }
+  .app-nav { flex: 1 1 auto; }
+  .scan-pill { order: 4; padding: 3px 9px; }
+  .scan-pill .pill-label { display: none; }
+  .scan-step { font-size: 11px; }
+  .scan-step + .scan-step::before { width: 8px; margin: 0 4px; }
 }
 #versionTag {
   position: fixed;
@@ -880,6 +1032,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
     <button type="button" class="nav-item" id="btnData" data-view="dataView" onclick="openDataPage()" data-i18n="btn_data">Export / Compare</button>
     <button type="button" class="nav-item" id="btnSettings" data-view="settingsView" onclick="openSettings('general')" data-i18n="btn_settings">Settings</button>
   </nav>
+  <button type="button" class="scan-pill" id="scanPill" hidden onclick="goDashboard()"><span class="live-dot busy"></span><span class="pill-label" id="scanPillLabel"></span><span class="pill-value" id="scanPillValue"></span></button>
   <div class="header-controls">
     <select id="langSelect" class="lang-select" onchange="setLanguage(this.value)">
       <option value="en">EN</option>
@@ -897,9 +1050,9 @@ tr.subnet-header:hover { background: var(--control-hover); }
 </header>
 
 <div class="container" id="dashboardView">
-  <div class="progress-section">
+  <div class="progress-section" id="progressCard">
     <div class="status-row">
-      <div class="progress-text"><span class="status-badge status-idle" id="statusBadge" data-i18n="status_idle">Idle</span> <span id="progressDesc"></span> <span id="bgScanStatus" style="display:none;font-size:12px;color:var(--text-muted)"></span> <span id="noteScanStatus" style="display:none;font-size:12px;color:var(--text-muted)"></span></div>
+      <div class="progress-text"><span class="status-badge status-idle" id="statusBadge" data-i18n="status_idle">Idle</span> <span id="progressDesc"></span></div>
       <div class="scan-controls">
         <button id="btnScan" class="btn btn-primary" onclick="startScan()" data-i18n="btn_scan">Start Scan</button>
         <button id="btnStop" class="btn btn-danger" onclick="stopScan()" disabled data-i18n="btn_stop">Stop Scan</button>
@@ -909,11 +1062,30 @@ tr.subnet-header:hover { background: var(--control-hover); }
         </select>
       </div>
     </div>
+    <ol class="scan-steps" id="scanSteps">
+      <li class="scan-step"><span class="step-mark">1</span><span data-i18n="step_oui">Vendor DB</span></li>
+      <li class="scan-step"><span class="step-mark">2</span><span id="stepDiscover" data-i18n="step_discover_both">ARP/NDP discovery</span></li>
+      <li class="scan-step"><span class="step-mark">3</span><span data-i18n="step_hostname">Hostnames</span></li>
+      <li class="scan-step"><span class="step-mark">4</span><span data-i18n="step_done">Done</span></li>
+    </ol>
     <div class="progress-line">
       <div class="progress-bar-container">
         <div class="progress-bar" id="progressBar"></div>
       </div>
       <span id="progressPercent">0%</span>
+    </div>
+    <div class="progress-meta" id="progressMeta"></div>
+    <div class="bg-rows" id="bgRows" hidden>
+      <div class="bg-row" id="noteScanRow" hidden>
+        <span class="live-dot" id="noteScanDot"></span>
+        <span class="bg-label" id="noteScanStatus"></span>
+        <div class="progress-bar-container"><div class="progress-bar" id="noteScanBar"></div></div>
+        <span class="bg-count" id="noteScanCount"></span>
+      </div>
+      <div class="bg-row" id="watchRow" hidden>
+        <span class="live-dot" id="watchDot"></span>
+        <span class="bg-label" id="bgScanStatus"></span>
+      </div>
     </div>
   </div>
 
@@ -1539,6 +1711,29 @@ const i18n = {
     status_idle: 'Idle',
     status_running: 'Scanning',
     status_done: 'Done',
+    status_stopped: 'Stopped',
+    status_error: 'No response',
+    step_oui: 'Vendor DB',
+    step_discover_arp: 'ARP discovery',
+    step_discover_ndp: 'NDP discovery',
+    step_discover_both: 'ARP/NDP discovery',
+    step_hostname: 'Hostnames',
+    step_done: 'Done',
+    prog_idle_hint: 'Not scanned yet. Start Scan looks for the hosts on the network.',
+    prog_stopped: 'Stopped. Background monitoring is off.',
+    prog_stopped_mid: 'Stopped before the scan finished.',
+    prog_unreachable: 'No reply from Net Finder. Retrying...',
+    prog_hosts_so_far: 'Hosts found so far: {0}',
+    prog_hosts_found: 'Hosts found: {0}',
+    prog_elapsed: 'Elapsed {0}',
+    prog_took: 'Took {0}',
+    note_scan_running: 'Service scan',
+    note_scan_done: 'Service scan complete',
+    note_scan_stopped: 'Service scan stopped',
+    note_scan_count: '{0} / {1} hosts',
+    watch_on: 'Watching {0} for new hosts, IP conflicts and spoofing',
+    watch_busy: 'Watching {0} - re-checking known hosts and new subnets now',
+    pill_title: 'Show the progress on the dashboard',
     tab_hosts: 'Hosts',
     tab_conflicts: 'IP Conflicts',
     tab_dhcp: 'DHCP Servers',
@@ -1627,7 +1822,6 @@ const i18n = {
     prog_scan_arp_done: 'ARP done ({0} hosts)',
     prog_scan_ndp_done: 'NDP done ({0} hosts)',
     prog_scan_done: 'Scan complete',
-    bg_scanning: 'Background scan in progress',
     prog_hostname_resolving: 'Resolving hostnames ({0} hosts)...',
     select_all: 'All',
     btn_settings: 'Settings',
@@ -1863,6 +2057,29 @@ const i18n = {
     status_idle: '대기',
     status_running: '스캔 중',
     status_done: '완료',
+    status_stopped: '중지됨',
+    status_error: '응답 없음',
+    step_oui: '제조사 DB',
+    step_discover_arp: 'ARP 발견',
+    step_discover_ndp: 'NDP 발견',
+    step_discover_both: 'ARP/NDP 발견',
+    step_hostname: '호스트명',
+    step_done: '완료',
+    prog_idle_hint: '아직 스캔하지 않았습니다. 스캔 시작을 누르면 네트워크의 호스트를 찾습니다.',
+    prog_stopped: '중지됨. 백그라운드 감시도 꺼져 있습니다.',
+    prog_stopped_mid: '스캔이 끝나기 전에 중지했습니다.',
+    prog_unreachable: 'Net Finder 가 응답하지 않습니다. 다시 시도하는 중...',
+    prog_hosts_so_far: '지금까지 찾은 호스트: {0}',
+    prog_hosts_found: '찾은 호스트: {0}',
+    prog_elapsed: '경과 {0}',
+    prog_took: '걸린 시간 {0}',
+    note_scan_running: '서비스 스캔',
+    note_scan_done: '서비스 스캔 완료',
+    note_scan_stopped: '서비스 스캔 중지됨',
+    note_scan_count: '{0} / {1} 호스트',
+    watch_on: '{0} 감시 중 - 새 호스트, IP 충돌, 스푸핑',
+    watch_busy: '{0} 감시 중 - 알려진 호스트와 새 서브넷을 다시 확인하는 중',
+    pill_title: '대시보드에서 진행 상황 보기',
     tab_hosts: '호스트 목록',
     tab_conflicts: 'IP 충돌',
     tab_dhcp: 'DHCP 서버',
@@ -1951,7 +2168,6 @@ const i18n = {
     prog_scan_arp_done: 'ARP 완료 ({0}개 호스트)',
     prog_scan_ndp_done: 'NDP 완료 ({0}개 호스트)',
     prog_scan_done: '스캔 완료',
-    bg_scanning: '백그라운드 스캔 중',
     prog_hostname_resolving: '호스트명 해석 중 ({0}개 호스트)...',
     select_all: '전체',
     btn_settings: '설정',
@@ -2187,6 +2403,29 @@ const i18n = {
     status_idle: '待機中',
     status_running: 'スキャン中',
     status_done: '完了',
+    status_stopped: '停止',
+    status_error: '応答なし',
+    step_oui: 'ベンダーDB',
+    step_discover_arp: 'ARP探索',
+    step_discover_ndp: 'NDP探索',
+    step_discover_both: 'ARP/NDP探索',
+    step_hostname: 'ホスト名',
+    step_done: '完了',
+    prog_idle_hint: 'まだスキャンしていません。「スキャン開始」でネットワーク上のホストを探します。',
+    prog_stopped: '停止しました。バックグラウンド監視もオフです。',
+    prog_stopped_mid: 'スキャンが終わる前に停止しました。',
+    prog_unreachable: 'Net Finder から応答がありません。再試行中...',
+    prog_hosts_so_far: 'これまでに見つかったホスト: {0}',
+    prog_hosts_found: '見つかったホスト: {0}',
+    prog_elapsed: '経過 {0}',
+    prog_took: '所要時間 {0}',
+    note_scan_running: 'サービススキャン',
+    note_scan_done: 'サービススキャン完了',
+    note_scan_stopped: 'サービススキャン停止',
+    note_scan_count: '{0} / {1} ホスト',
+    watch_on: '{0} を監視中 - 新しいホスト、IP競合、スプーフィング',
+    watch_busy: '{0} を監視中 - 既知のホストと新しいサブネットを再確認中',
+    pill_title: 'ダッシュボードで進捗を表示',
     tab_hosts: 'ホスト一覧',
     tab_conflicts: 'IP競合',
     tab_dhcp: 'DHCPサーバー',
@@ -2275,7 +2514,6 @@ const i18n = {
     prog_scan_arp_done: 'ARP完了 ({0}台のホスト)',
     prog_scan_ndp_done: 'NDP完了 ({0}台のホスト)',
     prog_scan_done: 'スキャン完了',
-    bg_scanning: 'バックグラウンドスキャン中',
     prog_hostname_resolving: 'ホスト名を解決中 ({0}台のホスト)...',
     select_all: '全て',
     btn_settings: '設定',
@@ -2511,6 +2749,29 @@ const i18n = {
     status_idle: '空闲',
     status_running: '扫描中',
     status_done: '完成',
+    status_stopped: '已停止',
+    status_error: '无响应',
+    step_oui: '厂商数据库',
+    step_discover_arp: 'ARP 发现',
+    step_discover_ndp: 'NDP 发现',
+    step_discover_both: 'ARP/NDP 发现',
+    step_hostname: '主机名',
+    step_done: '完成',
+    prog_idle_hint: '尚未扫描。点击“开始扫描”查找网络中的主机。',
+    prog_stopped: '已停止。后台监控也已关闭。',
+    prog_stopped_mid: '扫描完成前已停止。',
+    prog_unreachable: 'Net Finder 无响应，正在重试...',
+    prog_hosts_so_far: '目前发现的主机: {0}',
+    prog_hosts_found: '发现的主机: {0}',
+    prog_elapsed: '已用时 {0}',
+    prog_took: '耗时 {0}',
+    note_scan_running: '服务扫描',
+    note_scan_done: '服务扫描完成',
+    note_scan_stopped: '服务扫描已停止',
+    note_scan_count: '{0} / {1} 台主机',
+    watch_on: '正在监控 {0} - 新主机、IP 冲突、欺骗',
+    watch_busy: '正在监控 {0} - 正在重新检查已知主机和新子网',
+    pill_title: '在仪表盘查看进度',
     tab_hosts: '主机列表',
     tab_conflicts: 'IP冲突',
     tab_dhcp: 'DHCP服务器',
@@ -2599,7 +2860,6 @@ const i18n = {
     prog_scan_arp_done: 'ARP完成 ({0}台主机)',
     prog_scan_ndp_done: 'NDP完成 ({0}台主机)',
     prog_scan_done: '扫描完成',
-    bg_scanning: '后台扫描中',
     prog_hostname_resolving: '正在解析主机名 ({0}台主机)...',
     select_all: '全部',
     btn_settings: '设置',
@@ -2817,6 +3077,7 @@ function applyLanguage() {
   if (settingsTabOpen === 'logs') renderLogs();
   if (settingsTabOpen === 'https') { renderCertificate(); renderHTTPSRunning(); }
   if (compareResult) renderCompare();
+  renderProgress();
   // Re-render dynamic content
   if (rawHosts.length > 0 || rawConflicts.length > 0) {
     renderSubnetFilter('hosts', knownSubnets.hosts);
@@ -3681,7 +3942,7 @@ async function fetchJSON(url) { try { const r = await api(url); if (!r.ok) retur
 async function pollData() {
   try {
     const status = await fetchJSON('/api/status');
-    updateStatus(status);
+    updateStatus(status && status.status ? status : null);
 
     const [hosts, conflicts, dhcp, hsrp, vrrp, lldp, cdp, arpAlerts, dnsAlerts, dhcpv6, ndpAlerts] = await Promise.all([
       fetchJSON('/api/hosts'),
@@ -3699,6 +3960,10 @@ async function pollData() {
 
     const allHosts = hosts || [];
     const allConflicts = conflicts || [];
+    if (!statusFailed) {
+      scanHostCount = allHosts.length;
+      renderProgressMeta();
+    }
     const showV6 = displayMode === 'ipv6';
 
     // Filter by display mode
@@ -3770,42 +4035,186 @@ function progressMessage(p) {
   return tmpl.replace('{0}', p.count || 0);
 }
 
+// -- Progress card and header pill --
+// The four steps of the card: vendor DB, ARP/NDP discovery, hostnames, done.
+const SCAN_STEP_OF_PHASE = {
+  oui_loading: 0,
+  oui_done: 1, scan_parallel: 1, scan_arp_done: 1, scan_ndp_done: 1,
+  hostname_resolving: 2,
+  scan_done: 4,
+};
+let lastGoodStatus = null;  // last /api/status reply that came through
+let statusFailed = false;   // the last poll of /api/status got no reply
+let scanHostCount = 0;      // hosts found, from /api/hosts
+// What this page saw of the scan that started at startedAt: the furthest
+// step and percent. A stopped scan is shown as far as it got; the percent
+// also never steps back when the ARP and NDP branches finish out of order.
+let lastRun = { startedAt: '', step: -1, pct: 0 };
+let elapsedBase = 0, elapsedAt = 0, elapsedTimer = null;
+
+function fmtDuration(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? h + ':' + pad(m) + ':' + pad(s) : m + ':' + pad(s);
+}
+
+// scanKind reduces a status reply to idle, running, done or stopped.
+function scanKind(data) {
+  if (!data) return 'idle';
+  if (data.status === 'running' || data.status === 'done') return data.status;
+  return data.startedAt ? 'stopped' : 'idle';
+}
+
 function updateStatus(data) {
+  statusFailed = !data;
+  if (data) {
+    lastGoodStatus = data;
+    elapsedBase = data.elapsedMs || 0;
+    elapsedAt = performance.now();
+    document.getElementById('btnScan').disabled = data.status === 'running';
+    // After the scan phase the background monitors and the port sweep keep
+    // running; Stop has to stay available to end them.
+    document.getElementById('btnStop').disabled = !(data.status === 'running' || data.active);
+    if (data.subnets && data.subnets.length > 0) scannerSubnets = data.subnets;
+    if (data.ipMode && data.ipMode !== scannerIPMode) {
+      scannerIPMode = data.ipMode;
+      updateViewSelector();
+    }
+  }
+  if (!elapsedTimer) {
+    elapsedTimer = setInterval(() => {
+      if (scanKind(lastGoodStatus) === 'running') renderProgressMeta();
+    }, 1000);
+  }
+  renderProgress();
+}
+
+function renderProgress() {
+  const data = lastGoodStatus;
+  const kind = scanKind(data);
+  const p = (data && data.progress) || {};
+  if (data && (data.startedAt || '') !== lastRun.startedAt) {
+    lastRun = { startedAt: data.startedAt || '', step: -1, pct: 0 };
+  }
+  if (kind === 'running') {
+    lastRun.step = Math.max(lastRun.step, SCAN_STEP_OF_PHASE[p.phase] ?? 0);
+    lastRun.pct = Math.max(lastRun.pct, p.percent || 0);
+  } else if (kind === 'done') {
+    lastRun.step = 4;
+    lastRun.pct = 100;
+  }
+
+  // The demo recorder waits for the status-done class on this badge.
+  const badgeKind = statusFailed ? 'error' : kind;
   const badge = document.getElementById('statusBadge');
+  badge.className = 'status-badge status-' + badgeKind;
+  badge.setAttribute('data-i18n', 'status_' + badgeKind);
+  badge.textContent = t('status_' + badgeKind);
+
+  let desc = '';
+  if (statusFailed) desc = t('prog_unreachable');
+  else if (kind === 'running') desc = progressMessage(p) || t('prog_oui_loading');
+  else if (kind === 'done') desc = progressMessage(p) || t('prog_scan_done');
+  else if (kind === 'stopped') desc = t(lastRun.step >= 0 && lastRun.step < 4 ? 'prog_stopped_mid' : 'prog_stopped');
+  else desc = t('prog_idle_hint');
+  document.getElementById('progressDesc').textContent = desc;
+
+  const mode = (data && data.ipMode) || scannerIPMode;
+  const discover = document.getElementById('stepDiscover');
+  const discoverKey = mode === 'ipv4' ? 'step_discover_arp' : mode === 'ipv6' ? 'step_discover_ndp' : 'step_discover_both';
+  discover.setAttribute('data-i18n', discoverKey);
+  discover.textContent = t(discoverKey);
+  const reached = kind === 'idle' ? -1 : lastRun.step;
+  document.querySelectorAll('#scanSteps .scan-step').forEach((li, i) => {
+    let state = '';
+    if (reached >= 0) {
+      if (i < reached || reached === 4) state = 'past';
+      else if (i === reached) state = kind === 'stopped' ? 'halted' : 'current';
+    }
+    li.className = 'scan-step' + (state ? ' ' + state : '');
+    li.querySelector('.step-mark').textContent = state === 'past' ? '✓' : state === 'halted' ? '×' : String(i + 1);
+  });
+
+  const pct = kind === 'idle' ? 0 : lastRun.pct;
   const bar = document.getElementById('progressBar');
-  const desc = document.getElementById('progressDesc');
-  const pct = document.getElementById('progressPercent');
-  badge.className = 'status-badge status-' + data.status;
-  badge.setAttribute('data-i18n', 'status_' + data.status);
-  badge.textContent = t('status_' + data.status) || data.status;
-  const p = data.progress || {};
-  bar.style.width = (p.percent || 0) + '%';
-  desc.textContent = progressMessage(p);
-  pct.textContent = (p.percent || 0) + '%';
-  document.getElementById('btnScan').disabled = data.status === 'running';
-  // After the scan phase the background monitors and the port sweep keep
-  // running; Stop has to stay available to end them.
-  document.getElementById('btnStop').disabled = !(data.status === 'running' || data.active);
+  bar.className = 'progress-bar' + (kind === 'running' ? ' live' : kind === 'done' ? ' ok' : kind === 'stopped' ? ' halted' : '');
+  bar.style.width = pct + '%';
+  document.getElementById('progressPercent').textContent = pct + '%';
+
+  renderProgressMeta();
+  renderBackgroundRows();
+  renderScanPill();
+}
+
+function renderProgressMeta() {
+  const meta = document.getElementById('progressMeta');
+  const kind = scanKind(lastGoodStatus);
+  if (kind === 'idle') { meta.textContent = ''; return; }
+  const elapsed = elapsedBase + (kind === 'running' ? performance.now() - elapsedAt : 0);
+  const part = (key, value) => '<span>' + esc(t(key)).replace('{0}', '<b>' + esc(String(value)) + '</b>') + '</span>';
+  meta.innerHTML = part(kind === 'running' ? 'prog_hosts_so_far' : 'prog_hosts_found', scanHostCount)
+    + (lastGoodStatus.startedAt ? part(kind === 'running' ? 'prog_elapsed' : 'prog_took', fmtDuration(elapsed)) : '');
+}
+
+function renderBackgroundRows() {
+  const data = lastGoodStatus || {};
   const ns = data.noteScan || {};
-  const nsEl = document.getElementById('noteScanStatus');
-  if (ns.running && ns.total > 0) {
-    nsEl.style.display = '';
-    nsEl.textContent = `| Service scan: ${ns.done}/${ns.total}`;
+  const noteRow = document.getElementById('noteScanRow');
+  noteRow.hidden = !(data.status !== 'running' && scanKind(data) !== 'idle' && ns.total > 0);
+  if (!noteRow.hidden) {
+    const state = ns.running ? 'running' : (data.status === 'done' || ns.done >= ns.total) ? 'done' : 'stopped';
+    noteRow.className = 'bg-row' + (state === 'running' ? '' : ' finished');
+    document.getElementById('noteScanDot').className = 'live-dot ' + { running: 'busy', done: 'on', stopped: 'warn' }[state];
+    document.getElementById('noteScanStatus').textContent = t('note_scan_' + state);
+    const nbar = document.getElementById('noteScanBar');
+    nbar.className = 'progress-bar' + { running: ' live', done: ' ok', stopped: ' halted' }[state];
+    nbar.style.width = Math.min(100, Math.round(ns.done * 100 / ns.total)) + '%';
+    document.getElementById('noteScanCount').textContent = t('note_scan_count').replace('{0}', ns.done).replace('{1}', ns.total);
+  }
+  const watchRow = document.getElementById('watchRow');
+  watchRow.hidden = !(data.status === 'done' && data.active);
+  if (!watchRow.hidden) {
+    const mode = data.ipMode || scannerIPMode;
+    const proto = mode === 'ipv4' ? 'ARP' : mode === 'ipv6' ? 'NDP' : 'ARP/NDP';
+    document.getElementById('watchDot').className = 'live-dot ' + (data.bgScanning ? 'busy' : 'on');
+    document.getElementById('bgScanStatus').textContent = t(data.bgScanning ? 'watch_busy' : 'watch_on').replace('{0}', proto);
+  }
+  document.getElementById('bgRows').hidden = noteRow.hidden && watchRow.hidden;
+}
+
+// renderScanPill shows in the header, on every screen, what is running:
+// the scan with its percent, then the service scan with its count.
+function renderScanPill() {
+  const pill = document.getElementById('scanPill');
+  const data = lastGoodStatus || {};
+  const ns = data.noteScan || {};
+  let cls = '', label = '', value = '';
+  if (statusFailed) {
+    cls = 'error';
+    value = t('status_error');
+  } else if (data.status === 'running') {
+    label = t('status_running');
+    value = lastRun.pct + '%';
+  } else if (data.status === 'done' && ns.running && ns.total > 0) {
+    label = t('note_scan_running');
+    value = ns.done + '/' + ns.total;
   } else {
-    nsEl.style.display = 'none';
+    pill.hidden = true;
+    return;
   }
-  const bgEl = document.getElementById('bgScanStatus');
-  if (data.bgScanning) {
-    bgEl.style.display = '';
-    bgEl.textContent = '⟳ ' + t('bg_scanning');
-  } else {
-    bgEl.style.display = 'none';
-  }
-  if (data.subnets && data.subnets.length > 0) scannerSubnets = data.subnets;
-  if (data.ipMode && data.ipMode !== scannerIPMode) {
-    scannerIPMode = data.ipMode;
-    updateViewSelector();
-  }
+  pill.hidden = false;
+  pill.className = 'scan-pill' + (cls ? ' ' + cls : '');
+  pill.querySelector('.live-dot').className = 'live-dot ' + (cls === 'error' ? 'err' : 'busy');
+  document.getElementById('scanPillLabel').textContent = label;
+  document.getElementById('scanPillValue').textContent = value;
+  pill.title = t('pill_title');
+  pill.setAttribute('aria-label', (label ? label + ' ' : '') + value + ' - ' + t('pill_title'));
+}
+
+function goDashboard() {
+  if (location.hash) closeSettings();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 function updateBadges(hosts, conflicts, dhcp, securityAlerts, dnsAlerts) {
