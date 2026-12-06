@@ -82,7 +82,8 @@ others need what they leave behind.
 | `dark` | Dark mode |
 
 The recorder takes `-pace`, how many times as long every frame of the GIF is
-held as the recording asks for; `1` when it is not given. A wait in which the
+held as the recording asks for; `1.5` when it is not given, which leaves time
+to read each caption. A wait in which the
 screen does not change takes no time in the GIF.
 
 ## What the demo network cannot show

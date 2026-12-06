@@ -90,11 +90,14 @@ func main() {
 	flag.StringVar(&cfg.afterScan, "after-scan", "", "shell command run once the scan is done (the ARP spoofing starts here)")
 	flag.StringVar(&cfg.change, "change", "", "shell command that changes the demo network between the export and the compare")
 	flag.StringVar(&cfg.changeIP, "change-ip", "", "address of the host the -change command brings in")
-	flag.IntVar(&cfg.services, "services", 7, "hosts with a service the host list waits for before it moves on")
+	// Six and not seven: the pi's web page also shows on the conflicted
+	// address .45 only when the SYN to .45 reaches the pi rather than the
+	// phone, which is the ARP race the conflict is there to show.
+	flag.IntVar(&cfg.services, "services", 6, "hosts with a service the host list waits for before it moves on")
 	flag.IntVar(&cfg.hostnames, "hostnames", 6, "hosts with a hostname the host list waits for before it moves on")
 	flag.IntVar(&cfg.width, "width", 1280, "viewport width")
 	flag.IntVar(&cfg.height, "height", 800, "viewport height")
-	flag.Float64Var(&cfg.pace, "pace", 1.0, "how many times as long every frame is held as the recording asks for")
+	flag.Float64Var(&cfg.pace, "pace", 1.5, "how many times as long every frame is held as the recording asks for")
 	picked := flag.String("scenes", defaultScenes, "comma-separated scenes to record, in the order of -list, or all")
 	list := flag.Bool("list", false, "print the scenes and exit")
 	flag.Parse()
@@ -519,8 +522,9 @@ func sceneIPv6(r *recorder, _ config) error {
 	return nil
 }
 
-// sceneCompare exports a JSON snapshot, has the demo network change, and
-// compares the snapshot with what the scanner sees now.
+// sceneCompare exports a JSON snapshot from the Export / Compare page, has
+// the demo network change, and compares the snapshot with what the scanner
+// sees now on the same page.
 func sceneCompare(r *recorder, cfg config) error {
 	if err := r.caption("5. Export a snapshot of everything as JSON"); err != nil {
 		return err
@@ -531,7 +535,15 @@ func sceneCompare(r *recorder, cfg config) error {
 		return err
 	}
 
-	if err := r.click(`button[data-i18n="btn_export_json"]`, ``); err != nil {
+	if err := r.click(`#btnData`, ``); err != nil {
+		return err
+	}
+
+	if err := r.shot(800 * time.Millisecond); err != nil {
+		return err
+	}
+
+	if err := r.click(`#btnExportJSON`, ``); err != nil {
 		return err
 	}
 
@@ -565,6 +577,11 @@ func sceneCompare(r *recorder, cfg config) error {
 		return err
 	}
 
+	// Back to the dashboard to watch the change arrive in the host list.
+	if err := r.click(`#dataView button[data-i18n="set_back"]`, ``); err != nil {
+		return err
+	}
+
 	if cfg.change != "" {
 		if err := r.caption("5. A new camera joins the network"); err != nil {
 			return err
@@ -586,7 +603,11 @@ func sceneCompare(r *recorder, cfg config) error {
 		return err
 	}
 
-	if err := r.point(`button[data-i18n="btn_compare"]`); err != nil {
+	if err := r.click(`#btnData`, ``); err != nil {
+		return err
+	}
+
+	if err := r.point(`#compareDrop`); err != nil {
 		return err
 	}
 
@@ -598,7 +619,7 @@ func sceneCompare(r *recorder, cfg config) error {
 		return err
 	}
 
-	if err := r.waitVisible(`#compareModal .cmp-summary`, 20*time.Second); err != nil {
+	if err := r.waitVisible(`#compareBody .cmp-summary`, 20*time.Second); err != nil {
 		return err
 	}
 
@@ -610,7 +631,7 @@ func sceneCompare(r *recorder, cfg config) error {
 		return err
 	}
 
-	return r.click(`#compareModal .modal-header button`, ``)
+	return r.click(`#dataView button[data-i18n="set_back"]`, ``)
 }
 
 // sceneSettingsGeneral opens the settings and changes a value that only takes
@@ -869,7 +890,7 @@ const overlay = `(function () {
         el.id = "demo-caption";
         el.style.cssText = "position:fixed;left:50%;bottom:22px;transform:translateX(-50%);" +
           "z-index:2147483647;pointer-events:none;white-space:nowrap;text-align:center;" +
-          "background:rgba(24,98,196,0.94);color:#fff;font:600 22px system-ui,sans-serif;" +
+          "background:rgba(97,65,214,0.94);color:#fff;font:600 22px system-ui,sans-serif;" +
           "padding:10px 24px;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,0.4)";
         document.body.appendChild(el);
         document.body.style.paddingBottom = "100px";
