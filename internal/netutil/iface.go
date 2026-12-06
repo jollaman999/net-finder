@@ -76,6 +76,9 @@ func ParseSubnets(subnetStr string, iface *net.Interface) []*net.IPNet {
 				fmt.Printf("invalid subnet format: %s (%v)\n", part, err)
 				continue
 			}
+			if ipnet.IP.To4() == nil {
+				continue // IPv6: ParseSubnetsV6 takes it
+			}
 			subnets = append(subnets, ipnet)
 		}
 		warnTooWide(subnets)
