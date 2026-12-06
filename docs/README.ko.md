@@ -104,7 +104,8 @@ sudo ./net-finder [옵션]
 | `-mode` | `both` | IP 버전 모드: `ipv4`, `ipv6`, `both` |
 | `-arp-rate` | `10` | 초당 최대 ARP 패킷 수 (Dynamic ARP Inspection 임계치 회피를 위해 낮게 유지) |
 | `-probe-rate` | `100` | 초당 최대 라우팅 L3 liveness 프로브 수 |
-| `-portscan-rate` | `500` | 지연 기반 적응형 포트 스캔 속도의 상한 (초당 연결 수) |
+| `-syn-rate` | `20000` | 백그라운드 서비스 스캔의 SYN 스캔 전송 속도 (초당 패킷 수) |
+| `-portscan-rate` | `500` | 지연 기반 적응형 포트 스캔 속도의 상한 (초당 연결 수). 스캔하는 주소 계열의 주소가 인터페이스에 없을 때 씀 |
 | `-reset-password` | | 웹 UI 계정을 지우고 새 초기 비밀번호 파일을 만든 뒤 종료 |
 
 같은 값(`-reset-password` 제외)은 웹 UI 설정에서도 바꿀 수 있고, `~/.config/net-finder/settings.json`(권한 0600, `docker compose` 는 `./config/settings.json`)에 저장됩니다. 명령줄에 준 플래그가 파일보다 우선하며, 설정 화면에는 그 값이 잠금으로 표시됩니다. 설정 화면에서 저장한 값은 다음 재시작 때 반영되고, 재시작은 설정 화면에서 그 자리에서 할 수 있습니다.
