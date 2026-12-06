@@ -48,6 +48,11 @@ type Scanner struct {
 	// guarded by state.Mu; 0 after Stop. A run of an older generation that
 	// has not seen its stop yet must not write over the newer one's steps.
 	progressGen uint64
+	// dataGen is the generation whose scan may write its results (hosts,
+	// conflicts, DHCP servers, HSRP/VRRP/LLDP/CDP), guarded by state.Mu. Only
+	// Start moves it: a stopped scan's late results still land while nothing
+	// replaced it, as before, but not in the scan started after it.
+	dataGen uint64
 
 	// One Start..Stop is a generation. stopCh ends its scan phase, bgStopCh
 	// its background work (monitors, listeners, note scan). Each goroutine is
@@ -170,6 +175,7 @@ func (s *Scanner) Start() {
 	s.state.Status = "running"
 	s.state.Progress = models.ProgressInfo{}
 	s.progressGen = s.gen
+	s.dataGen = s.gen
 	s.startedAt = time.Now()
 	s.finishedAt = time.Time{}
 	s.state.Mu.Unlock()
@@ -274,6 +280,18 @@ func closed(ch <-chan struct{}) bool {
 	default:
 		return false
 	}
+}
+
+// writeResult runs write under state.Mu when generation gen's results are
+// still wanted, and reports whether it did.
+func (s *Scanner) writeResult(gen uint64, write func()) bool {
+	s.state.Mu.Lock()
+	defer s.state.Mu.Unlock()
+	if gen != s.dataGen {
+		return false
+	}
+	write()
+	return true
 }
 
 // setProgress records the step of generation gen's scan. It does nothing
@@ -604,11 +622,10 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			if err != nil {
 				logx.Errorf("ARP scan failed: %v", err)
 			} else {
-				s.arpResult = result
-				s.processARPResults(result)
+				s.processARPResults(gen, result)
 			}
 			// Remote (routed) subnets: discover via L3 probes, never ARP spoofing.
-			s.probeRemoteSubnets(subs)
+			s.probeRemoteSubnets(gen, subs)
 			s.setProgress(gen, "scan_arp_done", 30, len(s.GetHosts()))
 		}()
 	}
@@ -629,8 +646,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				return
 			}
 			logx.Infof("NDP scan complete: %d hosts found", len(result.Entries))
-			s.ndpResult = result
-			s.processNDPResults(result)
+			s.processNDPResults(gen, result)
 			s.setProgress(gen, "scan_ndp_done", 35, len(s.GetHosts()))
 		}()
 	}
@@ -645,7 +661,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				logx.Errorf("DHCP detection failed: %v", err)
 				return
 			}
-			s.processDHCPResults(servers)
+			s.processDHCPResults(gen, servers)
 
 			if stopped() {
 				return
@@ -669,7 +685,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				logx.Errorf("DHCPv6 detection failed: %v", err)
 				return
 			}
-			s.processDHCPv6Results(servers)
+			s.processDHCPv6Results(gen, servers)
 		}()
 	}
 
@@ -682,9 +698,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("HSRP listener error: %v", err)
 			return
 		}
-		s.state.Mu.Lock()
-		s.state.HSRPEntries = append(s.state.HSRPEntries, entries...)
-		s.state.Mu.Unlock()
+		s.writeResult(gen, func() { s.state.HSRPEntries = append(s.state.HSRPEntries, entries...) })
 	}()
 	go func() {
 		defer scanWg.Done()
@@ -693,9 +707,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("VRRP listener error: %v", err)
 			return
 		}
-		s.state.Mu.Lock()
-		s.state.VRRPEntries = append(s.state.VRRPEntries, entries...)
-		s.state.Mu.Unlock()
+		s.writeResult(gen, func() { s.state.VRRPEntries = append(s.state.VRRPEntries, entries...) })
 	}()
 	go func() {
 		defer scanWg.Done()
@@ -704,9 +716,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("LLDP listener error: %v", err)
 			return
 		}
-		s.state.Mu.Lock()
-		s.state.LLDPNeighbors = append(s.state.LLDPNeighbors, entries...)
-		s.state.Mu.Unlock()
+		s.writeResult(gen, func() { s.state.LLDPNeighbors = append(s.state.LLDPNeighbors, entries...) })
 	}()
 	go func() {
 		defer scanWg.Done()
@@ -715,9 +725,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("CDP listener error: %v", err)
 			return
 		}
-		s.state.Mu.Lock()
-		s.state.CDPNeighbors = append(s.state.CDPNeighbors, entries...)
-		s.state.Mu.Unlock()
+		s.writeResult(gen, func() { s.state.CDPNeighbors = append(s.state.CDPNeighbors, entries...) })
 	}()
 
 	scanWg.Wait()
@@ -772,7 +780,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 
 // processARPResults converts ARPResult into Hosts and Conflicts
 // All discovered IPs go into Hosts. Only real conflicts (not bonds) go into Conflicts.
-func (s *Scanner) processARPResults(result *protocol.ARPResult) {
+func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 	result.Mu.Lock()
 	defer result.Mu.Unlock()
 
@@ -845,18 +853,21 @@ func (s *Scanner) processARPResults(result *protocol.ARPResult) {
 		sorted[ipIndex[h.IP]] = h
 	}
 
-	s.state.Mu.Lock()
-	// Preserve hosts from other IP versions (e.g. IPv6 from NDP)
-	var keep []models.HostEntry
-	for _, h := range s.state.Hosts {
-		if h.IPVersion != 4 {
-			keep = append(keep, h)
-		}
-	}
-	s.state.Hosts = append(keep, sorted...)
 	classifyConflicts(conflicts)
-	s.state.Conflicts = conflicts
-	s.state.Mu.Unlock()
+	if !s.writeResult(gen, func() {
+		s.arpResult = result
+		// Preserve hosts from other IP versions (e.g. IPv6 from NDP)
+		var keep []models.HostEntry
+		for _, h := range s.state.Hosts {
+			if h.IPVersion != 4 {
+				keep = append(keep, h)
+			}
+		}
+		s.state.Hosts = append(keep, sorted...)
+		s.state.Conflicts = conflicts
+	}) {
+		return
+	}
 
 	// Send alerts for discovered hosts
 	if s.alertMgr != nil && len(sorted) > 0 {
@@ -900,7 +911,7 @@ func (s *Scanner) reclassifyAndAlert(addedIPs map[string]bool) {
 }
 
 // processDHCPResults converts DHCPServerInfo to DHCPServerJSON
-func (s *Scanner) processDHCPResults(servers []models.DHCPServerInfo) {
+func (s *Scanner) processDHCPResults(gen uint64, servers []models.DHCPServerInfo) {
 	var result []models.DHCPServerJSON
 	for _, srv := range servers {
 		entry := models.DHCPServerJSON{
@@ -930,9 +941,9 @@ func (s *Scanner) processDHCPResults(servers []models.DHCPServerInfo) {
 		result = append(result, entry)
 	}
 
-	s.state.Mu.Lock()
-	s.state.DHCPServers = result
-	s.state.Mu.Unlock()
+	if !s.writeResult(gen, func() { s.state.DHCPServers = result }) {
+		return
+	}
 
 	// Send alerts for detected DHCP servers
 	if s.alertMgr != nil && len(result) > 0 {
@@ -1479,7 +1490,7 @@ func (s *Scanner) harvestRemoteMACs(remote []*net.IPNet) {
 
 // probeRemoteSubnets discovers hosts in the routed (non-attached) subnets of the
 // given list via L3 probes and merges them.
-func (s *Scanner) probeRemoteSubnets(subnets []*net.IPNet) {
+func (s *Scanner) probeRemoteSubnets(gen uint64, subnets []*net.IPNet) {
 	if s.localIP == nil {
 		return
 	}
@@ -1496,6 +1507,12 @@ func (s *Scanner) probeRemoteSubnets(subnets []*net.IPNet) {
 	s.harvestRemoteMACs(remote)
 	alive := protocol.L3ProbeScan(remote, s.localIP, 3*time.Second)
 	s.bgScanEnd()
+	// Checked just before the merge rather than under one lock with it: the
+	// merge also resolves names. A Start landing in between still lets this
+	// one set of routed hosts through.
+	if !s.writeResult(gen, func() {}) {
+		return
+	}
 	s.mergeL3Alive(alive)
 }
 
@@ -2594,7 +2611,7 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 }
 
 // processNDPResults converts NDPResult into Hosts (IPv6)
-func (s *Scanner) processNDPResults(result *protocol.NDPResult) {
+func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 	result.Mu.Lock()
 	defer result.Mu.Unlock()
 
@@ -2668,20 +2685,21 @@ func (s *Scanner) processNDPResults(result *protocol.NDPResult) {
 		sorted[ipIndex[h.IP]] = h
 	}
 
-	s.state.Mu.Lock()
-	// Preserve hosts from other IP versions (e.g. IPv4 from ARP)
-	var keep []models.HostEntry
-	for _, h := range s.state.Hosts {
-		if h.IPVersion != 6 {
-			keep = append(keep, h)
+	s.writeResult(gen, func() {
+		s.ndpResult = result
+		// Preserve hosts from other IP versions (e.g. IPv4 from ARP)
+		var keep []models.HostEntry
+		for _, h := range s.state.Hosts {
+			if h.IPVersion != 6 {
+				keep = append(keep, h)
+			}
 		}
-	}
-	s.state.Hosts = append(keep, sorted...)
-	s.state.Mu.Unlock()
+		s.state.Hosts = append(keep, sorted...)
+	})
 }
 
 // processDHCPv6Results converts DHCPv6ServerInfo to DHCPv6ServerJSON
-func (s *Scanner) processDHCPv6Results(servers []models.DHCPv6ServerInfo) {
+func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6ServerInfo) {
 	var result []models.DHCPv6ServerJSON
 	for _, srv := range servers {
 		entry := models.DHCPv6ServerJSON{
@@ -2704,9 +2722,9 @@ func (s *Scanner) processDHCPv6Results(servers []models.DHCPv6ServerInfo) {
 		result = append(result, entry)
 	}
 
-	s.state.Mu.Lock()
-	s.state.DHCPv6Servers = result
-	s.state.Mu.Unlock()
+	if !s.writeResult(gen, func() { s.state.DHCPv6Servers = result }) {
+		return
+	}
 
 	if s.alertMgr != nil && len(result) > 0 {
 		go s.alertMgr.SendDHCPv6Alerts(result)

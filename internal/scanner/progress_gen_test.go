@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"net-finder/internal/models"
+	"net-finder/internal/protocol"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -93,5 +95,56 @@ func TestOldNoteScanLeavesNewCountersAlone(t *testing.T) {
 	s.noteScanMu.RUnlock()
 	if total != 5 || done != 3 || !running {
 		t.Fatalf("new generation's counters became total=%d done=%d running=%v, want 5 3 true", total, done, running)
+	}
+}
+
+// A scan stopped and replaced by a new Start went on to write its ARP,
+// DHCP and HSRP/VRRP/LLDP/CDP results into the new scan's state: its hosts
+// and conflicts showed for seconds while the new scan ran, and its HSRP or
+// LLDP entries stayed after it finished. Results of the generation that is
+// no longer current are dropped; a scan that was only stopped still keeps
+// what it found.
+func TestOldScanResultsStayOutOfNewScan(t *testing.T) {
+	s := loopbackScanner(t)
+	arp := &protocol.ARPResult{Entries: map[string][]net.HardwareAddr{
+		"192.0.2.50": {net.HardwareAddr{0x02, 0, 0, 0, 0, 0x50}},
+	}}
+
+	s.state.Mu.Lock()
+	s.dataGen = 2 // gen 1 was stopped and gen 2 started
+	s.state.Mu.Unlock()
+	s.processARPResults(1, arp)
+	s.processDHCPResults(1, []models.DHCPServerInfo{{ServerIP: net.ParseIP("192.0.2.10")}})
+	if s.writeResult(1, func() { t.Error("a stale write ran") }) {
+		t.Error("writeResult reported a stale write as done")
+	}
+	s.state.Mu.RLock()
+	hosts, dhcp := len(s.state.Hosts), len(s.state.DHCPServers)
+	s.state.Mu.RUnlock()
+	if hosts != 0 || dhcp != 0 {
+		t.Fatalf("the replaced scan wrote into the new one: %d hosts, %d DHCP servers", hosts, dhcp)
+	}
+
+	s.processARPResults(2, arp) // the current scan's own results
+	s.state.Mu.RLock()
+	hosts = len(s.state.Hosts)
+	s.state.Mu.RUnlock()
+	if hosts != 1 {
+		t.Fatalf("the current scan's ARP result was not kept: %d hosts", hosts)
+	}
+}
+
+// Stop alone does not move dataGen, so a stopped scan's late results still
+// show, as they did before.
+func TestStopKeepsDataGeneration(t *testing.T) {
+	s := loopbackScanner(t)
+	s.Start()
+	waitStatus(t, s, "done")
+	s.state.Mu.RLock()
+	gen := s.dataGen
+	s.state.Mu.RUnlock()
+	s.Stop()
+	if !s.writeResult(gen, func() {}) {
+		t.Fatal("after Stop alone the stopped scan's results are dropped")
 	}
 }
