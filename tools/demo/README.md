@@ -1,0 +1,128 @@
+# Demo recording
+
+`run.sh` records `docs/demo.gif`, the animation at the top of the README. It
+runs everything on this machine, on Docker networks of its own, and removes
+what it started when it is done.
+
+```bash
+tools/demo/run.sh                                  # writes docs/demo.gif
+tools/demo/run.sh -out /tmp/try.gif                # writes somewhere else
+tools/demo/run.sh -scenes scan,compare -out /tmp/short.gif
+```
+
+## What it does
+
+1. Builds net-finder from this repository, the recorder (`recorder/`) and a
+   small sender of layer 2 announcements (`l2/`), and an Alpine image
+   (`image/`) with net-finder, the sender, dnsmasq, keepalived, Redis and the
+   BusyBox web server in it. The image also holds an OUI file cut down to the
+   vendors of the demo hosts, so net-finder has nothing to download.
+2. Makes two Docker networks in ranges set aside for documentation:
+
+   | Network | Subnets | What it is for |
+   |---------|---------|----------------|
+   | `net-finder-demo-lan` | `198.51.100.0/24`, `2001:db8:100::/64` | The network net-finder scans: a macvlan network with no parent interface, which Docker hangs off a dummy link of its own. This machine has no address on it and the containers get no default route, so the scan reaches the demo hosts and nothing else |
+   | `net-finder-demo-ui` | `192.0.2.0/24` | An internal bridge network with this machine (`192.0.2.1`) and net-finder (`192.0.2.10`) on it, for Chrome to open the UI on `https://192.0.2.10:9090` |
+
+3. Starts the hosts on the scanned network, each with a MAC address of a real
+   vendor, named `net-finder-demo-` and the name below:
+
+   | Host | Address | Vendor | What it does |
+   |------|---------|--------|--------------|
+   | `core-sw` | `.2` | Cisco | HSRP active router of group 10 (virtual IP `.253`), CDP and LLDP |
+   | `dist-sw` | `.3` | Cisco | HSRP standby router of group 10, CDP |
+   | `fw-a` | `.4` | Juniper | keepalived, VRRP master of the gateway address `.1` |
+   | `fw-b` | `.5` | Juniper | keepalived, VRRP backup, started once `fw-a` holds the gateway address |
+   | `dns` | `.10` | Dell | dnsmasq: DHCP and DHCPv6 server, and the name server net-finder asks for reverse names |
+   | `nas` | `.20` | Synology | web page "Synology DiskStation - nas01" |
+   | `printer` | `.21` | HP | web page "HP LaserJet Pro MFP M428fdw", NetBIOS name `PRINTER-2F` |
+   | `camera` | `.22` | Hikvision | web page "Hikvision Network Camera - Lobby", mDNS name `lobby-cam` |
+   | `db` | `.30` | Supermicro | Redis |
+   | `pi` | `.40` | Raspberry Pi | web page "Grafana", mDNS name `raspberrypi`, and the phone's address `.45` as a second address: an IP conflict |
+   | `phone` | `.45` | Yealink | nothing but its address, which the Raspberry Pi answers for as well |
+   | `ap` | `.50` | Ubiquiti | web page "UniFi Network", LLDP |
+   | `laptop` | `.66` | Intel | once the scan is done, sends ARP replies that say the gateway address `.1` is at its own MAC: the ARP spoofing alert |
+   | `axis-cam` | `.70` | Axis | started between the JSON export and the compare, so that the compare has a host to show as added |
+
+   Every host also has the IPv6 address with the same last part
+   (`2001:db8:100::20` and so on).
+4. Starts net-finder in a container on the scanned network with
+   `-i eth0 -s 198.51.100.0/24,2001:db8:100::/64`, the capabilities it needs
+   (`NET_RAW`, `NET_ADMIN`), its settings folder on a volume of its own
+   (`net-finder-demo-config`) and the demo's name server in its
+   `/etc/resolv.conf`, and connects it to the UI network after that.
+   net-finder sends on `eth0`, the scanned network, alone; the log it wrote is
+   saved as `net-finder.log` in the work directory, with its `Interface:` and
+   `Subnets:` lines at the top.
+5. Reads the initial password out of the container and drives the UI in
+   headless Chrome (`recorder/`), 1280 by 800, with a dot where the pointer
+   is and a caption for each step.
+6. Turns the frames into a GIF 960 pixels wide with ffmpeg, with fewer colors,
+   and last without dithering, when it comes out larger than 5 MB.
+
+## Scenes
+
+The recorder runs a list of named scenes; `-scenes` picks the ones that are
+recorded (`go run ./recorder -list` in this directory prints them). `login`
+and `scan` run every time, off camera when they are not picked, because the
+others need what they leave behind.
+
+| Scene | What it shows |
+|-------|---------------|
+| `login` | The first sign in with the initial password and the setup of the account. Not in the default list |
+| `scan` | The scan running and the host list filling in with vendors, then the hostnames and services |
+| `conflicts` | The IP conflicts tab |
+| `security` | The security tab with the ARP spoofing alert |
+| `protocols` | The DHCP, HSRP/VRRP and LLDP/CDP tabs; a tab with no rows is left out |
+| `ipv6` | The view switched to IPv6 and back |
+| `compare` | A JSON export, the Axis camera joining, and the compare against the export |
+| `settings-general` | A changed value and the card of the values waiting for a restart |
+| `settings-logs` | The live log view |
+| `settings-https` | The certificate details |
+| `dark` | Dark mode |
+
+The recorder takes `-pace`, how many times as long every frame of the GIF is
+held as the recording asks for; `1` when it is not given. A wait in which the
+screen does not change takes no time in the GIF.
+
+## What the demo network cannot show
+
+Every dashboard tab of the default scenes has rows. What stays empty:
+
+- The DNS spoofing and NDP spoofing sections of the security tab. No host of
+  the demo sends forged DNS answers or neighbour advertisements; the ARP
+  spoofing section above them has the laptop's alert.
+- The offered address of the DHCPv6 server. dnsmasq answers the solicit
+  net-finder sends with "no addresses available", so the row has the server,
+  its vendor and its DNS server but no address.
+
+The scanned network is a macvlan network rather than a Docker bridge network
+for two reasons, both seen while this was put together: a bridge network marked
+internal drops DHCP, HSRP and VRRP, which go to broadcast and multicast
+addresses outside the subnet, and a Linux bridge does not pass LLDP, whose
+group address `01:80:c2:00:00:0e` it keeps to itself unless root changes the
+bridge's `group_fwd_mask`. The macvlan network passes all of them and needs no
+root.
+
+## Requirements and cleanup
+
+It needs Go, Docker (without root: the user in the `docker` group), ffmpeg and
+Google Chrome. The script stops before it starts anything when a container,
+network or volume of the names above is already there, or when this machine
+has a route inside `198.51.100.0/24`, `192.0.2.0/24` or `2001:db8:100::/64`.
+
+| Variable | What it changes |
+|----------|-----------------|
+| `NF_SRC` | The tree net-finder is built from. The repository this script is in when it is not set |
+| `CHROME` | The Chrome executable. `/usr/bin/google-chrome` when it is not set |
+| `DEMO_WORK_PARENT` | Where the work directory is made. `$TMPDIR`, or `/tmp`, when it is not set |
+
+On the way out the script removes the containers, the two networks and the
+volume. The image `net-finder-demo` is kept so that the next run builds
+faster; `docker image rm net-finder-demo` removes it. The work directory holds
+the frames, the exported files, the net-finder log and the copy of the initial
+password; it is left in place and its path is the last line the script
+prints. Remove it when you are done with it.
+
+The passwords in these files are for the demo and open nothing else: the
+installation they belong to exists only while the script runs.

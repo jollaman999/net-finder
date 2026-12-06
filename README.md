@@ -1,5 +1,7 @@
 # Net Finder
 
+![Net Finder: a scan fills the host list with vendors, hostnames and services, the IP conflict and ARP spoofing tabs flag a duplicate address and a laptop claiming the gateway, the DHCP, HSRP/VRRP and LLDP/CDP tabs list the infrastructure, the view switches to IPv6 and back, a JSON export is compared after a new camera joins, the settings show a value waiting for a restart, the live log and the HTTPS certificate, and dark mode closes it](docs/demo.gif)
+
 [한국어 문서](docs/README.ko.md)
 
 A real-time network scanner and monitoring dashboard with a built-in web UI. Net Finder discovers hosts on your local network using both IPv4 and IPv6, detects network infrastructure, and monitors for security threats - all from a single static binary.
