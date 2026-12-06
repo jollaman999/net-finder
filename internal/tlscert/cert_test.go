@@ -127,8 +127,10 @@ func TestLoadOrCreate(t *testing.T) {
 		}
 	}
 	keyText, _ := os.ReadFile(filepath.Join(s.Dir(), keyFile))
-	if b, _ := pem.Decode(keyText); b == nil || b.Type != "PRIVATE KEY" || len(b.Headers) != 0 {
-		t.Fatalf("key file is not a plain PKCS#8 PEM: %v", b)
+	if der, err := openKey(keyText); err != nil {
+		t.Fatalf("key file does not decrypt: %v", err)
+	} else if _, err := x509.ParsePKCS8PrivateKey(der); err != nil {
+		t.Fatalf("key file does not hold a PKCS#8 key: %v", err)
 	}
 
 	// A good pair is kept.
@@ -161,8 +163,8 @@ func TestLoadOrCreate(t *testing.T) {
 	replaced("damaged", "not a usable pair")
 
 	other, _ := Generate(testNow)
-	otherKey, _ := x509.MarshalPKCS8PrivateKey(other.PrivateKey)
-	os.WriteFile(filepath.Join(cfg, DirName, keyFile), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: otherKey}), 0600)
+	otherKey, _ := sealPrivateKey(other.PrivateKey)
+	os.WriteFile(filepath.Join(cfg, DirName, keyFile), otherKey, 0600)
 	replaced("key of another certificate", "not a usable pair")
 
 	if _, err := New(cfg).Renew(testNow.Add(-900 * 24 * time.Hour)); err != nil {
@@ -445,10 +447,12 @@ func TestEncryptedKeys(t *testing.T) {
 	if _, _, err := s.Install(ecCert, cases[0].key, pass, testNow); err != nil {
 		t.Fatal(err)
 	}
-	stored, _ := os.ReadFile(filepath.Join(s.Dir(), keyFile))
-	if b, _ := pem.Decode(stored); b == nil || b.Type != "PRIVATE KEY" || strings.Contains(string(stored), pass) {
-		t.Fatalf("stored key: %v", b)
+	sealed, _ := os.ReadFile(filepath.Join(s.Dir(), keyFile))
+	der, err := openKey(sealed)
+	if err != nil || strings.Contains(string(sealed), pass) {
+		t.Fatalf("stored key: %v", err)
 	}
+	stored := keyPEM(der)
 	if p := New(filepath.Dir(s.Dir())).Load(testNow); p != "" {
 		t.Fatalf("stored key does not load: %s", p)
 	}
@@ -459,7 +463,7 @@ func TestEncryptedKeys(t *testing.T) {
 	var info encryptedPrivateKeyInfo
 	asn1.Unmarshal(b.Bytes, &info)
 	info.Algorithm = pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 5, 10}, Parameters: asn1.NullRawValue}
-	der, _ := asn1.Marshal(info)
+	der, _ = asn1.Marshal(info)
 	_, _, err = Check(ecCert, string(pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: der})), pass, testNow)
 	wantInputErr(t, "PBES1", err, "PBES1 (SHA-1, DES)")
 
@@ -593,5 +597,209 @@ func mv(t *testing.T, from, to string) {
 	t.Helper()
 	if err := os.Rename(from, to); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// withMachineID points the machine ID the key is sealed with at a file
+// holding id, for the rest of the test.
+func withMachineID(t *testing.T, id string) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "machine-id")
+	if err := os.WriteFile(p, []byte(id+"\n"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	prev := machineIDPath
+	machineIDPath = p
+	t.Cleanup(func() { machineIDPath = prev })
+}
+
+func TestKeyIsSealedToTheMachine(t *testing.T) {
+	withMachineID(t, "0123456789abcdef0123456789abcdef")
+	cfg := t.TempDir()
+	s := New(cfg)
+	if _, err := s.LoadOrCreate(testNow); err != nil {
+		t.Fatal(err)
+	}
+	fp := Fingerprint(s.Current().Leaf)
+	keyPath := filepath.Join(s.Dir(), keyFile)
+	sealed, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(sealed), "PRIVATE KEY") || strings.Contains(string(sealed), "-----BEGIN") {
+		t.Fatal("the stored key is PEM")
+	}
+	if !strings.HasPrefix(string(sealed), string(keyMagic)) {
+		t.Fatalf("the stored key does not start with %q", keyMagic)
+	}
+	if m := mode(t, keyPath); m != 0600 {
+		t.Errorf("%s mode %v", keyFile, m)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir(), plainKeyFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s written: %v", plainKeyFile, err)
+	}
+
+	// Another machine, or this one with a new machine ID, cannot use it.
+	withMachineID(t, "fedcba9876543210fedcba9876543210")
+	s2 := New(cfg)
+	if p := s2.Load(testNow); !strings.Contains(p, "cannot be decrypted") || !strings.Contains(p, "may have changed") || s2.Current() != nil {
+		t.Fatalf("Load with another machine ID: %q", p)
+	}
+	if after, _ := os.ReadFile(keyPath); string(after) != string(sealed) {
+		t.Fatal("Load changed the key it could not decrypt")
+	}
+
+	withMachineID(t, "0123456789abcdef0123456789abcdef")
+	s3 := New(cfg)
+	if p := s3.Load(testNow); p != "" || Fingerprint(s3.Current().Leaf) != fp {
+		t.Fatalf("Load with the same machine ID: %q", p)
+	}
+
+	// Started with the other ID, a new self-signed certificate is made.
+	withMachineID(t, "fedcba9876543210fedcba9876543210")
+	s4 := New(cfg)
+	reason, err := s4.LoadOrCreate(testNow)
+	if err != nil || !strings.Contains(reason, "may have changed") || Fingerprint(s4.Current().Leaf) == fp {
+		t.Fatalf("LoadOrCreate with another machine ID: %q %v", reason, err)
+	}
+	if p := New(cfg).Load(testNow); p != "" {
+		t.Fatalf("the new pair does not load: %s", p)
+	}
+}
+
+func TestSealKeyWithoutMachineID(t *testing.T) {
+	prev := machineIDPath
+	machineIDPath = filepath.Join(t.TempDir(), "missing")
+	defer func() { machineIDPath = prev }()
+	h, _ := os.Hostname()
+	want := sha256.Sum256([]byte("net-finder-tls-key:" + h))
+	if got := sealKey(); string(got) != string(want[:]) {
+		t.Fatal("without a machine ID the key is not made from the host name")
+	}
+	withMachineID(t, "abc")
+	if got := sealKey(); string(got) == string(want[:]) {
+		t.Fatal("the machine ID is not used")
+	}
+}
+
+// writePlainPair stores c as version 4.0.0 did: cert.pem and an
+// unencrypted key.pem.
+func writePlainPair(t *testing.T, dir string, c *tls.Certificate) {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(c.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, certFile), []byte(ChainPEM(c)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, plainKeyFile), keyPEM(der), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlainKeyIsEncrypted(t *testing.T) {
+	withMachineID(t, "0123456789abcdef0123456789abcdef")
+	cfg := t.TempDir()
+	dir := filepath.Join(cfg, DirName)
+	old, _ := Generate(testNow)
+	writePlainPair(t, dir, old)
+
+	s := New(cfg)
+	if p := s.Load(testNow); p != "" {
+		t.Fatalf("a plain pair does not load: %s", p)
+	}
+	if got := Fingerprint(s.Current().Leaf); got != Fingerprint(old.Leaf) {
+		t.Fatal("loaded another certificate than the stored one")
+	}
+	if _, err := os.Stat(filepath.Join(dir, plainKeyFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s not removed: %v", plainKeyFile, err)
+	}
+	if m := mode(t, filepath.Join(dir, keyFile)); m != 0600 {
+		t.Errorf("%s mode %v", keyFile, m)
+	}
+	if n := s.Notice(); !strings.Contains(n, "encrypted "+plainKeyFile) {
+		t.Errorf("notice %q", n)
+	}
+	sealed, _ := os.ReadFile(filepath.Join(dir, keyFile))
+	der, err := openKey(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tls.X509KeyPair([]byte(ChainPEM(old)), keyPEM(der)); err != nil {
+		t.Fatalf("key.enc does not hold the key of cert.pem: %v", err)
+	}
+
+	s2 := New(cfg)
+	if p := s2.Load(testNow); p != "" || Fingerprint(s2.Current().Leaf) != Fingerprint(old.Leaf) || s2.Notice() != "" {
+		t.Fatalf("second start: %q %q", p, s2.Notice())
+	}
+
+	// Both there: key.enc is used and key.pem removed.
+	writePlainPair(t, dir, old)
+	s3 := New(cfg)
+	if p := s3.Load(testNow); p != "" || Fingerprint(s3.Current().Leaf) != Fingerprint(old.Leaf) {
+		t.Fatalf("with both keys: %q", p)
+	}
+	if _, err := os.Stat(filepath.Join(dir, plainKeyFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s beside %s not removed: %v", plainKeyFile, keyFile, err)
+	}
+	if n := s3.Notice(); !strings.Contains(n, "removed the unencrypted") {
+		t.Errorf("notice %q", n)
+	}
+
+	// An older version run in between wrote a new pair as cert.pem and
+	// key.pem beside the key.enc of the old one.
+	newer, _ := Generate(testNow)
+	writePlainPair(t, dir, newer)
+	s4 := New(cfg)
+	if p := s4.Load(testNow); p != "" || Fingerprint(s4.Current().Leaf) != Fingerprint(newer.Leaf) {
+		t.Fatalf("after an older version renewed: %q", p)
+	}
+	if _, err := os.Stat(filepath.Join(dir, plainKeyFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s not removed: %v", plainKeyFile, err)
+	}
+	if p := New(cfg).Load(testNow); p != "" {
+		t.Fatalf("the re-encrypted pair does not load: %s", p)
+	}
+}
+
+func TestUnusablePlainKeyIsKept(t *testing.T) {
+	withMachineID(t, "0123456789abcdef0123456789abcdef")
+	cfg := t.TempDir()
+	dir := filepath.Join(cfg, DirName)
+	a, _ := Generate(testNow)
+	b, _ := Generate(testNow)
+	writePlainPair(t, dir, b)
+	if err := os.WriteFile(filepath.Join(dir, certFile), []byte(ChainPEM(a)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plain, _ := os.ReadFile(filepath.Join(dir, plainKeyFile))
+
+	s := New(cfg)
+	if p := s.Load(testNow); !strings.Contains(p, "not a usable pair") || s.Current() != nil {
+		t.Fatalf("a mismatched plain pair: %q", p)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, plainKeyFile)); err != nil || string(after) != string(plain) {
+		t.Fatalf("%s changed: %v", plainKeyFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, keyFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s written for an unusable pair: %v", keyFile, err)
+	}
+
+	// Beside a key.enc that does not decrypt, it is kept too, and the
+	// problem named is the key.enc one.
+	withMachineID(t, "fedcba9876543210fedcba9876543210")
+	sealed, _ := sealPrivateKey(a.PrivateKey)
+	os.WriteFile(filepath.Join(dir, keyFile), sealed, 0600)
+	withMachineID(t, "0123456789abcdef0123456789abcdef")
+	if p := New(cfg).Load(testNow); !strings.Contains(p, "may have changed") {
+		t.Fatalf("an undecryptable key.enc and a mismatched key.pem: %q", p)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, plainKeyFile)); err != nil || string(after) != string(plain) {
+		t.Fatalf("%s changed: %v", plainKeyFile, err)
 	}
 }

@@ -1,10 +1,14 @@
 // Package tlscert makes, loads and replaces the certificate the web UI is
-// served with over HTTPS. The certificate chain and its private key are kept
-// as plain PEM files, mode 0600, in the tls folder of the config directory.
+// served with over HTTPS. The certificate chain is kept as a PEM file and its
+// private key encrypted with a key made from /etc/machine-id (see sealKey),
+// both mode 0600, in the tls folder of the config directory.
 package tlscert
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -32,7 +36,9 @@ const DirName = "tls"
 
 const (
 	certFile = "cert.pem"
-	keyFile  = "key.pem"
+	keyFile  = "key.enc"
+	// plainKeyFile is the unencrypted key version 4.0.0 and older kept.
+	plainKeyFile = "key.pem"
 
 	// validity is the longest Apple accepts for a TLS server certificate,
 	// including one a user trusted by hand.
@@ -57,9 +63,10 @@ func inputErr(format string, args ...any) error {
 // certificate is swapped atomically, so a replacement applies to the next
 // TLS handshake without a restart.
 type Store struct {
-	dir string
-	mu  sync.Mutex // serialises writes to the files
-	cur atomic.Pointer[inUse]
+	dir    string
+	mu     sync.Mutex // serialises access to the files and notice
+	cur    atomic.Pointer[inUse]
+	notice string
 }
 
 type inUse struct {
@@ -108,6 +115,15 @@ func (s *Store) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return c, nil
 }
 
+// Notice says what the last Load or LoadOrCreate did to the files beyond
+// reading them, such as encrypting an unencrypted key.pem into key.enc. It
+// is empty when it did nothing more.
+func (s *Store) Notice() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.notice
+}
+
 // Load puts the stored certificate in use. When there is none, or it cannot
 // be used, nothing changes and the returned string says why.
 func (s *Store) Load(now time.Time) string {
@@ -135,34 +151,101 @@ func (s *Store) LoadOrCreate(now time.Time) (reason string, err error) {
 
 func (s *Store) read(now time.Time) (*tls.Certificate, string) {
 	s.mu.Lock()
-	err := s.finishPut()
-	s.mu.Unlock()
-	if err != nil {
+	defer s.mu.Unlock()
+	s.notice = ""
+	if err := s.finishPut(); err != nil {
 		return nil, fmt.Sprintf("cannot finish replacing the certificate in %s: %v", s.dir, err)
 	}
-	certPEM, err1 := os.ReadFile(s.path(certFile))
-	keyPEM, err2 := os.ReadFile(s.path(keyFile))
-	switch {
-	case errors.Is(err1, os.ErrNotExist) || errors.Is(err2, os.ErrNotExist):
+	certPEM, err := os.ReadFile(s.path(certFile))
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, "there is no certificate in " + s.dir
-	case err1 != nil:
-		return nil, fmt.Sprintf("cannot read %s: %v", certFile, err1)
-	case err2 != nil:
-		return nil, fmt.Sprintf("cannot read %s: %v", keyFile, err2)
 	}
+	if err != nil {
+		return nil, fmt.Sprintf("cannot read %s: %v", certFile, err)
+	}
+	sealed, err := os.ReadFile(s.path(keyFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return s.adoptPlainKey(certPEM, now)
+	}
+	if err != nil {
+		return nil, fmt.Sprintf("cannot read %s: %v", keyFile, err)
+	}
+	var c *tls.Certificate
+	var problem string
+	if keyDER, err := openKey(sealed); err != nil {
+		problem = fmt.Sprintf("the private key in %s: %v", s.dir, err)
+	} else {
+		c, problem = pair(certPEM, keyPEM(keyDER), s.dir, now)
+	}
+	if c == nil {
+		// An older version run in between finds no key.pem and writes a
+		// new pair as cert.pem and key.pem, leaving key.enc behind.
+		if pc, _ := s.adoptPlainKey(certPEM, now); pc != nil {
+			return pc, ""
+		}
+		return nil, problem
+	}
+	if err := os.Remove(s.path(plainKeyFile)); err == nil {
+		syncDir(s.dir)
+		s.notice = fmt.Sprintf("removed the unencrypted %s left beside %s", plainKeyFile, keyFile)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		s.notice = fmt.Sprintf("cannot remove the unencrypted %s left beside %s: %v", plainKeyFile, keyFile, err)
+	}
+	return c, ""
+}
+
+// adoptPlainKey takes the unencrypted key.pem of version 4.0.0 and older.
+// When it and cert.pem are a usable pair, the key is encrypted into key.enc
+// and key.pem removed. Otherwise nothing changes. The caller holds s.mu.
+func (s *Store) adoptPlainKey(certPEM []byte, now time.Time) (*tls.Certificate, string) {
+	plain, err := os.ReadFile(s.path(plainKeyFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "there is no certificate in " + s.dir
+	}
+	if err != nil {
+		return nil, fmt.Sprintf("cannot read %s: %v", plainKeyFile, err)
+	}
+	c, problem := pair(certPEM, plain, s.dir, now)
+	if c == nil {
+		return nil, problem
+	}
+	sealed, err := sealPrivateKey(c.PrivateKey)
+	if err == nil {
+		err = writeFile(s.path(keyFile), sealed)
+	}
+	if err != nil {
+		s.notice = fmt.Sprintf("cannot encrypt %s into %s (%v); the key stays unencrypted", plainKeyFile, keyFile, err)
+		return c, ""
+	}
+	if err := os.Remove(s.path(plainKeyFile)); err != nil {
+		s.notice = fmt.Sprintf("encrypted %s into %s but cannot remove %s: %v", plainKeyFile, keyFile, plainKeyFile, err)
+		return c, ""
+	}
+	syncDir(s.dir)
+	s.notice = fmt.Sprintf("encrypted %s into %s and removed %s", plainKeyFile, keyFile, plainKeyFile)
+	return c, ""
+}
+
+// pair reads a certificate chain and its key as stored in dir and checks
+// that they can be served at now.
+func pair(certPEM, keyPEM []byte, dir string, now time.Time) (*tls.Certificate, string) {
 	c, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, fmt.Sprintf("the certificate and key in %s are not a usable pair: %v", s.dir, err)
+		return nil, fmt.Sprintf("the certificate and key in %s are not a usable pair: %v", dir, err)
 	}
 	if c.Leaf == nil {
 		if c.Leaf, err = x509.ParseCertificate(c.Certificate[0]); err != nil {
-			return nil, fmt.Sprintf("the certificate in %s cannot be parsed: %v", s.dir, err)
+			return nil, fmt.Sprintf("the certificate in %s cannot be parsed: %v", dir, err)
 		}
 	}
 	if now.After(c.Leaf.NotAfter) {
 		return nil, "the certificate expired on " + c.Leaf.NotAfter.UTC().Format(time.RFC3339)
 	}
 	return &c, ""
+}
+
+func keyPEM(der []byte) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 }
 
 // Renew makes a new self-signed certificate, stores it and puts it in use.
@@ -191,9 +274,9 @@ func (s *Store) Install(certPEM, keyPEM, keyPass string, now time.Time) (prev *t
 }
 
 func (s *Store) put(c *tls.Certificate) (*tls.Certificate, error) {
-	keyDER, err := x509.MarshalPKCS8PrivateKey(c.PrivateKey)
+	sealed, err := sealPrivateKey(c.PrivateKey)
 	if err != nil {
-		return nil, fmt.Errorf("encoding the private key: %w", err)
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -203,14 +286,13 @@ func (s *Store) put(c *tls.Certificate) (*tls.Certificate, error) {
 	if err := os.Chmod(s.dir, 0700); err != nil {
 		return nil, err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	// The pair is two files, so neither replaces the one in place until both
-	// are written in full beside them: key.pem.new first, then cert.pem.new.
+	// are written in full beside them: key.enc.new first, then cert.pem.new.
 	// finishPut renames them in that order, and on the next start a
-	// cert.pem.new left over means both were complete, a key.pem.new alone
+	// cert.pem.new left over means both were complete, a key.enc.new alone
 	// means the write stopped half way and the old pair still stands.
 	keyNew, certNew := s.path(keyFile)+newSuffix, s.path(certFile)+newSuffix
-	if err := writeFile(keyNew, keyPEM); err != nil {
+	if err := writeFile(keyNew, sealed); err != nil {
 		os.Remove(keyNew)
 		return nil, err
 	}
@@ -248,6 +330,71 @@ func (s *Store) finishPut() error {
 	}
 	syncDir(s.dir)
 	return nil
+}
+
+// machineIDPath is read for the key that encrypts the private key; tests
+// point it elsewhere.
+var machineIDPath = "/etc/machine-id"
+
+// keyMagic starts key.enc and names its format: version 1 is a 12-byte
+// nonce and the AES-256-GCM sealed PKCS#8 DER of the key, with keyMagic as
+// additional data.
+var keyMagic = []byte("NFKEY1\n")
+
+// sealKey is the AES-256 key for key.enc: the SHA-256 of a salt and
+// /etc/machine-id, as alerts.dat does with its own salt. Without a machine
+// ID it falls back to the host name, as alerts.dat does.
+func sealKey() []byte {
+	id, err := os.ReadFile(machineIDPath)
+	if err != nil {
+		h, _ := os.Hostname()
+		id = []byte(h)
+	}
+	sum := sha256.Sum256(append([]byte("net-finder-tls-key:"), id...))
+	return sum[:]
+}
+
+func keyAEAD() (cipher.AEAD, error) {
+	block, err := aes.NewCipher(sealKey())
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// sealPrivateKey encrypts key into the key.enc format.
+func sealPrivateKey(key crypto.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("encoding the private key: %w", err)
+	}
+	aead, err := keyAEAD()
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	out := append(append([]byte{}, keyMagic...), nonce...)
+	return aead.Seal(out, nonce, der, keyMagic), nil
+}
+
+// openKey decrypts key.enc into the PKCS#8 DER of the key.
+func openKey(sealed []byte) ([]byte, error) {
+	aead, err := keyAEAD()
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.HasPrefix(sealed, keyMagic) || len(sealed) < len(keyMagic)+aead.NonceSize()+aead.Overhead() {
+		return nil, fmt.Errorf("%s is not in a format this version reads", keyFile)
+	}
+	body := sealed[len(keyMagic):]
+	der, err := aead.Open(nil, body[:aead.NonceSize()], body[aead.NonceSize():], keyMagic)
+	if err != nil {
+		return nil, fmt.Errorf("%s cannot be decrypted on this machine; %s may have changed since it was stored (a reinstalled OS, or a container recreated without it mounted)", keyFile, machineIDPath)
+	}
+	return der, nil
 }
 
 // syncDir makes the renames in dir durable. A failure only weakens that, so

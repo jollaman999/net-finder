@@ -149,6 +149,9 @@ func main() {
 		if err != nil {
 			logx.Fatalf("HTTPS certificate in %s: %v (to serve plain HTTP instead, set \"https\": {\"enabled\": false} in %s)", certs.Dir(), err, store.Path())
 		}
+		if n := certs.Notice(); n != "" {
+			logx.Infof("HTTPS certificate in %s: %s", certs.Dir(), n)
+		}
 		leaf := certs.Current().Leaf
 		if reason != "" {
 			logx.Infof("Made a new self-signed HTTPS certificate in %s: %s", certs.Dir(), reason)
@@ -161,6 +164,9 @@ func main() {
 		_, statErr := os.Stat(filepath.Join(certs.Dir(), "cert.pem"))
 		if problem := certs.Load(time.Now()); problem != "" && statErr == nil {
 			logx.Infof("Stored HTTPS certificate in %s is not usable (%s); a new one is made when HTTPS is turned on", certs.Dir(), problem)
+		}
+		if n := certs.Notice(); n != "" {
+			logx.Infof("HTTPS certificate in %s: %s", certs.Dir(), n)
 		}
 		logx.Infof("HTTPS is off (%s): the web UI is served over plain HTTP", store.Path())
 	}
