@@ -3381,8 +3381,8 @@ async function saveAlert() {
       return;
     }
     if (editingAlertId) {
-      showAlertMsg(true, t('alert_updated'));
       resetAlertForm();
+      showAlertMsg(true, t('alert_updated'));
     } else {
       showAlertMsg(true, t('alert_saved'));
     }
