@@ -78,10 +78,13 @@ type Scanner struct {
 	emailedNDPKeys      map[string]time.Time
 	emailedResolvedKeys map[string]time.Time
 
-	// Background note scanning progress
+	// Background note scanning progress. noteScanGen is the generation
+	// whose note scan may write them (and the notes): one of an older
+	// generation can still be finishing a probe after the next Start.
 	noteScanTotal   int
 	noteScanDone    int
 	noteScanRunning bool
+	noteScanGen     uint64
 	noteScanMu      sync.RWMutex
 
 	// Count of in-flight background scan tasks (passive-discovery sweeps and
@@ -172,6 +175,8 @@ func (s *Scanner) Start() {
 	s.state.Mu.Unlock()
 	s.noteScanMu.Lock()
 	s.noteScanTotal, s.noteScanDone = 0, 0
+	s.noteScanRunning = false
+	s.noteScanGen = s.gen
 	s.noteScanMu.Unlock()
 	go s.run(s.gen, s.stopCh, s.bgStopCh)
 }
@@ -762,7 +767,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	}
 
 	// Background note resolution (full port scan -> HTTP title)
-	go s.backgroundResolveNotes(bg)
+	go s.backgroundResolveNotes(gen, bg)
 }
 
 // processARPResults converts ARPResult into Hosts and Conflicts
@@ -1072,9 +1077,11 @@ func (s *Scanner) resolveHostnames() {
 	s.state.Mu.Unlock()
 }
 
-// backgroundResolveNotes runs a full port scan + HTTP title probe in background.
+// backgroundResolveNotes runs a full port scan + HTTP title probe in background
+// for generation gen. Its counters and notes are written only while gen is
+// still the note scan's generation.
 // Results are applied incrementally as they are discovered.
-func (s *Scanner) backgroundResolveNotes(bg <-chan struct{}) {
+func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 	s.state.Mu.RLock()
 	var v4ips, v6ips []string
 	for _, h := range s.state.Hosts {
@@ -1101,24 +1108,35 @@ func (s *Scanner) backgroundResolveNotes(bg <-chan struct{}) {
 	}
 
 	s.noteScanMu.Lock()
-	s.noteScanTotal = totalIPs
-	s.noteScanDone = 0
-	s.noteScanRunning = true
+	if s.noteScanGen == gen {
+		s.noteScanTotal = totalIPs
+		s.noteScanDone = 0
+		s.noteScanRunning = true
+	}
 	s.noteScanMu.Unlock()
 
+	// Lock order state.Mu, then noteScanMu, as GetStatus takes them.
 	setNote := func(ip, note string) {
 		s.state.Mu.Lock()
+		s.noteScanMu.RLock()
+		current := s.noteScanGen == gen
+		s.noteScanMu.RUnlock()
+		defer s.state.Mu.Unlock()
+		if !current {
+			return
+		}
 		for i := range s.state.Hosts {
 			if s.state.Hosts[i].IP == ip {
 				s.state.Hosts[i].Note = note
 				break
 			}
 		}
-		s.state.Mu.Unlock()
 	}
 	incDone := func() {
 		s.noteScanMu.Lock()
-		s.noteScanDone++
+		if s.noteScanGen == gen {
+			s.noteScanDone++
+		}
 		s.noteScanMu.Unlock()
 	}
 
@@ -1196,7 +1214,9 @@ func (s *Scanner) backgroundResolveNotes(bg <-chan struct{}) {
 	}
 
 	s.noteScanMu.Lock()
-	s.noteScanRunning = false
+	if s.noteScanGen == gen {
+		s.noteScanRunning = false
+	}
 	s.noteScanMu.Unlock()
 }
 
