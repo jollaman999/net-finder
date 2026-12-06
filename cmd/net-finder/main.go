@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"net-finder/internal/alert"
+	"net-finder/internal/auth"
 	"net-finder/internal/hostname"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
@@ -34,6 +36,7 @@ func main() {
 	probeRate := flag.Int("probe-rate", 100, "max routed L3 liveness probes per sec")
 	portScanRate := flag.Int("portscan-rate", 500, "ceiling for the adaptive connect-scan rate in conns/sec (fallback service scan)")
 	synRate := flag.Int("syn-rate", 20000, "SYN-scan send rate in packets/sec (full 1-65535 sweep)")
+	resetPassword := flag.Bool("reset-password", false, "remove the web UI account, write a new initial password file and exit")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Net Finder\n\n")
@@ -64,6 +67,27 @@ func main() {
 			fmt.Fprintf(os.Stderr, "-%s must be at least 1 (got %d)\n", r.name, r.val)
 			os.Exit(2)
 		}
+	}
+
+	configDir, err := configDirPath()
+	if err != nil {
+		log.Fatalf("Config directory: %v", err)
+	}
+	if *resetPassword {
+		p, err := auth.ResetPassword(configDir)
+		if err != nil {
+			log.Fatalf("Reset password: %v", err)
+		}
+		fmt.Printf("The web UI account is removed. Restart net-finder, then log in with the password in %s\n"+
+			"(leave the username empty) and choose a new username and password.\n", p)
+		return
+	}
+	authMgr, initialPassPath, err := auth.New(configDir)
+	if err != nil {
+		log.Fatalf("Web UI account: %v", err)
+	}
+	if initialPassPath != "" {
+		log.Printf("No web UI account yet: log in with the password in %s (leave the username empty) to set one up", initialPassPath)
 	}
 
 	mode := models.ParseIPMode(*ipModeStr)
@@ -226,9 +250,19 @@ func main() {
 	}()
 
 	log.Printf("Web server starting: %s", addr)
-	if err := server.StartWebServer(*port, sc, alertMgr, iface.Name, version); err != nil {
+	if err := server.StartWebServer(*port, sc, alertMgr, authMgr, iface.Name, version); err != nil {
 		fatalf("Web server failed: %v", err)
 	}
+}
+
+// configDirPath is ~/.config/net-finder, where the alert rules and the web
+// UI account are kept (the docker image mounts ./config there).
+func configDirPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "net-finder"), nil
 }
 
 func openBrowser(url string) {

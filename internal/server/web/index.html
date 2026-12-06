@@ -377,6 +377,9 @@ tr.subnet-header:hover { background: var(--primary-light); }
   justify-content: center;
 }
 .modal.modal-wide { max-width: 900px; }
+.auth-overlay { z-index: 300; background: var(--bg); }
+.auth-overlay .modal { max-width: 380px; }
+.auth-hint { font-size: 12px; color: var(--text-secondary); margin: 0 0 12px; line-height: 1.5; word-break: break-word; }
 .cmp-section { margin-bottom: 16px; }
 .cmp-section h4 { margin: 0 0 6px; font-size: 14px; }
 .cmp-section table { width: 100%; font-size: 12px; }
@@ -564,6 +567,8 @@ tr.subnet-header:hover { background: var(--primary-light); }
     <button class="btn" onclick="exportCSV()" data-i18n="btn_export_csv">Export CSV</button>
     <button class="btn" onclick="document.getElementById('compareFile').click()" data-i18n="btn_compare">Compare</button>
     <input type="file" id="compareFile" accept=".json,application/json" style="display:none" onchange="compareWithFile(this)">
+    <button class="btn" id="btnAccount" onclick="openAccountModal()" style="display:none" title="Account"></button>
+    <button class="btn" id="btnLogout" onclick="logout()" style="display:none" data-i18n="btn_logout">Log out</button>
     <select id="langSelect" class="lang-select" onchange="setLanguage(this.value)">
       <option value="en">EN</option>
       <option value="ko">KO</option>
@@ -848,6 +853,57 @@ tr.subnet-header:hover { background: var(--primary-light); }
   </div>
 </div>
 
+<!-- Login / first setup -->
+<div class="modal-overlay auth-overlay" id="authOverlay" style="display:none">
+  <div class="modal">
+    <div class="modal-header">
+      <h3 id="authTitle" data-i18n="auth_login_title">Log in</h3>
+      <select id="authLang" class="lang-select" onchange="setLanguage(this.value)">
+        <option value="en">EN</option>
+        <option value="ko">KO</option>
+        <option value="ja">JA</option>
+        <option value="zh">ZH</option>
+      </select>
+    </div>
+    <form class="modal-body" id="loginForm" onsubmit="event.preventDefault(); doLogin()">
+      <p class="auth-hint" id="authInitialHint" style="display:none" data-i18n="auth_initial_hint"></p>
+      <div class="form-group"><label class="form-label" data-i18n="auth_username">Username</label><input class="form-input" id="loginUser" autocomplete="username"></div>
+      <div class="form-group"><label class="form-label" data-i18n="auth_pass">Password</label><input class="form-input" id="loginPass" type="password" autocomplete="current-password"></div>
+      <div id="loginMsg"></div>
+      <button class="btn btn-primary" type="submit" id="btnLogin" data-i18n="auth_login_btn">Log in</button>
+    </form>
+    <form class="modal-body" id="setupForm" style="display:none" onsubmit="event.preventDefault(); doSetup()">
+      <p class="auth-hint" data-i18n="auth_setup_desc"></p>
+      <div class="form-group"><label class="form-label" data-i18n="auth_username">Username</label><input class="form-input" id="setupUser" autocomplete="username"></div>
+      <div class="form-group"><label class="form-label" data-i18n="auth_new_pass">New password</label><input class="form-input" id="setupPass" type="password" autocomplete="new-password"></div>
+      <div class="form-group"><label class="form-label" data-i18n="auth_confirm_pass">Confirm password</label><input class="form-input" id="setupPass2" type="password" autocomplete="new-password"></div>
+      <div id="setupMsg"></div>
+      <button class="btn btn-primary" type="submit" id="btnSetup" data-i18n="btn_save">Save</button>
+    </form>
+  </div>
+</div>
+
+<!-- Account Modal -->
+<div class="modal-overlay" id="accountModal" style="display:none">
+  <div class="modal">
+    <div class="modal-header">
+      <h3 data-i18n="auth_account_title">Account</h3>
+      <button onclick="closeAccountModal()">&times;</button>
+    </div>
+    <form class="modal-body" id="accountForm" onsubmit="event.preventDefault(); saveAccount()">
+      <div class="form-group"><label class="form-label" data-i18n="auth_username">Username</label><input class="form-input" id="accUser" autocomplete="username"></div>
+      <div class="form-group"><label class="form-label" data-i18n="auth_current_pass">Current password</label><input class="form-input" id="accCurrent" type="password" autocomplete="current-password"></div>
+      <div class="form-group"><label class="form-label" data-i18n="auth_new_pass">New password</label><input class="form-input" id="accPass" type="password" autocomplete="new-password"></div>
+      <div class="form-group"><label class="form-label" data-i18n="auth_confirm_pass">Confirm password</label><input class="form-input" id="accPass2" type="password" autocomplete="new-password"></div>
+      <div id="accountMsg"></div>
+      <div class="modal-footer" style="padding:12px 0 0;border:0">
+        <button class="btn" type="button" onclick="closeAccountModal()" data-i18n="btn_cancel">Cancel</button>
+        <button class="btn btn-primary" type="submit" id="btnAccountSave" data-i18n="btn_save">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- Alert Settings Modal -->
 <div class="modal-overlay" id="alertModal" style="display:none">
   <div class="modal">
@@ -906,6 +962,25 @@ const i18n = {
     btn_export_json: 'Export JSON',
     btn_export_csv: 'Export CSV',
     btn_compare: 'Compare',
+    btn_logout: 'Log out',
+    auth_login_title: 'Log in',
+    auth_username: 'Username',
+    auth_pass: 'Password',
+    auth_login_btn: 'Log in',
+    auth_initial_hint: 'First start: leave the username empty and enter the password from the initial-password file in the config folder (~/.config/net-finder/initial-password, or ./config/initial-password with docker compose).',
+    auth_setup_title: 'Set up your account',
+    auth_setup_desc: 'Choose the username and password for this server. The initial password stops working and its file is deleted.',
+    auth_new_pass: 'New password',
+    auth_confirm_pass: 'Confirm password',
+    auth_current_pass: 'Current password',
+    auth_mismatch: 'The passwords do not match.',
+    auth_too_short: 'The password must be at least 8 characters.',
+    auth_bad_credentials: 'Wrong username or password.',
+    auth_wrong_current: 'The current password is wrong.',
+    auth_rate_limited: 'Too many failed attempts. Try again in {0} seconds.',
+    auth_account_title: 'Account',
+    auth_account_saved: 'Account saved. Other sessions were logged out.',
+    auth_error: 'Request failed: {0}',
     cmp_title: 'Compare with an export',
     cmp_bad_file: 'This is not a Net Finder JSON export.',
     cmp_base: 'Export of {0}',
@@ -1064,6 +1139,25 @@ const i18n = {
     btn_export_json: 'JSON 내보내기',
     btn_export_csv: 'CSV 내보내기',
     btn_compare: '비교',
+    btn_logout: '로그아웃',
+    auth_login_title: '로그인',
+    auth_username: '아이디',
+    auth_pass: '비밀번호',
+    auth_login_btn: '로그인',
+    auth_initial_hint: '처음 시작: 아이디는 비워 두고, 설정 폴더의 initial-password 파일에 든 비밀번호를 넣으세요 (~/.config/net-finder/initial-password, docker compose 는 ./config/initial-password).',
+    auth_setup_title: '계정 설정',
+    auth_setup_desc: '이 서버에 쓸 아이디와 비밀번호를 정하세요. 초기 비밀번호는 더 이상 쓸 수 없고 그 파일은 지워집니다.',
+    auth_new_pass: '새 비밀번호',
+    auth_confirm_pass: '비밀번호 확인',
+    auth_current_pass: '현재 비밀번호',
+    auth_mismatch: '비밀번호가 서로 다릅니다.',
+    auth_too_short: '비밀번호는 8자 이상이어야 합니다.',
+    auth_bad_credentials: '아이디 또는 비밀번호가 틀렸습니다.',
+    auth_wrong_current: '현재 비밀번호가 틀렸습니다.',
+    auth_rate_limited: '실패가 너무 많습니다. {0}초 뒤에 다시 시도하세요.',
+    auth_account_title: '계정',
+    auth_account_saved: '계정을 저장했습니다. 다른 세션은 로그아웃됐습니다.',
+    auth_error: '요청 실패: {0}',
     cmp_title: '내보낸 결과와 비교',
     cmp_bad_file: 'Net Finder 에서 내보낸 JSON 파일이 아닙니다.',
     cmp_base: '{0} 내보낸 결과',
@@ -1222,6 +1316,25 @@ const i18n = {
     btn_export_json: 'JSONエクスポート',
     btn_export_csv: 'CSVエクスポート',
     btn_compare: '比較',
+    btn_logout: 'ログアウト',
+    auth_login_title: 'ログイン',
+    auth_username: 'ユーザー名',
+    auth_pass: 'パスワード',
+    auth_login_btn: 'ログイン',
+    auth_initial_hint: '初回起動: ユーザー名は空のまま、設定フォルダーの initial-password ファイルにあるパスワードを入力してください (~/.config/net-finder/initial-password、docker compose では ./config/initial-password)。',
+    auth_setup_title: 'アカウント設定',
+    auth_setup_desc: 'このサーバーで使うユーザー名とパスワードを決めてください。初期パスワードは使えなくなり、そのファイルは削除されます。',
+    auth_new_pass: '新しいパスワード',
+    auth_confirm_pass: 'パスワード (確認)',
+    auth_current_pass: '現在のパスワード',
+    auth_mismatch: 'パスワードが一致しません。',
+    auth_too_short: 'パスワードは 8 文字以上にしてください。',
+    auth_bad_credentials: 'ユーザー名またはパスワードが違います。',
+    auth_wrong_current: '現在のパスワードが違います。',
+    auth_rate_limited: '失敗が多すぎます。{0} 秒後にもう一度お試しください。',
+    auth_account_title: 'アカウント',
+    auth_account_saved: 'アカウントを保存しました。他のセッションはログアウトされました。',
+    auth_error: 'リクエストに失敗しました: {0}',
     cmp_title: 'エクスポートと比較',
     cmp_bad_file: 'Net Finder の JSON エクスポートではありません。',
     cmp_base: '{0} のエクスポート',
@@ -1380,6 +1493,25 @@ const i18n = {
     btn_export_json: '导出 JSON',
     btn_export_csv: '导出 CSV',
     btn_compare: '对比',
+    btn_logout: '退出登录',
+    auth_login_title: '登录',
+    auth_username: '用户名',
+    auth_pass: '密码',
+    auth_login_btn: '登录',
+    auth_initial_hint: '首次启动：用户名留空，输入配置目录中 initial-password 文件里的密码（~/.config/net-finder/initial-password，docker compose 为 ./config/initial-password）。',
+    auth_setup_title: '设置账户',
+    auth_setup_desc: '请设置此服务器的用户名和密码。初始密码将失效，其文件会被删除。',
+    auth_new_pass: '新密码',
+    auth_confirm_pass: '确认密码',
+    auth_current_pass: '当前密码',
+    auth_mismatch: '两次输入的密码不一致。',
+    auth_too_short: '密码至少需要 8 个字符。',
+    auth_bad_credentials: '用户名或密码错误。',
+    auth_wrong_current: '当前密码错误。',
+    auth_rate_limited: '失败次数过多，请在 {0} 秒后重试。',
+    auth_account_title: '账户',
+    auth_account_saved: '账户已保存，其他会话已退出登录。',
+    auth_error: '请求失败：{0}',
     cmp_title: '与导出结果对比',
     cmp_bad_file: '这不是 Net Finder 导出的 JSON 文件。',
     cmp_base: '{0} 的导出',
@@ -1548,6 +1680,7 @@ function setLanguage(lang) {
   localStorage.setItem('lang', lang);
   document.documentElement.lang = lang;
   document.getElementById('langSelect').value = lang;
+  document.getElementById('authLang').value = lang;
   applyLanguage();
 }
 
@@ -1582,6 +1715,7 @@ function initLanguage() {
     }
   }
   document.getElementById('langSelect').value = currentLang;
+  document.getElementById('authLang').value = currentLang;
   applyLanguage();
 }
 
@@ -1658,16 +1792,182 @@ function switchTab(tab) {
   document.getElementById('panel-' + tab).classList.add('active');
 }
 
+// -- Session --
+// Every API call goes through api(): it adds the session's CSRF token and
+// sends the user back to the login form when the session is gone.
+let csrfToken = '';
+let currentUser = '';
+
+async function api(url, opts) {
+  opts = Object.assign({}, opts || {});
+  const h = new Headers(opts.headers || {});
+  if (csrfToken) h.set('X-CSRF-Token', csrfToken);
+  opts.headers = h;
+  const r = await fetch(url, opts);
+  if (r.status === 401 && url !== '/api/login') showLogin(false);
+  return r;
+}
+
+async function apiJSON(url, method, body) {
+  const r = await api(url, { method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+  let d = {};
+  try { d = await r.json(); } catch (e) {}
+  return { status: r.status, data: d };
+}
+
+function authMsg(id, ok, text) {
+  const el = document.getElementById(id);
+  el.innerHTML = text ? '<div class="alert-msg ' + (ok ? 'alert-msg-ok' : 'alert-msg-err') + '">' + esc(text) + '</div>' : '';
+}
+
+function authErrorText(res, wrongKey) {
+  if (res.status === 429) return t('auth_rate_limited').replace('{0}', res.data.retryAfter || '?');
+  if (res.data.code === 'bad_credentials') return t(wrongKey);
+  return t('auth_error').replace('{0}', res.data.error || res.status);
+}
+
+function showLogin(setupPending) {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  csrfToken = '';
+  closeAccountModal();
+  document.getElementById('btnAccount').style.display = 'none';
+  document.getElementById('btnLogout').style.display = 'none';
+  document.getElementById('authTitle').textContent = t('auth_login_title');
+  document.getElementById('authTitle').setAttribute('data-i18n', 'auth_login_title');
+  document.getElementById('authInitialHint').style.display = setupPending ? '' : 'none';
+  document.getElementById('loginForm').style.display = '';
+  document.getElementById('setupForm').style.display = 'none';
+  document.getElementById('authOverlay').style.display = '';
+  document.getElementById('loginPass').value = '';
+  document.getElementById(setupPending ? 'loginPass' : 'loginUser').focus();
+}
+
+function showSetup() {
+  document.getElementById('authTitle').textContent = t('auth_setup_title');
+  document.getElementById('authTitle').setAttribute('data-i18n', 'auth_setup_title');
+  document.getElementById('loginForm').style.display = 'none';
+  document.getElementById('setupForm').style.display = '';
+  document.getElementById('authOverlay').style.display = '';
+  document.getElementById('setupUser').focus();
+}
+
+function enterApp(sess) {
+  csrfToken = sess.csrf;
+  currentUser = sess.username || '';
+  document.getElementById('authOverlay').style.display = 'none';
+  const b = document.getElementById('btnAccount');
+  b.textContent = currentUser;
+  b.style.display = '';
+  document.getElementById('btnLogout').style.display = '';
+  api('/api/version').then(r => r.json()).then(d => { document.getElementById('versionTag').textContent = d.version; }).catch(() => {});
+  if (!pollTimer) {
+    pollData();
+    pollTimer = setInterval(pollData, 2000);
+  }
+}
+
+function applySession(sess) {
+  if (!sess.loggedIn) { showLogin(!!sess.setupPending); return; }
+  csrfToken = sess.csrf;
+  if (sess.setup) { showSetup(); return; }
+  enterApp(sess);
+}
+
+async function doLogin() {
+  const btn = document.getElementById('btnLogin');
+  btn.disabled = true;
+  authMsg('loginMsg', true, '');
+  try {
+    const res = await apiJSON('/api/login', 'POST', {
+      username: document.getElementById('loginUser').value,
+      password: document.getElementById('loginPass').value,
+    });
+    if (res.status !== 200) { authMsg('loginMsg', false, authErrorText(res, 'auth_bad_credentials')); return; }
+    document.getElementById('loginPass').value = '';
+    applySession(res.data);
+  } catch (e) {
+    authMsg('loginMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function checkNewPassword(msgId, p1, p2) {
+  if (p1.length < 8) { authMsg(msgId, false, t('auth_too_short')); return false; }
+  if (p1 !== p2) { authMsg(msgId, false, t('auth_mismatch')); return false; }
+  return true;
+}
+
+async function doSetup() {
+  const p1 = document.getElementById('setupPass').value, p2 = document.getElementById('setupPass2').value;
+  if (!checkNewPassword('setupMsg', p1, p2)) return;
+  const btn = document.getElementById('btnSetup');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/setup', 'POST', { username: document.getElementById('setupUser').value, password: p1 });
+    if (res.status !== 200) { authMsg('setupMsg', false, authErrorText(res, 'auth_bad_credentials')); return; }
+    document.getElementById('setupPass').value = '';
+    document.getElementById('setupPass2').value = '';
+    authMsg('setupMsg', true, '');
+    enterApp(res.data);
+  } catch (e) {
+    authMsg('setupMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function logout() {
+  try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
+  showLogin(false);
+}
+
+function openAccountModal() {
+  document.getElementById('accUser').value = currentUser;
+  ['accCurrent', 'accPass', 'accPass2'].forEach(id => { document.getElementById(id).value = ''; });
+  authMsg('accountMsg', true, '');
+  document.getElementById('accountModal').style.display = '';
+  document.getElementById('accCurrent').focus();
+}
+
+function closeAccountModal() {
+  document.getElementById('accountModal').style.display = 'none';
+}
+
+async function saveAccount() {
+  const p1 = document.getElementById('accPass').value, p2 = document.getElementById('accPass2').value;
+  if (!checkNewPassword('accountMsg', p1, p2)) return;
+  const btn = document.getElementById('btnAccountSave');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/account', 'PUT', {
+      current: document.getElementById('accCurrent').value,
+      username: document.getElementById('accUser').value,
+      password: p1,
+    });
+    if (res.status !== 200) { authMsg('accountMsg', false, authErrorText(res, 'auth_wrong_current')); return; }
+    csrfToken = res.data.csrf;
+    currentUser = res.data.username;
+    document.getElementById('btnAccount').textContent = currentUser;
+    ['accCurrent', 'accPass', 'accPass2'].forEach(id => { document.getElementById(id).value = ''; });
+    authMsg('accountMsg', true, t('auth_account_saved'));
+  } catch (e) {
+    authMsg('accountMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // -- Scan controls --
 async function startScan() {
-  try { await fetch('/api/scan/start', { method: 'POST' }); } catch(e) { console.error(e); }
+  try { await api('/api/scan/start', { method: 'POST' }); } catch(e) { console.error(e); }
 }
 async function stopScan() {
-  try { await fetch('/api/scan/stop', { method: 'POST' }); } catch(e) { console.error(e); }
+  try { await api('/api/scan/stop', { method: 'POST' }); } catch(e) { console.error(e); }
 }
 
 // -- Polling --
-async function fetchJSON(url) { try { const r = await fetch(url); return await r.json(); } catch(e) { return []; } }
+async function fetchJSON(url) { try { const r = await api(url); if (!r.ok) return []; return await r.json(); } catch(e) { return []; } }
 
 async function pollData() {
   try {
@@ -2578,7 +2878,7 @@ async function saveAlert() {
   try {
     const method = editingAlertId ? 'PUT' : 'POST';
     if (editingAlertId) cfg.id = editingAlertId;
-    const resp = await fetch('/api/alerts', { method, headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
+    const resp = await api('/api/alerts', { method, headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
     const data = await resp.json();
     if (data.status === 'error') {
       showAlertMsg(false, data.message || 'Error');
@@ -2597,7 +2897,7 @@ async function saveAlert() {
 }
 
 function editAlert(id) {
-  fetch('/api/alerts').then(r => r.json()).then(configs => {
+  api('/api/alerts').then(r => r.json()).then(configs => {
     const cfg = (configs || []).find(c => c.id === id);
     if (!cfg) return;
     editingAlertId = id;
@@ -2631,7 +2931,7 @@ async function testAlert() {
   if (!cfg) return;
   if (editingAlertId) cfg.id = editingAlertId;
   try {
-    const resp = await fetch('/api/alerts/test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
+    const resp = await api('/api/alerts/test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
     const data = await resp.json();
     if (data.status === 'ok') {
       showAlertMsg(true, t('alert_test_ok'));
@@ -2645,7 +2945,7 @@ async function testAlert() {
 
 async function deleteAlert(id) {
   try {
-    await fetch('/api/alerts?id=' + encodeURIComponent(id), { method: 'DELETE' });
+    await api('/api/alerts?id=' + encodeURIComponent(id), { method: 'DELETE' });
     loadAlertConfigs();
   } catch(e) { console.error(e); }
 }
@@ -2879,11 +3179,9 @@ document.addEventListener('keydown', function(e) {
 });
 
 // -- Init --
-fetch('/api/version').then(r=>r.json()).then(d=>{document.getElementById('versionTag').textContent=d.version}).catch(()=>{});
 initTheme();
 initLanguage();
-pollData();
-pollTimer = setInterval(pollData, 2000);
+fetch('/api/session').then(r => r.json()).then(applySession).catch(() => showLogin(false));
 </script>
 </body>
 </html>

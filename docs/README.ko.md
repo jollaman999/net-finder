@@ -24,6 +24,7 @@
   - **DNS 스푸핑 탐지** - 여러 DNS 서버의 응답을 비교하여 불일치 및 비정상적으로 빠른 응답을 감지
 - **이메일 알림** - 서브넷별 이메일 알림 설정 (IPv4/IPv6 이벤트 별도 선택), 암호화된 설정 저장 (AES-256-GCM)
 - **웹 대시보드** - 실시간 스캔 진행률, 호스트 목록, 충돌 알림, 프로토콜 정보를 표시하는 싱글 페이지 웹 UI, 다국어 지원 (한국어, 영어, 일본어, 중국어)
+- **로그인** - 웹 UI 와 API 는 로그인해야 씁니다. 계정은 하나이고, 처음 시작할 때 root 만 읽을 수 있는 파일에 무작위 초기 비밀번호를 쓰며, 그 비밀번호로 처음 로그인하면 실제 아이디·비밀번호를 정합니다. 세션은 HttpOnly 쿠키와 CSRF 토큰을 쓰고, 로그인 실패는 횟수를 제한합니다
 - **내보내기와 비교** - JSON 내보내기는 화면의 모든 목록(호스트, 충돌, DHCP, HSRP/VRRP, LLDP/CDP, 보안 알림)을 파일 하나로 저장합니다. CSV 내보내기는 지금 탭의 표를 서브넷 선택과 검색어를 반영해 저장합니다. 비교는 예전 JSON 을 읽어 그 뒤 달라진 것을 보여 줍니다: 새로 생긴 호스트, 사라진 호스트, 같은 IP 의 MAC 변경, 호스트명·제조사·서비스 변경, IP 충돌 발생·해소. 서버에는 아무것도 저장하지 않습니다
 
 ## 요구 사항
@@ -100,6 +101,7 @@ sudo ./net-finder [옵션]
 | `-arp-rate` | `10` | 초당 최대 ARP 패킷 수 (Dynamic ARP Inspection 임계치 회피를 위해 낮게 유지) |
 | `-probe-rate` | `100` | 초당 최대 라우팅 L3 liveness 프로브 수 |
 | `-portscan-rate` | `500` | 지연 기반 적응형 포트 스캔 속도의 상한 (초당 연결 수) |
+| `-reset-password` | | 웹 UI 계정을 지우고 새 초기 비밀번호 파일을 만든 뒤 종료 |
 
 ### 예시
 
@@ -125,6 +127,16 @@ sudo ./net-finder -auto=false
 
 웹 대시보드는 `http://localhost:9090` (또는 지정한 포트)에서 자동으로 열립니다.
 
+### 첫 로그인
+
+1. 처음 시작하면 Net Finder 가 무작위 비밀번호를 `~/.config/net-finder/initial-password` 에 씁니다 (권한 0600, root 로 실행하면 `/root/.config/net-finder/`). `docker compose` 로 실행하면 `./config/initial-password` 에 생깁니다. 로그에는 파일 위치만 나오고 비밀번호는 나오지 않습니다.
+2. 대시보드를 열고 아이디는 비워 둔 채 그 비밀번호로 로그인합니다.
+3. 쓸 아이디와 비밀번호(8자 이상)를 정합니다. 초기 비밀번호는 더 이상 쓸 수 없고 파일은 지워집니다.
+
+아이디·비밀번호는 상단의 아이디 버튼에서 바꿉니다. 비밀번호를 잊었으면 Net Finder 를 멈추고 `sudo ./net-finder -reset-password` (docker 는 `docker compose run --rm net-finder -reset-password`) 를 실행한 뒤 1번부터 다시 합니다.
+
+세션은 12시간 쓰지 않거나 7일이 지나면 끝나고, Net Finder 를 다시 시작하면 모든 세션이 끝납니다. 한 주소에서 5번 틀리면 1분 동안 막고, 그 뒤 틀릴 때마다 두 배씩 늘려 최대 15분까지 막습니다. 모든 주소를 합쳐 15분에 20번까지만 틀릴 수 있습니다.
+
 ## 동작 방식
 
 1. **OUI 데이터베이스 로드** - IEEE OUI 벤더 데이터베이스를 다운로드하고 캐싱합니다
@@ -143,8 +155,15 @@ sudo ./net-finder -auto=false
 
 ## API 엔드포인트
 
+`/api/login` 과 `/api/session` 말고는 모두 로그인한 세션(`nf_session` 쿠키)이 있어야 합니다. GET 이 아닌 요청은 `/api/login` 이 돌려준 CSRF 토큰을 `X-CSRF-Token` 헤더로도 보내야 합니다.
+
 | 엔드포인트 | 메서드 | 설명 |
 |------------|--------|------|
+| `/api/login` | POST | `username`, `password` 로 로그인. 세션 쿠키를 설정하고 CSRF 토큰을 돌려줌 |
+| `/api/session` | GET | 이 브라우저가 로그인했는지, 첫 설정이 남았는지 |
+| `/api/setup` | POST | 첫 아이디·비밀번호 설정 (설정용 세션에서만) |
+| `/api/account` | PUT | 아이디·비밀번호 변경 (현재 비밀번호 필요) |
+| `/api/logout` | POST | 세션 종료 |
 | `/api/status` | GET | 스캔 상태 및 진행률 |
 | `/api/scan/start` | POST | 새 스캔 시작 |
 | `/api/scan/stop` | POST | 현재 스캔 중지 |

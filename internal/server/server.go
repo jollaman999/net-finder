@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"net-finder/internal/alert"
+	"net-finder/internal/auth"
 	"net-finder/internal/models"
 	"net-finder/internal/scanner"
 )
@@ -18,8 +19,9 @@ import (
 var webFS embed.FS
 
 // StartWebServer starts the HTTP server with API endpoints
-func StartWebServer(port int, sc *scanner.Scanner, alertMgr *alert.AlertManager, currentIface string, version string) error {
+func StartWebServer(port int, sc *scanner.Scanner, alertMgr *alert.AlertManager, am *auth.Manager, currentIface string, version string) error {
 	mux := http.NewServeMux()
+	registerAuth(mux, am)
 
 	// Serve SPA
 	webSub, err := fs.Sub(webFS, "web")
@@ -270,13 +272,12 @@ func StartWebServer(port int, sc *scanner.Scanner, alertMgr *alert.AlertManager,
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 
-	// Cross-origin protection turns away state-changing requests a browser
-	// sends from another site (a page the operator happens to open posting
-	// to /api/alerts or /api/scan/stop). Same-origin requests and non-browser
-	// clients such as curl still go through.
+	// Every API call but login needs a session (requireAuth). Cross-origin
+	// protection also turns away state-changing requests a browser sends
+	// from another site, the login form included.
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%d", port),
-		Handler:           logMiddleware(http.NewCrossOriginProtection().Handler(limitBody(mux))),
+		Handler:           logMiddleware(http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux)))),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

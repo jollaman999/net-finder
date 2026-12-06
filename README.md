@@ -26,6 +26,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
+- **Login** - The web UI and API need a login. One account; on first start a random initial password is written to a file only root can read, and the first login with it sets the real username and password. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
 - **Export and compare** - Export JSON saves every list the dashboard shows (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; Export CSV saves the table of the current tab, honouring its subnet checkboxes and search. Compare reads a JSON export back and lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
 ## Requirements
@@ -105,6 +106,7 @@ sudo ./net-finder [options]
 | `-probe-rate` | `100` | Max routed L3 liveness probes/sec |
 | `-syn-rate` | `20000` | SYN-scan send rate (packets/sec) for the background service scan |
 | `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned |
+| `-reset-password` | | Remove the web UI account, write a new initial password file and exit |
 
 ### Examples
 
@@ -130,6 +132,16 @@ sudo ./net-finder -auto=false
 
 The web dashboard opens automatically at `http://localhost:9090` (or your chosen port).
 
+### First login
+
+1. On the first start Net Finder writes a random password to `~/.config/net-finder/initial-password` (mode 0600; for root that is `/root/.config/net-finder/`). With `docker compose` the file appears as `./config/initial-password`. The log names the file but never prints the password.
+2. Open the dashboard, leave the username empty and log in with that password.
+3. Choose your username and password (at least 8 characters). The initial password stops working and its file is deleted.
+
+Change the username or password from the button with your username in the header. If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
+
+A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes, and no more than 20 failures are accepted per 15 minutes in all.
+
 ## How It Works
 
 1. **OUI database load** - Downloads and caches the IEEE OUI vendor database
@@ -150,8 +162,15 @@ The SYN scan sends from a raw socket, so the kernel would otherwise create a con
 
 ## API Endpoints
 
+Every endpoint except `/api/login` and `/api/session` needs a logged-in session (the `nf_session` cookie). Requests other than GET must also send the session's CSRF token, returned by `/api/login`, in an `X-CSRF-Token` header.
+
 | Endpoint | Method | Description |
 |----------|--------|-------------|
+| `/api/login` | POST | Log in with `username` and `password`; sets the session cookie and returns the CSRF token |
+| `/api/session` | GET | Whether this browser is logged in, and whether the first setup is still pending |
+| `/api/setup` | POST | Set the first username and password (setup session only) |
+| `/api/account` | PUT | Change the username and password (needs the current password) |
+| `/api/logout` | POST | End the session |
 | `/api/status` | GET | Scan status and progress |
 | `/api/scan/start` | POST | Start a new scan |
 | `/api/scan/stop` | POST | Stop the current scan |
