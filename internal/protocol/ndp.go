@@ -2,11 +2,11 @@ package protocol
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"sync"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/netutil"
 
 	"github.com/google/gopacket"
@@ -93,14 +93,14 @@ func NDPScan(iface *net.Interface, localIPv6 net.IP, localMAC net.HardwareAddr,
 
 	// Round 1: multicast ping
 	if err := sendICMPv6Echo(sock, srcIP, localMAC, allNodesMAC, allNodesIP); err != nil {
-		log.Printf("NDP multicast send failed: %v", err)
+		logx.Warnf("NDP multicast send failed: %v", err)
 	}
 
 	time.Sleep(timeout)
 
 	// Round 2: retry
 	if err := sendICMPv6Echo(sock, srcIP, localMAC, allNodesMAC, allNodesIP); err != nil {
-		log.Printf("NDP multicast retry failed: %v", err)
+		logx.Errorf("NDP multicast retry failed: %v", err)
 	}
 
 	time.Sleep(2 * time.Second)

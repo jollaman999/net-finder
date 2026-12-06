@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"log"
 	"net/http"
 	"time"
 
 	"net-finder/internal/alert"
 	"net-finder/internal/auth"
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/scanner"
 	"net-finder/internal/settings"
@@ -40,6 +40,7 @@ func StartWebServer(cfg Config) error {
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
 	newSettingsAPI(cfg.Settings, cfg.Running, cfg.Locked).register(mux)
+	registerLogs(mux)
 
 	// Serve SPA
 	webSub, err := fs.Sub(webFS, "web")
@@ -334,7 +335,7 @@ func limitBody(next http.Handler) http.Handler {
 func writeJSON(w http.ResponseWriter, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(data); err != nil {
-		log.Printf("JSON encode error: %v", err)
+		logx.Errorf("JSON encode error: %v", err)
 	}
 }
 
@@ -349,8 +350,8 @@ func noCacheHandler(next http.Handler) http.Handler {
 
 func logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/status" && r.URL.Path != "/api/hosts" {
-			log.Printf("%s %q", r.Method, r.URL.Path)
+		if r.URL.Path != "/api/status" && r.URL.Path != "/api/hosts" && r.URL.Path != "/api/logs" {
+			logx.Debugf("%s %q", r.Method, r.URL.Path)
 		}
 		next.ServeHTTP(w, r)
 	})

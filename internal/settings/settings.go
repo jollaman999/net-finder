@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 )
 
@@ -34,10 +35,28 @@ type General struct {
 	SYNRate      int    `json:"synRate"`
 }
 
+// LogFile is where the log is also written and how that file rotates.
+// Path empty means logs/net-finder.log in the config directory.
+type LogFile struct {
+	Enabled    bool   `json:"enabled"`
+	Path       string `json:"path"`
+	MaxSizeMB  int    `json:"maxSizeMB"`
+	MaxBackups int    `json:"maxBackups"`
+	MaxAgeDays int    `json:"maxAgeDays"`
+	Compress   bool   `json:"compress"`
+}
+
+// Log is the log section of the file.
+type Log struct {
+	Level string  `json:"level"`
+	File  LogFile `json:"file"`
+}
+
 // Settings is the whole file. General is embedded so its fields sit at the
 // top level of the JSON; later sections go in their own objects.
 type Settings struct {
 	General
+	Log Log `json:"log"`
 }
 
 // GeneralPatch is a partial update of General: a nil field is left alone.
@@ -53,9 +72,26 @@ type GeneralPatch struct {
 	SYNRate      *int    `json:"synRate,omitempty"`
 }
 
+// LogFilePatch is a partial update of LogFile.
+type LogFilePatch struct {
+	Enabled    *bool   `json:"enabled,omitempty"`
+	Path       *string `json:"path,omitempty"`
+	MaxSizeMB  *int    `json:"maxSizeMB,omitempty"`
+	MaxBackups *int    `json:"maxBackups,omitempty"`
+	MaxAgeDays *int    `json:"maxAgeDays,omitempty"`
+	Compress   *bool   `json:"compress,omitempty"`
+}
+
+// LogPatch is a partial update of Log.
+type LogPatch struct {
+	Level *string       `json:"level,omitempty"`
+	File  *LogFilePatch `json:"file,omitempty"`
+}
+
 // Patch is a partial update of Settings, shaped like it.
 type Patch struct {
 	GeneralPatch
+	Log *LogPatch `json:"log,omitempty"`
 }
 
 // Defaults are the values used when neither the file nor the command line
@@ -69,11 +105,35 @@ func Defaults() Settings {
 		ProbeRate:    100,
 		PortscanRate: 500,
 		SYNRate:      20000,
+	}, Log: Log{
+		Level: "info",
+		File: LogFile{
+			MaxSizeMB:  100,
+			MaxBackups: 5,
+			MaxAgeDays: 30,
+			Compress:   true,
+		},
 	}}
+}
+
+// LogDir is the directory the log file goes in when no path is set.
+const LogDir = "logs"
+
+// LogFilePath is the log file for s: its path, or logs/net-finder.log in
+// configDir when none is set.
+func LogFilePath(configDir string, s Settings) string {
+	if s.Log.File.Path != "" {
+		return s.Log.File.Path
+	}
+	return filepath.Join(configDir, LogDir, "net-finder.log")
 }
 
 // AppliedRestart marks a value that takes effect on the next start.
 const AppliedRestart = "restart"
+
+// AppliedNow marks a value the running process takes on as soon as it is
+// saved.
+const AppliedNow = "now"
 
 type field struct {
 	name    string // JSON name
@@ -90,6 +150,13 @@ func patchOne[T any](p *T, dst *T) bool {
 	}
 	*dst = *p
 	return true
+}
+
+func logFilePatch(p *Patch) *LogFilePatch {
+	if p.Log == nil || p.Log.File == nil {
+		return &LogFilePatch{}
+	}
+	return p.Log.File
 }
 
 var fields = []field{
@@ -129,7 +196,43 @@ var fields = []field{
 		func(s *Settings) any { return s.SYNRate },
 		func(d, s *Settings) { d.SYNRate = s.SYNRate },
 		func(p *Patch, s *Settings) bool { return patchOne(p.SYNRate, &s.SYNRate) }},
+	{"log.level", "", AppliedNow,
+		func(s *Settings) any { return s.Log.Level },
+		func(d, s *Settings) { d.Log.Level = s.Log.Level },
+		func(p *Patch, s *Settings) bool { return p.Log != nil && patchOne(p.Log.Level, &s.Log.Level) }},
+	{"log.file.enabled", "", AppliedRestart,
+		func(s *Settings) any { return s.Log.File.Enabled },
+		func(d, s *Settings) { d.Log.File.Enabled = s.Log.File.Enabled },
+		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).Enabled, &s.Log.File.Enabled) }},
+	{"log.file.path", "", AppliedRestart,
+		func(s *Settings) any { return s.Log.File.Path },
+		func(d, s *Settings) { d.Log.File.Path = s.Log.File.Path },
+		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).Path, &s.Log.File.Path) }},
+	{"log.file.maxSizeMB", "", AppliedRestart,
+		func(s *Settings) any { return s.Log.File.MaxSizeMB },
+		func(d, s *Settings) { d.Log.File.MaxSizeMB = s.Log.File.MaxSizeMB },
+		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).MaxSizeMB, &s.Log.File.MaxSizeMB) }},
+	{"log.file.maxBackups", "", AppliedRestart,
+		func(s *Settings) any { return s.Log.File.MaxBackups },
+		func(d, s *Settings) { d.Log.File.MaxBackups = s.Log.File.MaxBackups },
+		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).MaxBackups, &s.Log.File.MaxBackups) }},
+	{"log.file.maxAgeDays", "", AppliedRestart,
+		func(s *Settings) any { return s.Log.File.MaxAgeDays },
+		func(d, s *Settings) { d.Log.File.MaxAgeDays = s.Log.File.MaxAgeDays },
+		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).MaxAgeDays, &s.Log.File.MaxAgeDays) }},
+	{"log.file.compress", "", AppliedRestart,
+		func(s *Settings) any { return s.Log.File.Compress },
+		func(d, s *Settings) { d.Log.File.Compress = s.Log.File.Compress },
+		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).Compress, &s.Log.File.Compress) }},
 }
+
+// Log file limits accepted by Validate.
+const (
+	MaxLogSizeMB  = 10240
+	MaxLogBackups = 10000
+	MaxLogAgeDays = 36500
+	minLogSizeMB  = 1
+)
 
 // Resolve takes each value from the command line when its flag was given
 // (given holds flag names, as flag.Visit reports them) and from stored
@@ -184,6 +287,26 @@ func Validate(s Settings, ifaceExists func(string) bool) error {
 	}{{"arpRate", s.ARPRate}, {"probeRate", s.ProbeRate}, {"portscanRate", s.PortscanRate}, {"synRate", s.SYNRate}} {
 		if r.val < 1 {
 			return &FieldError{Field: r.name, Msg: fmt.Sprintf("must be at least 1 (got %d)", r.val)}
+		}
+	}
+	if _, err := logx.ParseLevel(s.Log.Level); err != nil {
+		return &FieldError{Field: "log.level", Msg: fmt.Sprintf("must be debug, info, warn or error (got %q)", s.Log.Level)}
+	}
+	lf := s.Log.File
+	if lf.Path != "" && !filepath.IsAbs(lf.Path) {
+		return &FieldError{Field: "log.file.path", Msg: fmt.Sprintf("must be an absolute path, or empty for the default (got %q)", lf.Path)}
+	}
+	for _, r := range []struct {
+		name     string
+		val      int
+		min, max int
+	}{
+		{"log.file.maxSizeMB", lf.MaxSizeMB, minLogSizeMB, MaxLogSizeMB},
+		{"log.file.maxBackups", lf.MaxBackups, 0, MaxLogBackups},
+		{"log.file.maxAgeDays", lf.MaxAgeDays, 0, MaxLogAgeDays},
+	} {
+		if r.val < r.min || r.val > r.max {
+			return &FieldError{Field: r.name, Msg: fmt.Sprintf("must be %d-%d (got %d)", r.min, r.max, r.val)}
 		}
 	}
 	return nil

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/smtp"
 	"os"
@@ -18,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 )
 
@@ -57,7 +57,7 @@ func deriveKey() [32]byte {
 func NewAlertManager() *AlertManager {
 	dir, err := alertConfigDir()
 	if err != nil {
-		log.Printf("alert config path error: %v", err)
+		logx.Errorf("alert config path error: %v", err)
 		dir = "."
 	}
 	am := &AlertManager{
@@ -108,12 +108,12 @@ func (am *AlertManager) load() {
 	}
 	plaintext, err := am.decrypt(data)
 	if err != nil {
-		log.Printf("failed to decrypt alert config: %v", err)
+		logx.Errorf("failed to decrypt alert config: %v", err)
 		return
 	}
 	var configs []models.AlertConfig
 	if err := json.Unmarshal(plaintext, &configs); err != nil {
-		log.Printf("failed to parse alert config: %v", err)
+		logx.Errorf("failed to parse alert config: %v", err)
 		return
 	}
 	// Migrate old Subnets/Events fields to V4/V6
@@ -155,24 +155,24 @@ func (am *AlertManager) load() {
 	am.configs = configs
 	if migrated {
 		am.save()
-		log.Printf("alert config migration complete")
+		logx.Infof("alert config migration complete")
 	}
-	log.Printf("loaded %d alert config(s): %s", len(configs), am.filePath)
+	logx.Infof("loaded %d alert config(s): %s", len(configs), am.filePath)
 }
 
 func (am *AlertManager) save() {
 	plaintext, err := json.Marshal(am.configs)
 	if err != nil {
-		log.Printf("failed to serialize alert config: %v", err)
+		logx.Errorf("failed to serialize alert config: %v", err)
 		return
 	}
 	ciphertext, err := am.encrypt(plaintext)
 	if err != nil {
-		log.Printf("failed to encrypt alert config: %v", err)
+		logx.Errorf("failed to encrypt alert config: %v", err)
 		return
 	}
 	if err := os.WriteFile(am.filePath, ciphertext, 0600); err != nil {
-		log.Printf("failed to save alert config file: %v", err)
+		logx.Errorf("failed to save alert config file: %v", err)
 	}
 }
 
@@ -278,7 +278,7 @@ func (am *AlertManager) SendConflictAlerts(conflicts []models.ConflictEntry) {
 			subject := fmt.Sprintf("[Net Finder] IP Conflict - %s (%d)", subnet, len(entries))
 			body := buildHTMLReport(subnet, entries)
 			if err := sendEmailHTML(cfg, subject, body); err != nil {
-				log.Printf("alert send failed [%s] %s: %v", cfg.ID, subnet, err)
+				logx.Errorf("alert send failed [%s] %s: %v", cfg.ID, subnet, err)
 			}
 		}
 	}
@@ -320,7 +320,7 @@ func (am *AlertManager) SendConflictResolvedAlerts(resolved []models.ConflictRes
 			subject := fmt.Sprintf("[Net Finder] IP Conflict Resolved - %s (%d)", subnet, len(entries))
 			body := buildConflictResolvedHTMLReport(subnet, entries)
 			if err := sendEmailHTML(cfg, subject, body); err != nil {
-				log.Printf("alert send failed [%s] %s: %v", cfg.ID, subnet, err)
+				logx.Errorf("alert send failed [%s] %s: %v", cfg.ID, subnet, err)
 			}
 		}
 	}
@@ -812,7 +812,7 @@ func (am *AlertManager) SendSecurityAlerts(arpAlerts []models.ARPSpoofAlert, dns
 		subject := buildSecuritySubject(filteredARP, filteredDNS)
 		body := buildSecurityHTMLReport(filteredARP, filteredDNS)
 		if err := sendEmailHTML(cfg, subject, body); err != nil {
-			log.Printf("security alert send failed [%s]: %v", cfg.ID, err)
+			logx.Errorf("security alert send failed [%s]: %v", cfg.ID, err)
 		}
 	}
 }
@@ -853,7 +853,7 @@ func (am *AlertManager) SendHostAlerts(hosts []models.HostEntry) {
 			subject := fmt.Sprintf("[Net Finder] Host Discovery - %s (%d hosts)", subnet, len(entries))
 			body := buildHostHTMLReport(subnet, entries)
 			if err := sendEmailHTML(cfg, subject, body); err != nil {
-				log.Printf("host alert send failed [%s] %s: %v", cfg.ID, subnet, err)
+				logx.Errorf("host alert send failed [%s] %s: %v", cfg.ID, subnet, err)
 			}
 		}
 	}
@@ -880,7 +880,7 @@ func (am *AlertManager) SendDHCPAlerts(servers []models.DHCPServerJSON) {
 		subject := fmt.Sprintf("[Net Finder] DHCP Servers Detected (%d)", len(servers))
 		body := buildDHCPHTMLReport(servers)
 		if err := sendEmailHTML(cfg, subject, body); err != nil {
-			log.Printf("DHCP alert send failed [%s]: %v", cfg.ID, err)
+			logx.Errorf("DHCP alert send failed [%s]: %v", cfg.ID, err)
 		}
 	}
 }
@@ -913,7 +913,7 @@ func (am *AlertManager) SendProtocolAlerts(hsrp []models.HSRPEntry, vrrp []model
 		subject := fmt.Sprintf("[Net Finder] %s Detected", strings.Join(parts, " / "))
 		body := buildProtocolHTMLReport(hsrp, vrrp)
 		if err := sendEmailHTML(cfg, subject, body); err != nil {
-			log.Printf("protocol alert send failed [%s]: %v", cfg.ID, err)
+			logx.Errorf("protocol alert send failed [%s]: %v", cfg.ID, err)
 		}
 	}
 }
@@ -946,7 +946,7 @@ func (am *AlertManager) SendDiscoveryAlerts(lldp []models.LLDPNeighbor, cdp []mo
 		subject := fmt.Sprintf("[Net Finder] %s Neighbors Detected", strings.Join(parts, " / "))
 		body := buildDiscoveryHTMLReport(lldp, cdp)
 		if err := sendEmailHTML(cfg, subject, body); err != nil {
-			log.Printf("discovery alert send failed [%s]: %v", cfg.ID, err)
+			logx.Errorf("discovery alert send failed [%s]: %v", cfg.ID, err)
 		}
 	}
 }
@@ -972,7 +972,7 @@ func (am *AlertManager) SendNDPAlerts(alerts []models.NDPSpoofAlert) {
 		subject := fmt.Sprintf("[Net Finder] NDP Spoofing Alert (%d)", len(alerts))
 		body := buildNDPSecurityHTMLReport(alerts)
 		if err := sendEmailHTML(cfg, subject, body); err != nil {
-			log.Printf("NDP security alert send failed [%s]: %v", cfg.ID, err)
+			logx.Errorf("NDP security alert send failed [%s]: %v", cfg.ID, err)
 		}
 	}
 }
@@ -998,7 +998,7 @@ func (am *AlertManager) SendDHCPv6Alerts(servers []models.DHCPv6ServerJSON) {
 		subject := fmt.Sprintf("[Net Finder] DHCPv6 Servers Detected (%d)", len(servers))
 		body := buildDHCPv6HTMLReport(servers)
 		if err := sendEmailHTML(cfg, subject, body); err != nil {
-			log.Printf("DHCPv6 alert send failed [%s]: %v", cfg.ID, err)
+			logx.Errorf("DHCPv6 alert send failed [%s]: %v", cfg.ID, err)
 		}
 	}
 }

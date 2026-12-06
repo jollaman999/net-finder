@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"bytes"
-	"log"
 	"net"
 	"os"
 	"strings"
@@ -10,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/protocol"
 )
@@ -36,8 +36,8 @@ func (l *lockedBuf) lines() int {
 // logging the same error thousands of times a second.
 func TestBackgroundLoopsBackOffOnCaptureFailure(t *testing.T) {
 	var buf lockedBuf
-	log.SetOutput(&buf)
-	defer log.SetOutput(os.Stderr)
+	logx.SetOutput(&buf)
+	defer logx.SetOutput(os.Stderr)
 
 	iface := &net.Interface{Name: "nf-gone0", Index: 999999}
 	s := NewScanner(iface, net.IPv4(192, 0, 2, 2), nil, nil, net.HardwareAddr{2, 0, 0, 0, 0, 1}, nil, nil, models.IPModeIPv4, nil)

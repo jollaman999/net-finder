@@ -3,7 +3,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -17,6 +16,7 @@ import (
 	"net-finder/internal/alert"
 	"net-finder/internal/auth"
 	"net-finder/internal/hostname"
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
 	"net-finder/internal/protocol"
@@ -28,6 +28,7 @@ import (
 var version string
 
 func main() {
+	logx.CaptureStdlib()
 	d := settings.Defaults()
 	ifaceName := flag.String("i", d.Interface, "network interface (auto-detect if not specified)")
 	// The -s default is settings.Defaults().Subnets, which is empty.
@@ -76,12 +77,12 @@ func main() {
 
 	configDir, err := configDirPath()
 	if err != nil {
-		log.Fatalf("Config directory: %v", err)
+		logx.Fatalf("Config directory: %v", err)
 	}
 	if *resetPassword {
 		p, err := auth.ResetPassword(configDir)
 		if err != nil {
-			log.Fatalf("Reset password: %v", err)
+			logx.Fatalf("Reset password: %v", err)
 		}
 		fmt.Printf("The web UI account is removed. Restart net-finder, then log in with the password in %s\n"+
 			"(leave the username empty) and choose a new username and password.\n", p)
@@ -92,7 +93,7 @@ func main() {
 	// over the defaults. The flags given are locked in the web UI.
 	store, err := settings.Load(configDir)
 	if err != nil {
-		log.Fatalf("Settings: %v", err)
+		logx.Fatalf("Settings: %v", err)
 	}
 	given := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
@@ -108,18 +109,37 @@ func main() {
 		SYNRate:      *synRate,
 	}}
 	run, locked := settings.Resolve(store.Get(), fromFlags, given)
+	if lv, err := logx.ParseLevel(run.Log.Level); err == nil {
+		logx.SetLevel(lv)
+	}
+	if lf := run.Log.File; lf.Enabled {
+		path := settings.LogFilePath(configDir, run)
+		fw, err := logx.OpenFile(logx.FileConfig{
+			Path:       path,
+			MaxSizeMB:  lf.MaxSizeMB,
+			MaxBackups: lf.MaxBackups,
+			MaxAgeDays: lf.MaxAgeDays,
+			Compress:   lf.Compress,
+		})
+		if err != nil {
+			logx.Errorf("Log file %s: %v (logging to stderr only)", path, err)
+		} else {
+			logx.SetFile(fw)
+			logx.Infof("Log file: %s", path)
+		}
+	}
 	if len(locked) > 0 {
-		log.Printf("Settings: %s (set on the command line: %s)", store.Path(), strings.Join(locked, ", "))
+		logx.Infof("Settings: %s (set on the command line: %s)", store.Path(), strings.Join(locked, ", "))
 	} else {
-		log.Printf("Settings: %s", store.Path())
+		logx.Infof("Settings: %s", store.Path())
 	}
 
 	authMgr, initialPassPath, err := auth.New(configDir)
 	if err != nil {
-		log.Fatalf("Web UI account: %v", err)
+		logx.Fatalf("Web UI account: %v", err)
 	}
 	if initialPassPath != "" {
-		log.Printf("No web UI account yet: log in with the password in %s (leave the username empty) to set one up", initialPassPath)
+		logx.Infof("No web UI account yet: log in with the password in %s (leave the username empty) to set one up", initialPassPath)
 	}
 
 	mode := models.IPMode(run.Mode)
@@ -140,7 +160,7 @@ func main() {
 	// The exemption below is keyed on the scan's source port alone, so pick one
 	// nothing else on the host can be using and hold it for the run.
 	if port, err := netutil.PickScanSrcPort(protocol.SYNScanSrcPort()); err != nil {
-		log.Printf("Could not reserve a SYN scan source port (%v); staying on %d", err, protocol.SYNScanSrcPort())
+		logx.Warnf("Could not reserve a SYN scan source port (%v); staying on %d", err, protocol.SYNScanSrcPort())
 	} else {
 		protocol.SetSYNScanSrcPort(port)
 	}
@@ -155,14 +175,14 @@ func main() {
 	go func() {
 		sig := <-stopSig
 		netutil.RemoveScanNotrack()
-		log.Printf("Received %v, shutting down", sig)
+		logx.Infof("Received %v, shutting down", sig)
 		os.Exit(0)
 	}()
-	// fatalf is log.Fatalf for after the table is in place: os.Exit skips
+	// fatalf is logx.Fatalf for after the table is in place: os.Exit skips
 	// deferred cleanup, so remove the table first.
 	fatalf := func(format string, args ...any) {
 		netutil.RemoveScanNotrack()
-		log.Fatalf(format, args...)
+		logx.Fatalf(format, args...)
 	}
 
 	// The SYN scan sends through a raw socket, so without this conntrack
@@ -170,9 +190,9 @@ func main() {
 	// point the kernel drops packets belonging to everything else on the box.
 	// Only the scan's own port is exempted; the rest stays tracked.
 	if err := netutil.InstallScanNotrack(protocol.SYNScanSrcPort()); err != nil {
-		log.Printf("SYN scan is not exempt from conntrack (%v)", err)
+		logx.Warnf("SYN scan is not exempt from conntrack (%v)", err)
 		if limit, why := netutil.ConntrackSafeSYNRate(); limit > 0 && limit < run.SYNRate {
-			log.Printf("Lowering -syn-rate from %d to %d so the sweep cannot fill the conntrack table (%s)", run.SYNRate, limit, why)
+			logx.Warnf("Lowering -syn-rate from %d to %d so the sweep cannot fill the conntrack table (%s)", run.SYNRate, limit, why)
 			netutil.SetSYNScanRate(limit)
 		}
 	}
@@ -197,7 +217,7 @@ func main() {
 			if mode == models.IPModeIPv4 {
 				fatalf("Failed to get interface address: %v", err)
 			}
-			log.Printf("No IPv4 address (proceeding with IPv6 only): %v", err)
+			logx.Warnf("No IPv4 address (proceeding with IPv6 only): %v", err)
 		} else {
 			if run.Subnets != "" {
 				subnets = netutil.ParseSubnets(run.Subnets, iface)
@@ -232,7 +252,7 @@ func main() {
 			if mode == models.IPModeIPv6 {
 				fatalf("Failed to get IPv6 address: %v", err)
 			}
-			log.Printf("No IPv6 address (proceeding with IPv4 only): %v", err)
+			logx.Warnf("No IPv6 address (proceeding with IPv4 only): %v", err)
 		} else {
 			localIPv6 = globalIP
 			linkLocalIPv6 = llIP
@@ -252,25 +272,25 @@ func main() {
 		subnetStrs = append(subnetStrs, s.String())
 	}
 
-	log.Printf("Mode: %s", mode)
-	log.Printf("Interface: %s (MAC: %s)", iface.Name, localMAC)
+	logx.Infof("Mode: %s", mode)
+	logx.Infof("Interface: %s (MAC: %s)", iface.Name, localMAC)
 	if localIP != nil {
-		log.Printf("IPv4: %s", localIP)
+		logx.Infof("IPv4: %s", localIP)
 	}
 	if localIPv6 != nil {
-		log.Printf("IPv6: %s", localIPv6)
+		logx.Infof("IPv6: %s", localIPv6)
 	}
 	if linkLocalIPv6 != nil {
-		log.Printf("IPv6 link-local: %s", linkLocalIPv6)
+		logx.Infof("IPv6 link-local: %s", linkLocalIPv6)
 	}
-	log.Printf("Subnets: %s", strings.Join(subnetStrs, ", "))
+	logx.Infof("Subnets: %s", strings.Join(subnetStrs, ", "))
 
 	// Initialize alert manager and scanner
 	alertMgr := alert.NewAlertManager()
 	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets, subnetsV6, mode, alertMgr)
 
 	if run.AutoScan {
-		log.Println("Auto scan starting...")
+		logx.Infof("Auto scan starting...")
 		sc.Start()
 	}
 
@@ -281,7 +301,7 @@ func main() {
 		openBrowser(addr)
 	}()
 
-	log.Printf("Web server starting: %s", addr)
+	logx.Infof("Web server starting: %s", addr)
 	if err := server.StartWebServer(server.Config{
 		Port:     run.Port,
 		Scanner:  sc,

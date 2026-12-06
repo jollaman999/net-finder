@@ -155,7 +155,7 @@ func TestValidateRejects(t *testing.T) {
 	if err := Validate(ok, exists); err != nil {
 		t.Fatalf("port 1 refused: %v", err)
 	}
-	if err := Validate(Settings{General: General{Port: 9090, Interface: "nope0", Mode: "both", ARPRate: 1, ProbeRate: 1, PortscanRate: 1, SYNRate: 1}}, nil); err != nil {
+	if err := Validate(Settings{General: General{Port: 9090, Interface: "nope0", Mode: "both", ARPRate: 1, ProbeRate: 1, PortscanRate: 1, SYNRate: 1}, Log: Defaults().Log}, nil); err != nil {
 		t.Fatalf("nil ifaceExists should skip the interface check: %v", err)
 	}
 }
@@ -237,10 +237,12 @@ func TestResolvePrecedence(t *testing.T) {
 
 	all := map[string]bool{}
 	for _, f := range fields {
-		all[f.flag] = true
+		if f.flag != "" {
+			all[f.flag] = true
+		}
 	}
 	got, locked = Resolve(stored, flags, all)
-	if got != flags || len(locked) != len(fields) {
+	if got != flags || len(locked) != len(all) {
 		t.Fatalf("every flag given: %+v %v", got.General, locked)
 	}
 }
@@ -258,5 +260,127 @@ func TestPendingRestart(t *testing.T) {
 	want := []Pending{{"port", 9090, 8080}, {"autoScan", true, false}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("pending %+v, want %+v", got, want)
+	}
+}
+
+func TestLogDefaultsAndPartialFile(t *testing.T) {
+	want := Log{Level: "info", File: LogFile{Enabled: false, Path: "", MaxSizeMB: 100, MaxBackups: 5, MaxAgeDays: 30, Compress: true}}
+	if got := Defaults().Log; got != want {
+		t.Fatalf("log defaults %+v, want %+v", got, want)
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, FileName), []byte(`{"log": {"level": "debug", "file": {"enabled": true}}}`), 0600)
+	st, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Level = "debug"
+	want.File.Enabled = true
+	if got := st.Get().Log; got != want {
+		t.Fatalf("log %+v, want %+v", got, want)
+	}
+	if p := LogFilePath("/etc/nf", st.Get()); p != filepath.Join("/etc/nf", "logs", "net-finder.log") {
+		t.Fatalf("default log path %q", p)
+	}
+	s := st.Get()
+	s.Log.File.Path = "/var/log/nf.log"
+	if p := LogFilePath("/etc/nf", s); p != "/var/log/nf.log" {
+		t.Fatalf("set log path %q", p)
+	}
+}
+
+func TestValidateLog(t *testing.T) {
+	cases := []struct {
+		field string
+		edit  func(*Settings)
+	}{
+		{"log.level", func(s *Settings) { s.Log.Level = "" }},
+		{"log.level", func(s *Settings) { s.Log.Level = "INFO" }},
+		{"log.level", func(s *Settings) { s.Log.Level = "fatal" }},
+		{"log.file.path", func(s *Settings) { s.Log.File.Path = "logs/net-finder.log" }},
+		{"log.file.maxSizeMB", func(s *Settings) { s.Log.File.MaxSizeMB = 0 }},
+		{"log.file.maxSizeMB", func(s *Settings) { s.Log.File.MaxSizeMB = 10241 }},
+		{"log.file.maxBackups", func(s *Settings) { s.Log.File.MaxBackups = -1 }},
+		{"log.file.maxBackups", func(s *Settings) { s.Log.File.MaxBackups = MaxLogBackups + 1 }},
+		{"log.file.maxAgeDays", func(s *Settings) { s.Log.File.MaxAgeDays = -1 }},
+		{"log.file.maxAgeDays", func(s *Settings) { s.Log.File.MaxAgeDays = MaxLogAgeDays + 1 }},
+	}
+	for _, c := range cases {
+		s := Defaults()
+		c.edit(&s)
+		var fe *FieldError
+		if err := Validate(s, nil); !errors.As(err, &fe) || fe.Field != c.field {
+			t.Errorf("%+v: err %v, want a FieldError on %s", s.Log, err, c.field)
+		}
+	}
+	for _, lv := range []string{"debug", "info", "warn", "error"} {
+		s := Defaults()
+		s.Log.Level = lv
+		s.Log.File = LogFile{Enabled: true, Path: "/var/log/net-finder.log", MaxSizeMB: 1, MaxBackups: 0, MaxAgeDays: 0}
+		if err := Validate(s, nil); err != nil {
+			t.Errorf("level %s with edge limits refused: %v", lv, err)
+		}
+		s.Log.File.MaxSizeMB, s.Log.File.MaxBackups, s.Log.File.MaxAgeDays = 10240, MaxLogBackups, MaxLogAgeDays
+		if err := Validate(s, nil); err != nil {
+			t.Errorf("upper limits refused: %v", err)
+		}
+	}
+}
+
+func TestUpdateLog(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := Load(dir)
+	running := st.Get()
+
+	var p Patch
+	p.Log = &LogPatch{Level: ptr("debug")}
+	got, changes, err := st.Update(p, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Change{{"log.level", "info", "debug", "now"}}; !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes %+v, want %+v", changes, want)
+	}
+	if got.Log.File != Defaults().Log.File {
+		t.Fatalf("level patch touched the file section: %+v", got.Log.File)
+	}
+	// The level is applied at once, so it never waits for a restart.
+	if pend := PendingRestart(running, got, nil); len(pend) != 0 {
+		t.Fatalf("pending after a level change: %+v", pend)
+	}
+
+	p = Patch{Log: &LogPatch{File: &LogFilePatch{Enabled: ptr(true), MaxBackups: ptr(0), Path: ptr("/var/log/nf.log")}}}
+	got, changes, err = st.Update(p, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantChanges := []Change{
+		{"log.file.enabled", false, true, "restart"},
+		{"log.file.path", "", "/var/log/nf.log", "restart"},
+		{"log.file.maxBackups", 5, 0, "restart"},
+	}
+	if !reflect.DeepEqual(changes, wantChanges) {
+		t.Fatalf("changes %+v, want %+v", changes, wantChanges)
+	}
+	wantPending := []Pending{
+		{"log.file.enabled", false, true},
+		{"log.file.path", "", "/var/log/nf.log"},
+		{"log.file.maxBackups", 5, 0},
+	}
+	if pend := PendingRestart(running, got, nil); !reflect.DeepEqual(pend, wantPending) {
+		t.Fatalf("pending %+v, want %+v", pend, wantPending)
+	}
+	if got.Log.Level != "debug" || got.Log.File.MaxSizeMB != 100 || !got.Log.File.Compress {
+		t.Fatalf("fields the patch left out changed: %+v", got.Log)
+	}
+	again, err := Load(dir)
+	if err != nil || again.Get() != got {
+		t.Fatalf("reloaded %+v %v, want %+v", again.Get(), err, got)
+	}
+
+	p = Patch{Log: &LogPatch{File: &LogFilePatch{MaxSizeMB: ptr(0)}}}
+	var fe *FieldError
+	if _, _, err := st.Update(p, nil, nil); !errors.As(err, &fe) || fe.Field != "log.file.maxSizeMB" {
+		t.Fatalf("size 0: %v", err)
 	}
 }

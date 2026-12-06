@@ -140,6 +140,22 @@ sudo ./net-finder -auto=false
 
 세션은 12시간 쓰지 않거나 7일이 지나면 끝나고, Net Finder 를 다시 시작하면 모든 세션이 끝납니다. 한 주소에서 5번 틀리면 1분 동안 막고, 그 뒤 틀릴 때마다 두 배씩 늘려 최대 15분까지 막습니다. 모든 주소를 합쳐 15분에 20번까지만 틀릴 수 있습니다.
 
+### 로그
+
+로그는 지금처럼 stderr 로 나가고, 줄마다 수준이 붙습니다: `2026/12/06 11:52:16 [INFO] Mode: both`. 설정 화면의 로그 탭에서 메모리에 남긴 최근 2000줄을 보고(수준 거르기, 검색, 5초마다 새로 고침, 내려받기) 로그 설정을 바꿉니다. 설정은 `settings.json` 의 `log` 에 저장됩니다:
+
+| 설정 | 기본값 | 설명 |
+|------|--------|------|
+| 수준 | `info` | `debug`, `info`, `warn`, `error` 중 하나. 저장하면 바로 반영됩니다. 웹 요청 줄은 `debug` 라서 기본 수준에서는 나오지 않습니다. 대시보드가 주기적으로 부르는 `/api/status`, `/api/hosts`, `/api/logs` 는 남기지 않습니다 |
+| 파일 저장 | 꺼짐 | 로그를 파일에도 씁니다. 이것과 아래 설정은 다음 재시작 때 반영됩니다 |
+| 경로 | `~/.config/net-finder/logs/net-finder.log` | `docker compose` 는 `./config/logs/net-finder.log`. 다른 절대 경로도 쓸 수 있습니다 |
+| 최대 크기 | 100 MB | 파일이 이 크기를 넘게 되면 `net-finder-<시각>.log` 로 이름을 바꾸고 새 파일을 시작합니다 |
+| 보관할 옛 파일 수 | 5 | 0 이면 모두 보관 |
+| 옛 파일 보관 일수 | 30 | 0 이면 기간 제한 없음 |
+| 압축 | 켬 | 이름을 바꾼 옛 파일을 gzip 으로 압축 |
+
+로그 파일은 권한 0600, 폴더는 0700 으로 만듭니다.
+
 ## 동작 방식
 
 1. **OUI 데이터베이스 로드** - IEEE OUI 벤더 데이터베이스를 다운로드하고 캐싱합니다
@@ -186,6 +202,8 @@ sudo ./net-finder -auto=false
 | `/api/interfaces` | GET | 사용 가능한 네트워크 인터페이스 |
 | `/api/settings` | GET/PUT | 저장된 설정, 지금 도는 값, 명령줄 플래그로 잠긴 칸, 재시작을 기다리는 저장값. PUT 은 보낸 칸만 바꿈 |
 | `/api/restart` | GET/POST | POST 는 같은 실행 파일·인자·환경으로 그 자리에서 다시 시작해 저장한 설정을 반영 |
+| `/api/logs` | GET | 메모리에 남긴 최근 로그 줄. `?lines=N`(기본 200, 최대 2000), 응답은 `{lines: [{time, level, message}], max, file: {enabled, path, size}}` |
+| `/api/logs/download` | GET | 지금 쓰는 로그 파일을 `text/plain` 첨부로 내려줌. 파일 저장이 꺼져 있으면 메모리에 남긴 줄 |
 | `/api/alerts` | GET/POST/DELETE | 이메일 알림 설정 관리 |
 | `/api/alerts/test` | POST | 테스트 알림 이메일 발송 |
 

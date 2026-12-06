@@ -3,13 +3,13 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"os"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/netutil"
 	"net-finder/internal/settings"
 )
@@ -23,6 +23,7 @@ type settingsAPI struct {
 	running     settings.Settings
 	locked      []string
 	ifaceExists func(string) bool
+	setLevel    func(logx.Level)
 
 	restartDelay time.Duration
 	cleanup      func()
@@ -40,6 +41,7 @@ func newSettingsAPI(st *settings.Store, running settings.Settings, locked []stri
 		running:      running,
 		locked:       locked,
 		ifaceExists:  settings.InterfaceExists,
+		setLevel:     logx.SetLevel,
 		restartDelay: time.Second,
 		cleanup:      netutil.RemoveScanNotrack,
 		executable:   os.Executable,
@@ -52,9 +54,11 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 		switch r.Method {
 		case http.MethodGet:
 			stored := a.store.Get()
+			running := a.running
+			running.Log.Level = logx.GetLevel().String()
 			writeJSON(w, map[string]any{
 				"settings":       stored,
-				"running":        a.running,
+				"running":        running,
 				"locked":         a.locked,
 				"pendingRestart": settings.PendingRestart(a.running, stored, a.locked),
 			})
@@ -79,12 +83,19 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 				json.NewEncoder(w).Encode(body)
 				return
 			case err != nil:
-				log.Printf("Saving settings: %v", err)
+				logx.Errorf("Saving settings: %v", err)
 				jsonError(w, http.StatusInternalServerError, "could not save the settings")
 				return
 			}
+			for _, c := range changes {
+				if c.Name == "log.level" {
+					if lv, err := logx.ParseLevel(stored.Log.Level); err == nil {
+						a.setLevel(lv)
+					}
+				}
+			}
 			if len(changes) > 0 {
-				log.Printf("Settings changed from %s: %v", clientIP(r), changes)
+				logx.Infof("Settings changed from %s: %v", clientIP(r), changes)
 			}
 			writeJSON(w, map[string]any{
 				"settings":        stored,
@@ -107,7 +118,7 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 				writeJSON(w, map[string]string{"status": "restarting"})
 				return
 			}
-			log.Printf("Restart requested from %s", clientIP(r))
+			logx.Infof("Restart requested from %s", clientIP(r))
 			writeJSON(w, map[string]string{"status": "restarting"})
 			http.NewResponseController(w).Flush()
 			go a.restart()
@@ -124,13 +135,13 @@ func (a *settingsAPI) restart() {
 	time.Sleep(a.restartDelay)
 	exe, err := a.executable()
 	if err != nil {
-		log.Printf("Restart failed: cannot find the executable: %v", err)
+		logx.Errorf("Restart failed: cannot find the executable: %v", err)
 		a.restarting.Store(false)
 		return
 	}
 	a.cleanup()
 	if err := a.exec(exe, os.Args, os.Environ()); err != nil {
-		log.Printf("Restart failed: exec %s: %v (the SYN scan is no longer exempt from conntrack until net-finder is restarted)", exe, err)
+		logx.Errorf("Restart failed: exec %s: %v (the SYN scan is no longer exempt from conntrack until net-finder is restarted)", exe, err)
 		a.restarting.Store(false)
 	}
 }

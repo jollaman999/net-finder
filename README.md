@@ -145,6 +145,22 @@ Change the username or password in the Account tab of the settings screen (the b
 
 A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes, and no more than 20 failures are accepted per 15 minutes in all.
 
+### Logs
+
+Log lines go to stderr as before, now with a level: `2026/12/06 11:52:16 [INFO] Mode: both`. The Logs tab of the settings screen shows the last 2000 lines, which are kept in memory (filter by level, search, refresh every 5 seconds, download), and holds the log settings, saved in `settings.json` under `log`:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| Level | `info` | `debug`, `info`, `warn` or `error`. Applies as soon as it is saved. Web requests are logged at `debug`, so the default level leaves them out; the dashboard's own polling (`/api/status`, `/api/hosts`, `/api/logs`) is never logged |
+| File | off | Also write the log to a file. This and the settings below take effect on the next restart |
+| Path | `~/.config/net-finder/logs/net-finder.log` | `./config/logs/net-finder.log` with `docker compose`. Any other absolute path can be set |
+| Max size | 100 MB | When the file would grow past this, it is renamed `net-finder-<time>.log` and a new one is started |
+| Old files to keep | 5 | 0 keeps all of them |
+| Days to keep old files | 30 | 0 keeps them however old they are |
+| Compress | on | Rotated files are gzipped |
+
+The log file is created with mode 0600 and its folder with mode 0700.
+
 ## How It Works
 
 1. **OUI database load** - Downloads and caches the IEEE OUI vendor database
@@ -193,6 +209,8 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/interfaces` | GET | Available network interfaces |
 | `/api/settings` | GET/PUT | Saved settings, the values running now, the fields locked by command-line flags and the saved values waiting for a restart; PUT changes only the fields it sends |
 | `/api/restart` | GET/POST | POST restarts Net Finder in place (same binary, arguments and environment) so saved settings take effect |
+| `/api/logs` | GET | The last log lines kept in memory: `?lines=N` (default 200, at most 2000) returns `{lines: [{time, level, message}], max, file: {enabled, path, size}}` |
+| `/api/logs/download` | GET | The current log file as a `text/plain` attachment, or the lines kept in memory when no file is written |
 | `/api/alerts` | GET/POST/DELETE | Manage email alert configurations |
 | `/api/alerts/test` | POST | Send a test alert email |
 

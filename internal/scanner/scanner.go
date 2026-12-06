@@ -3,7 +3,6 @@ package scanner
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"net"
 	"slices"
 	"sort"
@@ -14,6 +13,7 @@ import (
 
 	"net-finder/internal/alert"
 	"net-finder/internal/hostname"
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
 	"net-finder/internal/oui"
@@ -219,7 +219,7 @@ const (
 // It reports false when stop closed while waiting.
 func (b *retryBackoff) fail(stop <-chan struct{}, what string, err error) bool {
 	if b.wait == 0 {
-		log.Printf("%s: %v (retrying with backoff)", what, err)
+		logx.Warnf("%s: %v (retrying with backoff)", what, err)
 		b.wait = retryMin
 	} else if b.wait *= 2; b.wait > retryMax {
 		b.wait = retryMax
@@ -235,7 +235,7 @@ func (b *retryBackoff) fail(stop <-chan struct{}, what string, err error) bool {
 // ok resets the backoff after an attempt that worked.
 func (b *retryBackoff) ok(what string) {
 	if b.wait != 0 {
-		log.Printf("%s: working again", what)
+		logx.Infof("%s: working again", what)
 	}
 	b.wait = 0
 }
@@ -526,7 +526,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 
 	ouiDB, err := oui.LoadOUI()
 	if err != nil {
-		log.Printf("failed to load OUI: %v", err)
+		logx.Warnf("failed to load OUI: %v", err)
 		ouiDB = &oui.OUIDatabase{
 			Vendors: make(map[string]string),
 		}
@@ -555,7 +555,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			subs := s.snapshotSubnets()
 			result, err := protocol.ARPScan(s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
 			if err != nil {
-				log.Printf("ARP scan failed: %v", err)
+				logx.Errorf("ARP scan failed: %v", err)
 			} else {
 				s.arpResult = result
 				s.processARPResults(result)
@@ -575,13 +575,13 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			if srcIPv6 == nil {
 				srcIPv6 = s.linkLocalIPv6
 			}
-			log.Printf("NDP scan starting (source: %s)", srcIPv6)
+			logx.Infof("NDP scan starting (source: %s)", srcIPv6)
 			result, err := protocol.NDPScan(s.iface, srcIPv6, s.localMAC, s.snapshotSubnetsV6(), 3*time.Second)
 			if err != nil {
-				log.Printf("NDP scan failed: %v", err)
+				logx.Errorf("NDP scan failed: %v", err)
 				return
 			}
-			log.Printf("NDP scan complete: %d hosts found", len(result.Entries))
+			logx.Infof("NDP scan complete: %d hosts found", len(result.Entries))
 			s.ndpResult = result
 			s.processNDPResults(result)
 			s.setProgress("scan_ndp_done", 35, len(s.GetHosts()))
@@ -595,7 +595,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			defer scanWg.Done()
 			servers, err := protocol.DetectDHCP(s.iface, s.localMAC, 5*time.Second)
 			if err != nil {
-				log.Printf("DHCP detection failed: %v", err)
+				logx.Errorf("DHCP detection failed: %v", err)
 				return
 			}
 			s.processDHCPResults(servers)
@@ -619,7 +619,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			}
 			servers, err := protocol.DetectDHCPv6(s.iface, s.localMAC, srcIPv6, 5*time.Second)
 			if err != nil {
-				log.Printf("DHCPv6 detection failed: %v", err)
+				logx.Errorf("DHCPv6 detection failed: %v", err)
 				return
 			}
 			s.processDHCPv6Results(servers)
@@ -632,7 +632,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		defer scanWg.Done()
 		entries, err := protocol.ListenHSRP(s.iface.Name, 30*time.Second, stop, s.mode())
 		if err != nil {
-			log.Printf("HSRP listener error: %v", err)
+			logx.Errorf("HSRP listener error: %v", err)
 			return
 		}
 		s.state.Mu.Lock()
@@ -643,7 +643,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		defer scanWg.Done()
 		entries, err := protocol.ListenVRRP(s.iface.Name, 30*time.Second, stop, s.mode())
 		if err != nil {
-			log.Printf("VRRP listener error: %v", err)
+			logx.Errorf("VRRP listener error: %v", err)
 			return
 		}
 		s.state.Mu.Lock()
@@ -654,7 +654,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		defer scanWg.Done()
 		entries, err := protocol.ListenLLDP(s.iface.Name, 30*time.Second, stop)
 		if err != nil {
-			log.Printf("LLDP listener error: %v", err)
+			logx.Errorf("LLDP listener error: %v", err)
 			return
 		}
 		s.state.Mu.Lock()
@@ -665,7 +665,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		defer scanWg.Done()
 		entries, err := protocol.ListenCDP(s.iface.Name, 30*time.Second, stop)
 		if err != nil {
-			log.Printf("CDP listener error: %v", err)
+			logx.Errorf("CDP listener error: %v", err)
 			return
 		}
 		s.state.Mu.Lock()
@@ -1177,10 +1177,10 @@ func (s *Scanner) arpForHostnames() []models.HostEntry {
 	if len(subnets) == 0 {
 		return nil
 	}
-	log.Printf("starting internal ARP scan for hostname resolution")
+	logx.Infof("starting internal ARP scan for hostname resolution")
 	result, err := protocol.ARPScan(s.iface, localIP, s.localMAC, subnets, 3*time.Second)
 	if err != nil {
-		log.Printf("ARP scan for hostnames failed: %v", err)
+		logx.Errorf("ARP scan for hostnames failed: %v", err)
 		return nil
 	}
 	var hosts []models.HostEntry
@@ -1192,7 +1192,7 @@ func (s *Scanner) arpForHostnames() []models.HostEntry {
 			})
 		}
 	}
-	log.Printf("ARP scan for hostnames complete: %d IPv4 hosts", len(hosts))
+	logx.Infof("ARP scan for hostnames complete: %d IPv4 hosts", len(hosts))
 	return hosts
 }
 
@@ -1354,7 +1354,7 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 		s.subnets = append(s.subnets, newSubnets...)
 		s.subnetsMu.Unlock()
 		for _, sn := range newSubnets {
-			log.Printf("discovered new subnet via passive ARP: %s", sn)
+			logx.Infof("discovered new subnet via passive ARP: %s", sn)
 		}
 		go s.sweepSubnets(newSubnets)
 	}
@@ -1396,7 +1396,7 @@ func (s *Scanner) sweepSubnets(subnets []*net.IPNet) {
 		if result, err := protocol.ARPScan(s.iface, s.localIP, s.localMAC, attached, 3*time.Second); err == nil {
 			s.mergeARPResult(result)
 		} else {
-			log.Printf("new-subnet ARP sweep failed: %v", err)
+			logx.Errorf("new-subnet ARP sweep failed: %v", err)
 		}
 	}
 	if len(remote) > 0 {
@@ -1617,7 +1617,7 @@ func (s *Scanner) ingestObservedV6(observed map[string]string, baseline map[stri
 		s.subnetsV6 = append(s.subnetsV6, newSubnets...)
 		s.subnetsV6Mu.Unlock()
 		for _, sn := range newSubnets {
-			log.Printf("discovered new IPv6 subnet via passive NDP: %s", sn)
+			logx.Infof("discovered new IPv6 subnet via passive NDP: %s", sn)
 		}
 		go s.sweepV6()
 	}
@@ -1650,7 +1650,7 @@ func (s *Scanner) sweepV6() {
 	defer s.bgScanEnd()
 	result, err := protocol.NDPScan(s.iface, srcIPv6, s.localMAC, s.snapshotSubnetsV6(), 3*time.Second)
 	if err != nil {
-		log.Printf("new-subnet NDP sweep failed: %v", err)
+		logx.Errorf("new-subnet NDP sweep failed: %v", err)
 		return
 	}
 	s.mergeNDPResult(result)
@@ -1797,8 +1797,8 @@ func classifyConflicts(conflicts []models.ConflictEntry) {
 		return
 	}
 
-	macIPs := make(map[string]map[string]bool)     // mac -> set of IPs
-	ouiSetIPs := make(map[string]map[string]bool)  // sorted OUI-set -> set of IPs
+	macIPs := make(map[string]map[string]bool)    // mac -> set of IPs
+	ouiSetIPs := make(map[string]map[string]bool) // sorted OUI-set -> set of IPs
 	for _, c := range conflicts {
 		macs := lowerMACs(c.MACs)
 		for _, m := range macs {
@@ -2199,7 +2199,7 @@ func (s *Scanner) reverifyIPv4() {
 
 	result, err := protocol.ProbeIPs(s.iface, s.localIP, s.localMAC, s.snapshotSubnets(), ips, 2*time.Second)
 	if err != nil {
-		log.Printf("reverify error: %v", err)
+		logx.Errorf("reverify error: %v", err)
 		return
 	}
 

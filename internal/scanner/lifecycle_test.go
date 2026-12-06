@@ -2,7 +2,6 @@ package scanner
 
 import (
 	"io"
-	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 )
 
@@ -41,8 +41,8 @@ func TestStopEndsBackgroundWork(t *testing.T) {
 		}
 	}
 	t.Setenv("HOME", home) // keeps LoadOUI off the network
-	log.SetOutput(io.Discard)
-	defer log.SetOutput(os.Stderr)
+	logx.SetOutput(io.Discard)
+	defer logx.SetOutput(os.Stderr)
 
 	lo, err := net.InterfaceByName("lo")
 	if err != nil {

@@ -6,13 +6,13 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 )
 
@@ -109,7 +109,7 @@ func warnTooWide(subnets []*net.IPNet) {
 			continue
 		}
 		if ones, bits := sn.Mask.Size(); bits-ones > maxSweepHostBits {
-			log.Printf("Subnet %s is wider than /%d and will not be swept; give narrower ones with -s", sn, 32-maxSweepHostBits)
+			logx.Warnf("Subnet %s is wider than /%d and will not be swept; give narrower ones with -s", sn, 32-maxSweepHostBits)
 		}
 	}
 }

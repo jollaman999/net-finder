@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"strings"
 
 	"net-finder/internal/auth"
+	"net-finder/internal/logx"
 )
 
 const sessionCookie = "nf_session"
@@ -124,7 +124,7 @@ func authError(w http.ResponseWriter, r *http.Request, am *auth.Manager, ip stri
 	case errors.Is(err, auth.ErrNotSetup):
 		jsonError(w, http.StatusForbidden, err.Error())
 	default:
-		log.Printf("account error: %v", err)
+		logx.Errorf("account error: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not save the account")
 	}
 }
@@ -160,11 +160,11 @@ func registerAuth(mux *http.ServeMux, am *auth.Manager) {
 		ip := clientIP(r)
 		s, err := am.Login(body.Username, body.Password, ip)
 		if err != nil {
-			log.Printf("Login failed from %s: %v", ip, err)
+			logx.Warnf("Login failed from %s: %v", ip, err)
 			authError(w, r, am, ip, err)
 			return
 		}
-		log.Printf("Login from %s (setup=%v)", ip, s.Setup)
+		logx.Infof("Login from %s (setup=%v)", ip, s.Setup)
 		setSessionCookie(w, r, s.Token, 0)
 		writeJSON(w, viewOf(s))
 	})
@@ -197,7 +197,7 @@ func registerAuth(mux *http.ServeMux, am *auth.Manager) {
 			authError(w, r, am, clientIP(r), err)
 			return
 		}
-		log.Printf("Account %q set up from %s", s.Username, clientIP(r))
+		logx.Infof("Account %q set up from %s", s.Username, clientIP(r))
 		setSessionCookie(w, r, s.Token, 0)
 		writeJSON(w, viewOf(s))
 	})
@@ -222,7 +222,7 @@ func registerAuth(mux *http.ServeMux, am *auth.Manager) {
 			authError(w, r, am, ip, err)
 			return
 		}
-		log.Printf("Account changed to %q from %s", s.Username, ip)
+		logx.Infof("Account changed to %q from %s", s.Username, ip)
 		setSessionCookie(w, r, s.Token, 0)
 		writeJSON(w, viewOf(s))
 	})

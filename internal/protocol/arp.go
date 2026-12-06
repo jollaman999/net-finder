@@ -2,11 +2,11 @@ package protocol
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"sync"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/netutil"
 
 	"github.com/google/gopacket"
@@ -406,11 +406,11 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 		return
 	}
 
-	log.Printf("ICMP fallback scan: %d unresponsive IPs", len(missing))
+	logx.Infof("ICMP fallback scan: %d unresponsive IPs", len(missing))
 
 	sock, err := netutil.NewRawSocket(iface.Name)
 	if err != nil {
-		log.Printf("ICMP fallback socket error: %v", err)
+		logx.Errorf("ICMP fallback socket error: %v", err)
 		return
 	}
 	defer sock.Close()
@@ -531,7 +531,7 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 
 	found := len(missing) - len(missingSet)
 	if found > 0 {
-		log.Printf("ICMP fallback: %d additional hosts found", found)
+		logx.Infof("ICMP fallback: %d additional hosts found", found)
 	}
 }
 
