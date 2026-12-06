@@ -578,7 +578,7 @@ func sceneCompare(r *recorder, cfg config) error {
 	}
 
 	// Back to the dashboard to watch the change arrive in the host list.
-	if err := r.click(`#dataView button[data-i18n="set_back"]`, ``); err != nil {
+	if err := r.click(`#btnDashboard`, ``); err != nil {
 		return err
 	}
 
@@ -631,7 +631,7 @@ func sceneCompare(r *recorder, cfg config) error {
 		return err
 	}
 
-	return r.click(`#dataView button[data-i18n="set_back"]`, ``)
+	return r.click(`#btnDashboard`, ``)
 }
 
 // sceneSettingsGeneral opens the settings and changes a value that only takes
@@ -721,7 +721,7 @@ func sceneDark(r *recorder, _ config) error {
 		return err
 	}
 
-	if err := r.click(`button[data-i18n="set_back"]`, `#dashboardView`); err != nil {
+	if err := r.click(`#btnDashboard`, `#dashboardView`); err != nil {
 		return err
 	}
 
