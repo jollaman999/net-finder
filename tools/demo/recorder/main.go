@@ -814,11 +814,14 @@ func (r *recorder) navigate(url string) error {
 // shot saves what the viewport shows and holds it for hold. A frame that is the
 // same as the one before it only lengthens that one.
 func (r *recorder) shot(hold time.Duration) error {
+	return r.shotFor(r.held(hold))
+}
+
+// shotFor is shot for a hold that -pace does not stretch.
+func (r *recorder) shotFor(hold time.Duration) error {
 	if r.off {
 		return nil
 	}
-
-	hold = r.held(hold)
 
 	var png []byte
 
@@ -844,8 +847,15 @@ func (r *recorder) shot(hold time.Duration) error {
 	return nil
 }
 
+// waitSpeedup is how many times faster than asked a wait plays back. The
+// progress card's clock and bar change every second, so every frame of a
+// wait is kept, and played at length a scan of half a minute would fill
+// half a minute of the GIF.
+const waitSpeedup = 4
+
 // shotIfChanged is shot for a frame that differs from the one before it, and
-// nothing for one that does not.
+// nothing for one that does not. It is what a wait records, so the hold is
+// cut by waitSpeedup and not stretched by -pace.
 func (r *recorder) shotIfChanged(hold time.Duration) error {
 	if r.off {
 		return nil
@@ -861,7 +871,7 @@ func (r *recorder) shotIfChanged(hold time.Duration) error {
 		return nil
 	}
 
-	return r.shot(hold)
+	return r.shotFor(hold / waitSpeedup)
 }
 
 func (r *recorder) hold(d time.Duration) {

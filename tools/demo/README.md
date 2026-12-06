@@ -83,8 +83,9 @@ others need what they leave behind.
 
 The recorder takes `-pace`, how many times as long every frame of the GIF is
 held as the recording asks for; `1.5` when it is not given, which leaves time
-to read each caption. A wait in which the
-screen does not change takes no time in the GIF.
+to read each caption. A wait plays four times faster than it was recorded
+and is not stretched by `-pace`, and a wait in which the screen does not
+change takes no time in the GIF.
 
 ## What the demo network cannot show
 
