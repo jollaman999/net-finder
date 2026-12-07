@@ -784,6 +784,54 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	go s.backgroundResolveNotes(gen, bg)
 }
 
+// isSelf reports whether ip is one of the scan interface's own addresses.
+func (s *Scanner) isSelf(ip string) bool {
+	addr := net.ParseIP(ip)
+	if addr == nil {
+		return false
+	}
+	for _, own := range []net.IP{s.localIP, s.localIPv6, s.linkLocalIPv6} {
+		if own != nil && own.Equal(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// selfHost returns the scanner's own host entry for IP version v, or false
+// when it has no address of that version inside a scanned subnet. The
+// scanner does not answer its own ARP or NDP probes, so without this it is
+// missing from the host list it shows. Of the IPv6 addresses the global one
+// is used when there is one, as the NDP results drop a host's link-local
+// address when it has a global one.
+func (s *Scanner) selfHost(v int) (models.HostEntry, bool) {
+	ip := s.localIP
+	if v == 6 {
+		ip = s.localIPv6
+		if ip == nil {
+			ip = s.linkLocalIPv6
+		}
+	}
+	if ip == nil || s.localMAC == nil {
+		return models.HostEntry{}, false
+	}
+	subnet := s.findSubnet(ip)
+	if subnet == "" {
+		return models.HostEntry{}, false
+	}
+	vendor := "Unknown"
+	if s.oui != nil {
+		vendor = s.oui.Lookup(s.localMAC)
+	}
+	return models.HostEntry{
+		IP:        ip.String(),
+		MAC:       s.localMAC.String(),
+		Vendor:    vendor,
+		Subnet:    subnet,
+		IPVersion: v,
+	}, true
+}
+
 // processARPResults converts ARPResult into Hosts and Conflicts
 // All discovered IPs go into Hosts. Only real conflicts (not bonds) go into Conflicts.
 func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
@@ -843,6 +891,12 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 
 		hosts = append(hosts, host)
 	}
+	alertHosts := hosts
+	if self, ok := s.selfHost(4); ok {
+		if _, found := result.Entries[self.IP]; !found {
+			hosts = append(hosts, self)
+		}
+	}
 
 	// Sort hosts by IP
 	ips := make([]string, len(hosts))
@@ -875,9 +929,9 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		return
 	}
 
-	// Send alerts for discovered hosts
-	if s.alertMgr != nil && len(sorted) > 0 {
-		go s.alertMgr.SendHostAlerts(sorted)
+	// Send alerts for discovered hosts (the scanner itself is not one)
+	if s.alertMgr != nil && len(alertHosts) > 0 {
+		go s.alertMgr.SendHostAlerts(alertHosts)
 	}
 
 	// Send alerts only for genuine conflicts, not VIP/bond/SDN patterns.
@@ -1196,7 +1250,9 @@ func (s *Scanner) queueNoteScan(hosts []models.HostEntry) {
 // IP version, and marks them in scanned.
 func (s *Scanner) noteTargets(hosts []models.HostEntry, scanned map[string]bool) (v4ips, v6ips []string) {
 	for _, h := range hosts {
-		if h.Note != "" || scanned[h.IP] {
+		// The scanner's own ports are not probed: it would only be
+		// talking to itself.
+		if h.Note != "" || scanned[h.IP] || s.isSelf(h.IP) {
 			continue
 		}
 		// Gateways are left out of the 1-65535 sweep: 65535 SYNs in a few
@@ -2290,7 +2346,8 @@ func (s *Scanner) reverifyIPv6() {
 		if h.IPVersion != 6 {
 			continue
 		}
-		if aliveV6[h.IP] {
+		// The scanner never answers its own NDP; it is alive.
+		if aliveV6[h.IP] || s.isSelf(h.IP) {
 			delete(s.hostMissCount, h.IP)
 			continue
 		}
@@ -2339,7 +2396,9 @@ func (s *Scanner) reverifyIPv4() {
 	s.state.Mu.RLock()
 	var ips []net.IP
 	for _, h := range s.state.Hosts {
-		if h.IPVersion != 4 {
+		// The scanner's own entry is not probed: an ARP request for its own
+		// address from its own address is a gratuitous ARP.
+		if h.IPVersion != 4 || s.isSelf(h.IP) {
 			continue
 		}
 		if ip := net.ParseIP(h.IP); ip != nil {
@@ -2442,7 +2501,8 @@ func (s *Scanner) reverifyIPv4() {
 		if h.IPVersion != 4 {
 			continue
 		}
-		if isLive(h.IP) {
+		// The scanner never answers its own ARP; it is alive.
+		if isLive(h.IP) || s.isSelf(h.IP) {
 			delete(s.hostMissCount, h.IP)
 			continue
 		}
@@ -2773,6 +2833,11 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 		}
 
 		hosts = append(hosts, host)
+	}
+	if self, ok := s.selfHost(6); ok {
+		if _, found := result.Entries[self.IP]; !found {
+			hosts = append(hosts, self)
+		}
 	}
 
 	// Sort by IP
