@@ -829,3 +829,27 @@ func TestDamagedAccountFile(t *testing.T) {
 		t.Fatalf("damaged account file: %v", err)
 	}
 }
+
+// The advice a damaged file gives works: with the file moved away, a reset
+// password sets up an administrator.
+func TestDamagedFileMovedAwayAndReset(t *testing.T) {
+	dir := t.TempDir()
+	up := filepath.Join(dir, "users.json")
+	os.WriteFile(up, []byte(`{"users":`), 0600)
+	store, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, _, err := New(store, dir); err == nil || !strings.Contains(err.Error(), "move it away") {
+		t.Fatalf("damaged file: %v", err)
+	}
+	os.Rename(up, up+".damaged")
+	if _, err := ResetPassword(dir); err != nil {
+		t.Fatal(err)
+	}
+	m, pending, err := New(store, dir)
+	if err != nil || pending == "" || !m.SetupPending() {
+		t.Fatalf("after moving the file away and resetting: %q %v", pending, err)
+	}
+}

@@ -2,7 +2,8 @@
 // SMTP passwords of the alert rules and the private key of the HTTPS
 // certificate. It is tunnel-manager's scheme: AES-256-GCM under a random key
 // kept in a file of its own (mode 0600) beside the database, so a copy of the
-// database alone opens nothing.
+// database alone does not give away those secrets. The other rows (users and
+// their password hashes, settings, alert rules) are not encrypted.
 package crypto
 
 import (

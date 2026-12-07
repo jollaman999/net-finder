@@ -242,13 +242,13 @@ func readLegacy(dir string) ([]*account, string, error) {
 	case err == nil:
 		var d usersDoc
 		if err := json.Unmarshal(b, &d); err != nil {
-			return nil, up, fmt.Errorf("%s is damaged (%v); run with -reset-password to set up an administrator", up, err)
+			return nil, up, fmt.Errorf("%s is damaged (%v); fix it, or move it away and run with -reset-password to set up an administrator (its users are then lost)", up, err)
 		}
 		seen := make(map[string]bool)
 		users := make([]*account, 0, len(d.Users))
 		for _, a := range d.Users {
 			if a == nil || a.Username == "" || a.Hash == "" || a.Iter <= 0 || !ValidRole(a.Role) || seen[a.Username] {
-				return nil, up, fmt.Errorf("%s is damaged; run with -reset-password to set up an administrator", up)
+				return nil, up, fmt.Errorf("%s is damaged; fix it, or move it away and run with -reset-password to set up an administrator (its users are then lost)", up)
 			}
 			seen[a.Username] = true
 			users = append(users, a.toAccount(a.Role))
@@ -267,7 +267,7 @@ func readLegacy(dir string) ([]*account, string, error) {
 	}
 	var a legacyAccount
 	if err := json.Unmarshal(b, &a); err != nil || a.Username == "" || a.Hash == "" || a.Iter <= 0 {
-		return nil, ap, fmt.Errorf("%s is damaged; run with -reset-password to start over", ap)
+		return nil, ap, fmt.Errorf("%s is damaged; fix it, or move it away and run with -reset-password to start over", ap)
 	}
 	return []*account{a.toAccount(RoleAdmin)}, ap, nil
 }
