@@ -28,6 +28,9 @@ type Scanner struct {
 	localMAC  net.HardwareAddr
 	subnets   []*net.IPNet
 	subnetsMu sync.RWMutex // guards subnets (dynamically extended at runtime)
+	// learnedV4/learnedV6: subnets learned from passive ARP/NDP, guarded by
+	// subnetsMu/subnetsV6Mu, bounded by maxLearnedSubnets.
+	learnedV4, learnedV6 int
 	oui       *oui.OUIDatabase
 	alertMgr  *alert.AlertManager
 
@@ -1544,6 +1547,39 @@ func (s *Scanner) snapshotSubnetsV6() []*net.IPNet {
 	return out
 }
 
+// Bounds on what passive ARP/NDP watching adds. Any device on the link can
+// send ARP or NDP from whatever address it likes: without bounds one burst of
+// forged senders made the scanner learn and sweep thousands of subnets, list
+// thousands of hosts and mail an alert per subnet.
+const (
+	maxLearnedSubnets   = 64  // per IP version, for as long as the process runs
+	maxNewSubnetsWindow = 4   // per watch window (5 s)
+	maxNewHostsWindow   = 256 // per watch window (5 s)
+)
+
+// ipv4PrefixLen is the prefix length passive ARP learning gives a new
+// subnet; a variable so tests can set it.
+var ipv4PrefixLen = netutil.InterfaceIPv4PrefixLen
+
+// mayLearnSubnet reports whether one more subnet of the given IP version may
+// be learned in this watch window, pending being those already taken in it.
+func (s *Scanner) mayLearnSubnet(version, pending int) bool {
+	if pending >= maxNewSubnetsWindow {
+		return false
+	}
+	var learned int
+	if version == 4 {
+		s.subnetsMu.RLock()
+		learned = s.learnedV4
+		s.subnetsMu.RUnlock()
+	} else {
+		s.subnetsV6Mu.RLock()
+		learned = s.learnedV6
+		s.subnetsV6Mu.RUnlock()
+	}
+	return learned+pending < maxLearnedSubnets
+}
+
 // ingestObserved processes passively-observed ARP traffic (IP->MAC) to:
 //   - add newly-appeared hosts to the host list, and
 //   - discover new /24 subnets not yet scanned, then actively sweep them.
@@ -1572,7 +1608,7 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 
 	// ARP carries no netmask, so assume the same prefix length as our own
 	// interface (falls back to /24) rather than blindly hardcoding /24.
-	prefixLen := netutil.InterfaceIPv4PrefixLen(s.iface)
+	prefixLen := ipv4PrefixLen(s.iface)
 
 	var newHosts []models.HostEntry
 	var newSubnets []*net.IPNet
@@ -1602,15 +1638,22 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 			continue
 		}
 
-		// Learn a new subnet if this IP falls outside every known subnet.
+		// Learn a new subnet if this IP falls outside every known subnet:
+		// only a private one, and within the bounds above. A sender left
+		// outside every subnet is not listed either.
 		if s.findSubnet(ip) == "" {
 			base := ip.Mask(net.CIDRMask(prefixLen, 32))
 			cidr := fmt.Sprintf("%s/%d", base.String(), prefixLen)
 			if !seenNewSubnet[cidr] {
-				if _, ipnet, err := net.ParseCIDR(cidr); err == nil {
-					seenNewSubnet[cidr] = true
-					newSubnets = append(newSubnets, ipnet)
+				if !ip.IsPrivate() || !s.mayLearnSubnet(4, len(newSubnets)) {
+					continue
 				}
+				_, ipnet, err := net.ParseCIDR(cidr)
+				if err != nil {
+					continue
+				}
+				seenNewSubnet[cidr] = true
+				newSubnets = append(newSubnets, ipnet)
 			}
 		}
 
@@ -1619,7 +1662,7 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 			baseline[ipStr] = []string{macStr}
 		}
 
-		if known[ipStr] {
+		if known[ipStr] || len(newHosts) >= maxNewHostsWindow {
 			continue
 		}
 		known[ipStr] = true
@@ -1639,6 +1682,7 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 	if len(newSubnets) > 0 {
 		s.subnetsMu.Lock()
 		s.subnets = append(s.subnets, newSubnets...)
+		s.learnedV4 += len(newSubnets)
 		s.subnetsMu.Unlock()
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new subnet via passive ARP: %s", sn)
@@ -1873,15 +1917,21 @@ func (s *Scanner) ingestObservedV6(observed map[string]string, baseline map[stri
 			continue
 		}
 
-		// Learn a new prefix if this IP falls outside every known subnet.
+		// Learn a new prefix if this IP falls outside every known subnet,
+		// within the bounds above; a sender left outside is not listed.
 		if s.findSubnet(ip) == "" {
 			base := ip.Mask(net.CIDRMask(prefixLen, 128))
 			cidr := fmt.Sprintf("%s/%d", base.String(), prefixLen)
 			if !seenNewSubnet[cidr] {
-				if _, ipnet, err := net.ParseCIDR(cidr); err == nil {
-					seenNewSubnet[cidr] = true
-					newSubnets = append(newSubnets, ipnet)
+				if !s.mayLearnSubnet(6, len(newSubnets)) {
+					continue
 				}
+				_, ipnet, err := net.ParseCIDR(cidr)
+				if err != nil {
+					continue
+				}
+				seenNewSubnet[cidr] = true
+				newSubnets = append(newSubnets, ipnet)
 			}
 		}
 
@@ -1889,7 +1939,7 @@ func (s *Scanner) ingestObservedV6(observed map[string]string, baseline map[stri
 			baseline[ipStr] = []string{macStr}
 		}
 
-		if known[ipStr] {
+		if known[ipStr] || len(newHosts) >= maxNewHostsWindow {
 			continue
 		}
 		known[ipStr] = true
@@ -1908,6 +1958,7 @@ func (s *Scanner) ingestObservedV6(observed map[string]string, baseline map[stri
 	if len(newSubnets) > 0 {
 		s.subnetsV6Mu.Lock()
 		s.subnetsV6 = append(s.subnetsV6, newSubnets...)
+		s.learnedV6 += len(newSubnets)
 		s.subnetsV6Mu.Unlock()
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new IPv6 subnet via passive NDP: %s", sn)

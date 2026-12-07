@@ -1,0 +1,78 @@
+package scanner
+
+import (
+	"net"
+	"testing"
+
+	"net-finder/internal/models"
+)
+
+func passiveScanner(t *testing.T, subnet *net.IPNet) *Scanner {
+	t.Helper()
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skip(err)
+	}
+	own := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x05}
+	local := subnet.IP.To4()
+	local = net.IPv4(local[0], local[1], local[2], 5).To4()
+	return NewScanner(lo, local, nil, nil, own, []*net.IPNet{subnet}, nil, models.IPModeIPv4, nil)
+}
+
+func senderMAC(i int) string {
+	return net.HardwareAddr{0x02, 0x10, 0, 0, byte(i >> 8), byte(i)}.String()
+}
+
+// Any device on the link can send ARP from any address. A burst of forged
+// senders used to make the scanner learn and sweep a subnet for each and list
+// every sender; now public senders outside the known subnets are ignored and
+// private ones are learned a few subnets at a time.
+func TestPassiveLearningIsBounded(t *testing.T) {
+	_, known, _ := net.ParseCIDR("192.0.2.0/24")
+	s := passiveScanner(t, known)
+	defer func(f func(*net.Interface) int) { ipv4PrefixLen = f }(ipv4PrefixLen)
+	ipv4PrefixLen = func(*net.Interface) int { return 24 }
+
+	observed := make(map[string]string)
+	for i := 0; i < 1000; i++ { // public senders, each in its own /24
+		observed[net.IPv4(198, 18, byte(i>>2), byte(i)).String()] = senderMAC(i)
+	}
+	for i := 0; i < 10; i++ { // private senders in ten /24s
+		observed[net.IPv4(10, 77, byte(i), 9).String()] = senderMAC(2000 + i)
+	}
+	s.ingestObserved(observed, map[string][]string{})
+
+	s.subnetsMu.RLock()
+	learned, total := s.learnedV4, len(s.subnets)
+	s.subnetsMu.RUnlock()
+	if learned != maxNewSubnetsWindow || total != 1+maxNewSubnetsWindow {
+		t.Fatalf("learned %d subnets (%d in all), want %d", learned, total, maxNewSubnetsWindow)
+	}
+	for _, h := range s.GetHosts() {
+		if ip := net.ParseIP(h.IP); !ip.IsPrivate() || s.findSubnet(ip) == "" {
+			t.Errorf("host %s listed outside the learned subnets", h.IP)
+		}
+	}
+	if n := len(s.GetHosts()); n != maxNewSubnetsWindow {
+		t.Errorf("%d hosts listed, want one per learned subnet (%d)", n, maxNewSubnetsWindow)
+	}
+}
+
+// Inside a known subnet, a watch window lists at most maxNewHostsWindow new
+// hosts; the rest are taken in later windows.
+func TestPassiveHostsPerWindowBounded(t *testing.T) {
+	known := &net.IPNet{IP: net.IPv4(10, 9, 0, 0).To4(), Mask: net.CIDRMask(16, 32)}
+	s := passiveScanner(t, known)
+	observed := make(map[string]string)
+	for i := 0; i < 600; i++ {
+		observed[net.IPv4(10, 9, byte(1+i/200), byte(1+i%200)).String()] = senderMAC(i)
+	}
+	s.ingestObserved(observed, map[string][]string{})
+	if n := len(s.GetHosts()); n != maxNewHostsWindow {
+		t.Fatalf("%d hosts listed in one window, want %d", n, maxNewHostsWindow)
+	}
+	s.ingestObserved(observed, map[string][]string{})
+	if n := len(s.GetHosts()); n != 2*maxNewHostsWindow {
+		t.Fatalf("%d hosts after two windows, want %d", n, 2*maxNewHostsWindow)
+	}
+}
