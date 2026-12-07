@@ -2581,6 +2581,8 @@ func (s *Scanner) reverifyIPv4() {
 		s.state.Conflicts = keptConflicts
 	}
 
+	s.adoptReprobedMACs(currentMACs, vendors)
+
 	// Clean up ARP spoof alerts. Drop an alert when any of:
 	//   - its IP's conflict has resolved,
 	//   - the host was removed for being unresponsive, or
@@ -2647,21 +2649,82 @@ func resolvedMailKey(e models.ConflictResolvedEntry) string {
 	return e.IP + "|" + strings.Join(prev, ",") + ">" + strings.ToLower(e.CurrentMAC)
 }
 
+// arpBaseline returns the IPv4 address-to-MAC table the ARP watch checks
+// replies against: each host's MAC (every MAC of a bond) and every MAC of an
+// open conflict. It is built anew for each watch window from the current
+// state, so once the re-check has adopted a device's new MAC for an address
+// (adoptReprobedMACs), that MAC is no longer reported as a change.
+func (s *Scanner) arpBaseline() map[string][]string {
+	baseline := make(map[string][]string)
+	add := func(ip, mac string) {
+		mac = strings.ToLower(mac)
+		if mac == "" || slices.Contains(baseline[ip], mac) {
+			return
+		}
+		baseline[ip] = append(baseline[ip], mac)
+	}
+	s.state.Mu.RLock()
+	defer s.state.Mu.RUnlock()
+	for _, h := range s.state.Hosts {
+		if h.IPVersion != 4 {
+			continue
+		}
+		add(h.IP, h.MAC)
+		for _, m := range h.BondMACs {
+			add(h.IP, m)
+		}
+	}
+	for _, c := range s.state.Conflicts {
+		for _, m := range c.MACs {
+			add(c.IP, m)
+		}
+	}
+	return baseline
+}
+
+// adoptReprobedMACs records a host's new MAC when the re-check found exactly
+// one MAC answering for its address and it is not the one listed, as when
+// DHCP hands the address to another device or a device moves from one NIC to
+// another. The ARP watch reports such a change once; without this the listed
+// MAC never changed, the watch reported it again after every re-check and the
+// conflict it opened was resolved and reopened every 30 seconds. Gateways
+// keep their listed MAC, so a spoofed gateway goes on being reported.
+// The caller holds s.state.Mu.
+func (s *Scanner) adoptReprobedMACs(currentMACs map[string]map[string]bool, vendors map[string]string) {
+	for i := range s.state.Hosts {
+		h := &s.state.Hosts[i]
+		if h.IPVersion != 4 || h.MAC == "" || s.isSelf(h.IP) {
+			continue
+		}
+		set := currentMACs[h.IP]
+		if len(set) != 1 {
+			continue
+		}
+		var mac string
+		for m := range set {
+			mac = m
+		}
+		if strings.EqualFold(h.MAC, mac) || slices.ContainsFunc(h.BondMACs, func(b string) bool { return strings.EqualFold(b, mac) }) {
+			continue
+		}
+		if ip := net.ParseIP(h.IP); ip != nil && netutil.IsGateway(ip) {
+			continue
+		}
+		logx.Infof("%s now answers from %s (was %s)", h.IP, mac, h.MAC)
+		h.MAC = mac
+		h.Vendor = vendors[mac]
+		if h.Vendor == "" {
+			h.Vendor = s.lookupVendor(mac)
+		}
+		h.IsBond, h.BondMACs, h.BondVendors = false, nil, nil
+	}
+}
+
 // backgroundARPMonitor continuously monitors ARP traffic for spoofing
 func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 	if s.arpResult == nil {
 		return
 	}
-
-	// Build baseline IP->MAC mapping (all known IPs, using all observed MACs)
-	baseline := make(map[string][]string)
-	s.arpResult.Mu.Lock()
-	for ip, macs := range s.arpResult.Entries {
-		for _, m := range macs {
-			baseline[ip] = append(baseline[ip], m.String())
-		}
-	}
-	s.arpResult.Mu.Unlock()
 
 	// Find gateway IP (routing table first, then DHCP)
 	gatewayIP := netutil.GetDefaultGateway()
@@ -2690,6 +2753,7 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 		default:
 		}
 
+		baseline := s.arpBaseline()
 		alerts, observed, err := protocol.MonitorARP(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "ARP monitor", err) {
