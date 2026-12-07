@@ -372,12 +372,20 @@ func alertViews(cfgs []models.AlertConfig) []alertView {
 }
 
 // maxBodyBytes caps a request body. The largest legitimate one is an alert
-// rule, a few hundred bytes.
-const maxBodyBytes = 64 << 10
+// rule, a few hundred bytes, except a settings import, which carries the
+// whole exported file (maxImportBytes).
+const (
+	maxBodyBytes   = 64 << 10
+	maxImportBytes = 2 << 20
+)
 
 func limitBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		limit := int64(maxBodyBytes)
+		if r.URL.Path == "/api/import/settings" {
+			limit = maxImportBytes
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		next.ServeHTTP(w, r)
 	})
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -110,5 +111,24 @@ func TestImportSkipsMissingInterface(t *testing.T) {
 	}
 	if got := st.Get().Interface; got != "eth0" {
 		t.Errorf("interface after import = %q, want eth0 kept", got)
+	}
+}
+
+// A settings file bigger than the usual body limit still gets in.
+func TestImportBodyLimit(t *testing.T) {
+	var big strings.Builder
+	big.WriteString(`{"password":"x","accountPassword":"y","file":"`)
+	big.WriteString(strings.Repeat("A", 200<<10))
+	big.WriteString(`"}`)
+	for path, want := range map[string]bool{"/api/import/settings": true, "/api/alerts": false} {
+		var got bool
+		h := limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var v map[string]any
+			got = json.NewDecoder(r.Body).Decode(&v) == nil
+		}))
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", path, strings.NewReader(big.String())))
+		if got != want {
+			t.Errorf("%s: a 200 KB body read = %v, want %v", path, got, want)
+		}
 	}
 }
