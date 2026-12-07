@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -546,6 +547,7 @@ func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) string {
 	if len(openPorts) == 0 {
 		return ""
 	}
+	openPorts = probeablePorts(openPorts)
 	hs := &hostServices{probed: make(map[int]bool)}
 	sort.Ints(openPorts)
 	for _, p := range openPorts {
@@ -574,10 +576,35 @@ func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) string {
 	return hs.note()
 }
 
+// maxProbedPorts bounds the open ports of one host that are probed. A port
+// that accepts and then says nothing costs some 3.5 s, and a device that
+// answers every SYN (a SYN proxy, a tarpit) shows all 65535 open: probing them
+// one by one held up the service scan of every other host for days.
+const maxProbedPorts = 256
+
+// probeablePorts returns openPorts, or when there are more than
+// maxProbedPorts of them, only those in topPorts.
+func probeablePorts(openPorts []int) []int {
+	if len(openPorts) <= maxProbedPorts {
+		return openPorts
+	}
+	var out []int
+	for _, p := range openPorts {
+		if slices.Contains(topPorts, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // scanAndProbe scans the given ports on ip and classifies each newly-open port as
 // HTTP, HTTPS, or a database service, merging the results into hs.
 func scanAndProbe(ip string, ports []int, hs *hostServices, sem chan struct{}, stopCh <-chan struct{}) {
-	for _, p := range scanPorts(ip, ports, sem, stopCh) {
+	open := scanPorts(ip, ports, sem, stopCh)
+	if len(hs.probed)+len(open) > maxProbedPorts {
+		open = probeablePorts(open)
+	}
+	for _, p := range open {
 		select {
 		case <-stopCh:
 			return
