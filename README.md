@@ -28,10 +28,11 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
-- **Settings screen** - Settings in the header menu opens tabs for the General options (the command-line values below), logs, email alerts, HTTPS, your own account, the users and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs. Each role sees only the tabs it may use
+- **Settings screen** - Settings in the header menu opens tabs for the General options (the command-line values below), logs, email alerts, HTTPS, your own account, the users, the settings backup, updates and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs. Each role sees only the tabs it may use
 - **HTTPS** - The web UI is served over HTTPS by default with a self-signed certificate made on first start; `http://` on the same port redirects to it. The certificate can be renewed or replaced with your own from the settings screen without a restart
 - **Login** - The web UI and API need a login. Several users, each an admin, operator or viewer (see [Users and roles](#users-and-roles)); on first start a random initial password is written to a file only root can read, and the first login with it sets up the first administrator. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
 - **One database** - Users, settings, email alert rules and the HTTPS certificate are kept in one SQLite file, the secrets in it encrypted with a key file of its own (see [Stored data](#stored-data)). The settings and the alert rules can be exported to a password-protected file and imported on another machine
+- **Updates** - The Update tab checks GitHub for a newer release on a timer and shows its release notes; where Net Finder runs as the systemd service registered with `-install`, it installs a signed release and restarts the service (see [Update](#update))
 - **Export and compare** - Export / Compare in the header menu opens a page of its own, from the dashboard or the settings screen. Export JSON saves every list (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; for CSV you pick one list, whatever tab is open, and hosts and IP conflicts follow the dashboard's IPv4/IPv6 view, subnet checkboxes and search. Drag a JSON export onto the compare box (or click it to choose the file) and the page lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
 ## Requirements
@@ -55,7 +56,7 @@ make build
 Other targets:
 
 ```bash
-make clean       # Remove the binary
+make clean       # Remove the binary and the release files
 make deps        # Download and tidy Go modules
 make update      # Upgrade Go modules to their latest versions
 make fmt         # Format source code
@@ -68,6 +69,14 @@ make vet         # Run go vet
 make install    # Install to /usr/local/bin
 make uninstall  # Remove from /usr/local/bin
 ```
+
+### Run as a systemd service
+
+```bash
+sudo ./net-finder -install [flags]
+```
+
+`-install` puts the executable at `/usr/local/bin/net-finder` (another absolute path with `-bin`), writes the systemd unit `/lib/systemd/system/net-finder.service`, enables it and starts it. It takes the latest release from GitHub when its signature and checksum check out, and the running executable otherwise. The other flags given beside `-install` go into the unit, for example `sudo ./net-finder -install -i eth0`. The service runs as root with `HOME=/root`, so it keeps its database in `/root/.config/net-finder`. Running `-install` again replaces the executable and the unit and restarts the service; an install that would leave a service registered at another executable behind is refused. Only this service can install updates from the [Update](#update) tab.
 
 ## Docker
 
@@ -117,8 +126,10 @@ sudo ./net-finder [options]
 | `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned |
 | `-https` | `true` | Serve the web UI over HTTPS; `-https=false` serves plain HTTP |
 | `-reset-password` | | Write a new initial password file to set up an administrator (the other users are kept) and exit |
+| `-install` | | Install Net Finder as the systemd service and start it; the other flags given go into the unit (see [Run as a systemd service](#run-as-a-systemd-service)) |
+| `-bin` | `/usr/local/bin/net-finder` | With `-install`, where the executable goes |
 
-The same values (all but `-reset-password`) can be changed in the web UI's settings (`-https` in the HTTPS tab), which saves them in the database (see [Stored data](#stored-data)). A flag given on the command line wins over the stored value, and the settings screen shows that value as locked. Values saved from the settings screen take effect on the next restart, which the settings screen can do in place.
+The same values (all but `-reset-password`, `-install` and `-bin`) can be changed in the web UI's settings (`-https` in the HTTPS tab), which saves them in the database (see [Stored data](#stored-data)). A flag given on the command line wins over the stored value, and the settings screen shows that value as locked. Values saved from the settings screen take effect on the next restart, which the settings screen can do in place.
 
 ### Examples
 
@@ -163,7 +174,7 @@ Net Finder keeps up to 100 users, each with one role:
 
 | Role | May |
 |------|-----|
-| Admin | Everything, including the settings, logs, HTTPS, restarting, the users and the [settings export and import](#settings-export-and-import) |
+| Admin | Everything, including the settings, logs, HTTPS, restarting, the users, the [settings export and import](#settings-export-and-import) and the [updates](#update) |
 | Operator | What a viewer may, and also start and stop scans, switch the IP mode the scan runs in, and manage the email alert rules |
 | Viewer | Read the scan results only. Switching the dashboard between IPv4 and IPv6 changes only the view in that user's own browser |
 
@@ -227,11 +238,36 @@ After the move these files are no longer read and can be removed by hand (`tls/k
 
 ### Settings export and import
 
-In the Backup tab of the settings screen, admins can export the settings and the email alert rules, SMTP passwords included, as a file encrypted with a password they choose (saved as `net-finder-settings-<date>-<time>.nfsettings`), and import that file on another machine by choosing it or dropping it on the tab. After an import the tab lists the settings it changed and the ones it skipped, and offers a restart when a changed setting needs one. The file is encrypted with scrypt (N=2^15, r=8, p=1) and AES-256-GCM in the format of [tunnel-manager](https://github.com/jollaman999/tunnel-manager), and starts with `nfpwenc:v1:`. Both export and import ask for the account password again.
+In the Backup tab of the settings screen, admins can export the settings and the email alert rules, SMTP passwords included, as a file encrypted with a password they choose, at least 8 characters (saved as `net-finder-settings-<date>-<time>.nfsettings`), and import that file on another machine by choosing it or dropping it on the tab. After an import the tab lists the settings it changed and the ones it skipped, and offers a restart when a changed setting needs one. The file is encrypted with scrypt (N=2^15, r=8, p=1) and AES-256-GCM in the format of [tunnel-manager](https://github.com/jollaman999/tunnel-manager), and starts with `nfpwenc:v1:`. Both export and import ask for the account password again.
 
 - Import replaces the email alert rules with those in the file and applies the settings, except those set on the command line and a network interface this machine does not have. Those are reported as skipped.
 - Users and the HTTPS certificate are not in the file.
 - See `/api/export/settings` and `/api/import/settings` under [API Endpoints](#api-endpoints).
+
+### Update
+
+The Update tab of the settings screen (admins only) shows the version running, the latest release of [jollaman999/net-finder](https://github.com/jollaman999/net-finder/releases) on GitHub, when that was last checked and whether the release is newer, up to date or not comparable, or that the check failed. A failed check is said as a failure, not as "up to date". Only tags of three numbers (`v5.0.1`, `5.0.1`) are compared; any other tag is shown as not comparable and is never installed.
+
+**Checking.** The check reads the latest release and the list of the 30 newest releases from the GitHub API, without credentials, with a 30-second limit; nothing is downloaded. It runs on a timer, not when the tab opens; Check now runs it at once. The tab holds the settings, saved in the database and applied as soon as they are saved:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| Check for a newer release | on | Turns the timer off or on |
+| Check every (hours) | 24 | 1 to 8760 |
+| Install a newer release without asking | off | See below |
+
+The time and the result of every check, Check now or the timer, failed or not, are kept in `update-check.last` in the config folder. After a restart the tab shows that result again (compared again with the version now running), and the interval is counted from that time, so a restart neither checks at once nor starts the interval over. Without the file the first check comes one interval after the start.
+
+**Release notes.** Under the versions the tab shows the notes of every release after the running one up to the latest, newest first with the newest open, or the notes of the running release where it is the latest. They are shown as text in English as the release was written: headings, lists, **bold** and `code` are drawn, nothing is read as HTML and addresses are not turned into links. Each release links to its page on GitHub. Drafts and prereleases are left out, and the notes of one release are cut after 32 KiB.
+
+**Docker.** In a container the tab checks and shows the notes but cannot install: update by pulling the new image and recreating the container.
+
+**Installing.** The Install button appears only where the last check found a newer release and this process is the main process of the systemd service registered with `-install` (as root, with its data in `/root/.config/net-finder`, from the executable the unit starts; a copy started by hand does not count). Elsewhere the tab says why. Install asks for your account password again. Net Finder then runs itself with `-install` and the arguments the unit starts it with, as a separate transient systemd unit, which downloads the release binary for this machine (`net-finder-linux-amd64` or `net-finder-linux-arm64`), checks the ed25519 signature of `SHA256SUMS` (`SHA256SUMS.sig`) against the release key built into Net Finder, checks that the first line of `SHA256SUMS`, `# net-finder vX.Y.Z`, names the release tag, checks the binary's SHA-256, stops the service, puts the binary in place and starts the service again. The restart ends every session; the page waits up to 3 minutes and then asks you to log in, after which the tab says whether the version changed. An update installs a release or nothing: where the release cannot be used, nothing is stopped or replaced. A development build (`-tags dev`) skips the signature check and the tab says so beside the version.
+
+- Only one install runs at a time: it holds `install.lock` in the config folder, and a second press, the timer or a `-install` typed at a terminal is refused while it is held.
+- An install started from the tab that fails writes why into `update-install.problem` in the config folder, and the tab shows it until the next install starts, also after a restart. The install's own report is in the system journal.
+
+**Install without asking.** Off by default. When on, a newer release that the timer finds is installed and the service restarted without anyone pressing Install, whenever the release comes out. Turning it on asks for your account password. It acts only on a check the timer has just made and only where the Install button would appear. A [settings file](#settings-export-and-import) exported with it on turns it on where the file is imported.
 
 ## How It Works
 
@@ -280,7 +316,7 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/mode` | GET/PUT | Current IP version mode; PUT `{mode}` switches it and restarts the scan |
 | `/api/version` | GET | The running version: `{version}` |
 | `/api/interfaces` | GET | Available network interfaces |
-| `/api/settings` | GET/PUT | Saved settings, the values running now, the fields locked by command-line flags and the saved values waiting for a restart; PUT changes only the fields it sends, and turning `https.enabled` off also needs `currentPassword` (a wrong one is 403 with `code: "bad_credentials"`) |
+| `/api/settings` | GET/PUT | Saved settings, the values running now, the fields locked by command-line flags and the saved values waiting for a restart; PUT changes only the fields it sends, and turning `https.enabled` off or `update.autoInstall` on also needs `currentPassword` (a wrong one is 403 with `code: "bad_credentials"`) |
 | `/api/restart` | GET/POST | POST restarts Net Finder in place (same binary, arguments and environment) so saved settings take effect |
 | `/api/logs` | GET | The last log lines kept in memory: `?lines=N` (default 200, at most 2000) returns `{lines: [{time, level, message}], max, file: {enabled, path, size}}` |
 | `/api/logs/download` | GET | The current log file as a `text/plain` attachment, or the lines kept in memory when no file is written |
@@ -295,8 +331,17 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/users` | DELETE | Delete a user with `{current, username}` |
 | `/api/export/settings` | POST | Export the settings and the email alert rules with `{password, accountPassword}`; returns `{kind, file, exportedAt, alerts}`, `file` being the encrypted text |
 | `/api/import/settings` | POST | Import a file with `{password, file, accountPassword}`; returns `{status, changes, skipped, alerts, restartRequired, exportedAt, exportedBy}` |
+| `/api/update` | GET | What the last check found: `{version, devBuild, latest, newer, comparable, checkedAt, problem, notes: [{tag, publishedAt, body, url}], installable, installProblem, installRunning}`; `checkedAt` is null before the first check |
+| `/api/update/check` | POST | Check now; returns the same as `GET /api/update`, or 502 with `code: "check_failed"` and the reason |
+| `/api/update/install` | POST | Install the newer release with `{accountPassword}`; returns the same as `GET /api/update` once the install has started (it ends by restarting the service) |
 
 `/api/users` is for admins only; `current` is the admin's own password. It answers 400 for a bad value, 403 with `code: "bad_credentials"` for a wrong current password, 404 for a user that does not exist, and 409 for a name already taken or a change that would leave no admin. In the export and import, `password` is the file's password and `accountPassword` is your own account password.
+
+`/api/update/install` answers 409 with `code` `not_installable` (not the registered service), `nothing_newer` (the last check found no newer release) or `install_running`, 400 with `code: "reauth_required"` without `accountPassword`, 403 with `code: "bad_credentials"` for a wrong one, 429 after too many wrong ones, and 500 with `code: "install_failed"` when the install could not be started.
+
+## Releasing
+
+For maintainers: tag the commit `vX.Y.Z` and run `make release` in a clean working tree. It builds `net-finder-linux-amd64` and `net-finder-linux-arm64` with CGO off and `-X main.version=vX.Y.Z`, writes `SHA256SUMS` with `# net-finder vX.Y.Z` as its first line and signs it into `SHA256SUMS.sig` with `tools/releasesign`, using the ed25519 private key (PKCS#8 PEM) named by `RELEASE_SIGNING_KEY`. A key other than the one Net Finder checks against is refused, and so is a development build (`-tags dev`, also through `GOFLAGS`). Upload the four files to the GitHub release of that tag; updates take nothing else.
 
 ## License
 

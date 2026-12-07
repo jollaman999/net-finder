@@ -955,6 +955,16 @@ tr.subnet-header:hover { background: var(--control-hover); }
 .cert-pem { margin: 6px 0 4px; font-size: 13px; }
 .cert-pem summary { cursor: pointer; margin-bottom: 6px; color: var(--accent); }
 .cert-pem .cmd { max-height: 260px; overflow: auto; }
+.release-notes { max-height: 420px; overflow-y: auto; border: 1px solid var(--border-soft); border-radius: var(--radius-control); background: var(--bg-raised); padding: 4px 12px; }
+.release-note { border-bottom: 1px solid var(--border-soft); padding: 6px 0; font-size: 13px; }
+.release-note:last-child { border-bottom: 0; }
+.release-note summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.release-note .release-note-day { font-weight: 400; color: var(--text-dim); margin-left: 8px; }
+.release-note-body { margin: 6px 0 4px; word-break: break-word; }
+.release-note-body h4, .release-note-body h5 { font-size: 13px; margin: 8px 0 4px; }
+.release-note-body ul { margin: 2px 0 6px 20px; }
+.release-note-body p { margin: 0 0 6px; }
+.release-note-body code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--bg-sunken); border-radius: 4px; padding: 0 3px; }
 .pem-input { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; min-height: 120px; resize: vertical; white-space: pre; }
 .pem-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
 .pem-row .field-hint { margin-top: 0; }
@@ -1657,6 +1667,54 @@ tr.subnet-header:hover { background: var(--control-hover); }
       </div>
     </div>
 
+    <!-- Update -->
+    <div class="settings-panel" id="settings-update">
+      <div class="settings-section">
+        <h3 data-i18n="upd_title">Version</h3>
+        <p data-i18n="upd_desc"></p>
+        <div style="overflow-x:auto"><table class="cert-table"><tbody id="updRows"></tbody></table></div>
+        <div id="updState"></div>
+        <div class="settings-actions" style="margin-top:8px"><button class="btn" type="button" id="btnUpdCheck" onclick="checkUpdateNow()" data-i18n="upd_check_btn">Check now</button></div>
+        <div id="updCheckMsg"></div>
+      </div>
+      <div class="settings-section" id="updNotesBox" style="display:none">
+        <h3 data-i18n="upd_notes_title">Release notes</h3>
+        <div class="release-notes" id="updNotes"></div>
+      </div>
+      <div class="settings-section">
+        <h3 data-i18n="upd_install_title">Install</h3>
+        <div id="updInstallWhy"></div>
+        <form id="updInstallForm" style="max-width:420px;display:none" novalidate onsubmit="event.preventDefault(); installUpdate()">
+          <p id="updInstallDesc"></p>
+          <div class="form-group"><label class="form-label" for="updInstallCur" data-i18n="auth_current_pass">Current password</label><input class="form-input" id="updInstallCur" type="password" autocomplete="current-password"><div class="field-hint" data-i18n="upd_install_pass_hint"></div></div>
+          <div class="settings-actions"><button class="btn btn-warning" type="submit" id="btnUpdInstall" data-i18n="upd_install_btn">Install the update</button></div>
+        </form>
+        <div id="updInstallMsg"></div>
+      </div>
+      <div class="settings-section">
+        <h3 data-i18n="upd_set_title">Update settings</h3>
+        <form id="updateForm" style="max-width:420px" novalidate onsubmit="event.preventDefault(); saveUpdateSettings()">
+          <div class="form-group">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="set-update-checkEnabled"> <span data-i18n="set_update_checkEnabled">Check for a newer release</span></label>
+            <div class="field-hint" data-i18n="upd_check_enabled_hint"></div>
+          </div>
+          <div class="form-group"><label class="form-label" for="set-update-checkIntervalHours" data-i18n="set_update_checkIntervalHours">Check every (hours)</label><input class="form-input" id="set-update-checkIntervalHours" inputmode="numeric"><div class="field-hint" data-i18n="upd_interval_hint"></div></div>
+          <div class="form-group">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="set-update-autoInstall" onchange="onAutoInstallToggle()"> <span data-i18n="set_update_autoInstall">Install a newer release without asking</span></label>
+            <div class="field-hint" data-i18n="upd_auto_hint"></div>
+          </div>
+          <div class="form-group" id="updAutoPass" style="display:none">
+            <div class="alert-msg alert-msg-warn" data-i18n="upd_auto_warn"></div>
+            <label class="form-label" for="updAutoCur" data-i18n="auth_current_pass" style="margin-top:8px">Current password</label>
+            <input class="form-input" id="updAutoCur" type="password" autocomplete="current-password">
+            <div class="field-hint" data-i18n="backup_cur_hint"></div>
+          </div>
+          <div class="settings-actions"><button class="btn btn-primary" type="submit" id="btnUpdateSave" data-i18n="btn_save">Save</button></div>
+          <div id="updateMsg"></div>
+        </form>
+      </div>
+    </div>
+
     <!-- Service -->
     <div class="settings-panel" id="settings-service">
       <div class="settings-section">
@@ -1951,7 +2009,7 @@ const i18n = {
     users_relogin: 'Your account was changed. Log in again.',
     set_tab_backup: 'Backup',
     backup_export_title: 'Export settings',
-    backup_export_desc: 'Saves the values of the General, Logs and HTTPS tabs and every email alert rule in one file. Users and the HTTPS certificate are not in it.',
+    backup_export_desc: 'Saves the values of the General, Logs, HTTPS and Update tabs and every email alert rule in one file. Users and the HTTPS certificate are not in it.',
     backup_export_warn: 'The file holds the SMTP passwords of the alert rules in readable form inside. Only the file password protects them, so keep the file somewhere safe and the password apart from it.',
     backup_file_pass: 'File password',
     backup_file_pass_hint: 'Encrypts the file. It is stored nowhere, so a file whose password is forgotten cannot be opened by anyone, Net Finder included.',
@@ -1985,6 +2043,51 @@ const i18n = {
     backup_skip_locked: 'Set on the command line',
     backup_skip_iface: 'This machine has no such interface',
     backup_restart_needed: 'Some imported values take effect only after a restart.',
+    set_tab_update: 'Update',
+    upd_title: 'Version',
+    upd_desc: 'The version running here and the latest release on GitHub. The check runs on the timer set below, not when this tab opens; Check now asks GitHub at once.',
+    upd_col_running: 'Running',
+    upd_col_latest: 'Latest release',
+    upd_col_checked: 'Last checked',
+    upd_dev_build: 'development build, signatures not checked',
+    upd_not_read: 'not read yet',
+    upd_never_checked: 'never',
+    upd_check_btn: 'Check now',
+    upd_checking: 'Checking...',
+    upd_checked: 'Checked.',
+    upd_check_failed: 'The last check failed: {0}. This does not mean Net Finder is up to date.',
+    upd_not_checked: 'No check has been made yet.',
+    upd_not_comparable: 'The latest release is {0}, which cannot be compared with the running version, so it is not offered for install.',
+    upd_newer: '{0} is newer than the version running here.',
+    upd_current: 'Net Finder is up to date.',
+    upd_install_running: 'An install is running. The service restarts at the end of it.',
+    upd_install_problem: 'The last install did not go through: {0}',
+    upd_notes_title: 'Release notes',
+    upd_notes_github: 'View on GitHub',
+    upd_install_title: 'Install',
+    upd_install_desc: '{0} is downloaded from GitHub, its signature and checksum are checked, and it replaces the program this service runs. The service then restarts, which ends every session.',
+    upd_install_pass_hint: 'Your own account password. It is asked again because the program is replaced and the service restarts.',
+    upd_install_btn: 'Install the update',
+    upd_install_confirm: 'Install {0} now? Net Finder restarts at the end of it and every session ends.',
+    upd_not_installable: 'An update cannot be installed from here: Net Finder is not running as the systemd service registered with -install (for example it runs in Docker or was started by hand). In Docker, pull the new image and recreate the container.',
+    upd_nothing_newer: 'There is nothing to install: the last check found no newer release.',
+    upd_err_running: 'An install is already running.',
+    upd_err_failed: 'The install could not be started: {0}',
+    upd_install_started: 'The install has started. The release is downloaded and checked, then the service restarts. This page waits up to 3 minutes for it.',
+    upd_restarted_login: 'Net Finder restarted after the update. Log in again; the Update tab shows the version it runs now.',
+    upd_installed: 'The install went through: {0} is running.',
+    upd_not_installed: 'The install did not go through: {0} is still running.',
+    upd_wait_timeout: 'Net Finder did not restart within 3 minutes. Open this tab again later: it shows why if the install failed. The install report is in the system journal.',
+    upd_set_title: 'Update settings',
+    set_update_checkEnabled: 'Check for a newer release',
+    upd_check_enabled_hint: 'Reads the latest release and its release notes from GitHub, without credentials. Nothing is downloaded. The time and result of the last check are kept in the config folder, so a restart shows them again and does not check before the interval is over.',
+    set_update_checkIntervalHours: 'Check every (hours)',
+    upd_interval_hint: '1 to 8760. Counted from the last check, across restarts too. Saved values apply at once.',
+    upd_interval_range: 'enter a whole number from 1 to 8760',
+    set_update_autoInstall: 'Install a newer release without asking',
+    upd_auto_hint: 'Off by default. When on, a newer release the timer finds is installed and the service restarted without anyone pressing a button. Only where Net Finder runs as the registered systemd service.',
+    upd_auto_warn: 'Net Finder then restarts on its own whenever a newer release comes out, which ends every session and interrupts the scan. Turning this on needs your current password.',
+    backup_file_pass_short: 'The file password must be at least 8 characters.',
     set_https_enabled: 'Serve the web UI over HTTPS',
     https_title: 'HTTPS',
     https_enabled_hint: 'Takes effect after a restart. Plain http:// requests to the same port are redirected to https://.',
@@ -2115,7 +2218,7 @@ const i18n = {
     set_docker_compose: 'With docker compose:',
     set_forgot_after: 'Then start Net Finder again, leave the username empty and log in with the password from the new initial-password file in the config folder.',
     set_file_title: 'Where settings are kept',
-    set_file_desc: 'Users, the values of the General, Logs and HTTPS tabs, the alert rules and the certificate are kept in one database, its secrets sealed with the key in keys/net-finder.key beside it:',
+    set_file_desc: 'Users, the values of the General, Logs, HTTPS and Update tabs, the alert rules and the certificate are kept in one database, its secrets sealed with the key in keys/net-finder.key beside it:',
     set_file_flags: 'A flag given on the command line wins over the saved value, and the settings show that value as locked.',
     alert_subnets: 'Subnets to monitor',
     alert_subnets_all: 'All subnets',
@@ -2358,7 +2461,7 @@ const i18n = {
     users_relogin: '계정이 바뀌었습니다. 다시 로그인하세요.',
     set_tab_backup: '백업',
     backup_export_title: '설정 내보내기',
-    backup_export_desc: '일반·로그·HTTPS 탭의 값과 메일 알림 규칙 전부를 파일 하나로 저장합니다. 사용자와 HTTPS 인증서는 들어가지 않습니다.',
+    backup_export_desc: '일반·로그·HTTPS·업데이트 탭의 값과 메일 알림 규칙 전부를 파일 하나로 저장합니다. 사용자와 HTTPS 인증서는 들어가지 않습니다.',
     backup_export_warn: '파일 안에는 알림 규칙의 SMTP 비밀번호가 읽을 수 있는 형태로 들어 있습니다. 이를 지키는 것은 파일 비밀번호뿐이니, 파일은 안전한 곳에 두고 비밀번호는 따로 보관하세요.',
     backup_file_pass: '파일 비밀번호',
     backup_file_pass_hint: '파일을 암호화합니다. 어디에도 저장되지 않으므로, 비밀번호를 잊으면 Net Finder 를 포함해 누구도 그 파일을 열 수 없습니다.',
@@ -2392,6 +2495,51 @@ const i18n = {
     backup_skip_locked: '명령줄로 준 값',
     backup_skip_iface: '이 장비에 없는 인터페이스',
     backup_restart_needed: '가져온 값 중 일부는 재시작해야 반영됩니다.',
+    set_tab_update: '업데이트',
+    upd_title: '버전',
+    upd_desc: '여기서 도는 버전과 GitHub 의 최신 릴리즈입니다. 확인은 이 탭을 열 때가 아니라 아래에서 정한 주기로 돌고, 지금 확인을 누르면 바로 GitHub 에 묻습니다.',
+    upd_col_running: '실행 중',
+    upd_col_latest: '최신 릴리즈',
+    upd_col_checked: '마지막 확인',
+    upd_dev_build: '개발용 빌드, 서명 확인 안 함',
+    upd_not_read: '아직 읽지 않음',
+    upd_never_checked: '없음',
+    upd_check_btn: '지금 확인',
+    upd_checking: '확인하는 중...',
+    upd_checked: '확인했습니다.',
+    upd_check_failed: '마지막 확인이 실패했습니다: {0}. 최신이라는 뜻이 아닙니다.',
+    upd_not_checked: '아직 확인한 적이 없습니다.',
+    upd_not_comparable: '최신 릴리즈는 {0} 인데, 지금 버전과 비교할 수 없는 버전이라 설치를 권하지 않습니다.',
+    upd_newer: '{0} 이 여기서 도는 버전보다 새 것입니다.',
+    upd_current: '최신 버전입니다.',
+    upd_install_running: '설치가 진행 중입니다. 끝에 서비스가 재시작됩니다.',
+    upd_install_problem: '마지막 설치가 반영되지 않았습니다: {0}',
+    upd_notes_title: '변경 사항',
+    upd_notes_github: 'GitHub 에서 보기',
+    upd_install_title: '설치',
+    upd_install_desc: '{0} 을 GitHub 에서 내려받아 서명과 체크섬을 확인한 뒤, 이 서비스가 실행하는 프로그램 자리에 놓습니다. 그다음 서비스가 재시작되고 모든 세션이 끝납니다.',
+    upd_install_pass_hint: '내 계정 비밀번호입니다. 프로그램을 바꾸고 서비스를 재시작하므로 다시 묻습니다.',
+    upd_install_btn: '업데이트 설치',
+    upd_install_confirm: '{0} 을 지금 설치할까요? 끝에 Net Finder 가 재시작되고 모든 세션이 끝납니다.',
+    upd_not_installable: '여기서는 업데이트를 설치할 수 없습니다. Net Finder 가 -install 로 등록한 systemd 서비스로 돌고 있지 않습니다(예: Docker 나 직접 띄운 경우). Docker 라면 새 이미지를 받아 컨테이너를 다시 만드세요.',
+    upd_nothing_newer: '설치할 것이 없습니다. 마지막 확인에서 새 릴리즈를 찾지 못했습니다.',
+    upd_err_running: '이미 설치가 진행 중입니다.',
+    upd_err_failed: '설치를 시작하지 못했습니다: {0}',
+    upd_install_started: '설치를 시작했습니다. 릴리즈를 내려받아 확인한 뒤 서비스가 재시작됩니다. 이 페이지는 최대 3분 기다립니다.',
+    upd_restarted_login: '업데이트 뒤 Net Finder 가 재시작됐습니다. 다시 로그인하면 업데이트 탭에 지금 도는 버전이 보입니다.',
+    upd_installed: '설치가 반영됐습니다: {0} 이 돌고 있습니다.',
+    upd_not_installed: '설치가 반영되지 않았습니다: 아직 {0} 이 돌고 있습니다.',
+    upd_wait_timeout: 'Net Finder 가 3분 안에 재시작되지 않았습니다. 나중에 이 탭을 다시 여세요. 설치가 실패했으면 이유가 보입니다. 설치 보고는 시스템 저널에 있습니다.',
+    upd_set_title: '업데이트 설정',
+    set_update_checkEnabled: '새 릴리즈 확인',
+    upd_check_enabled_hint: 'GitHub 에서 최신 릴리즈와 변경 사항을 자격증명 없이 읽습니다. 아무것도 내려받지 않습니다. 마지막 확인 시각과 결과는 설정 폴더에 남아, 재시작해도 다시 보이고 주기가 지나기 전에는 다시 확인하지 않습니다.',
+    set_update_checkIntervalHours: '확인 주기(시간)',
+    upd_interval_hint: '1~8760. 마지막 확인부터 세며 재시작해도 이어집니다. 저장하면 바로 반영됩니다.',
+    upd_interval_range: '1에서 8760 사이의 정수를 입력하세요',
+    set_update_autoInstall: '묻지 않고 새 릴리즈 설치',
+    upd_auto_hint: '기본은 꺼짐입니다. 켜면 주기 확인이 찾은 새 릴리즈를 누가 누르지 않아도 설치하고 서비스를 재시작합니다. Net Finder 가 등록된 systemd 서비스로 돌 때만 동작합니다.',
+    upd_auto_warn: '그러면 새 릴리즈가 나올 때마다 Net Finder 가 스스로 재시작하고, 그때 모든 세션이 끝나고 스캔이 끊깁니다. 켜려면 현재 비밀번호가 필요합니다.',
+    backup_file_pass_short: '파일 비밀번호는 8자 이상이어야 합니다.',
     set_https_enabled: '웹 UI 를 HTTPS 로 제공',
     https_title: 'HTTPS',
     https_enabled_hint: '재시작하면 반영됩니다. 같은 포트로 온 평문 http:// 요청은 https:// 로 넘어갑니다.',
@@ -2522,7 +2670,7 @@ const i18n = {
     set_docker_compose: 'docker compose 로 실행했으면:',
     set_forgot_after: '그다음 Net Finder 를 다시 시작하고, 아이디는 비워 둔 채 설정 폴더에 새로 생긴 initial-password 파일의 비밀번호로 로그인합니다.',
     set_file_title: '설정이 저장되는 곳',
-    set_file_desc: '사용자, 일반·로그·HTTPS 탭의 값, 알림 규칙, 인증서는 데이터베이스 하나에 저장되고, 그 안의 비밀은 옆의 keys/net-finder.key 로 암호화됩니다:',
+    set_file_desc: '사용자, 일반·로그·HTTPS·업데이트 탭의 값, 알림 규칙, 인증서는 데이터베이스 하나에 저장되고, 그 안의 비밀은 옆의 keys/net-finder.key 로 암호화됩니다:',
     set_file_flags: '명령줄에 준 플래그가 저장된 값보다 우선하고, 설정에는 그 값이 잠금으로 표시됩니다.',
     alert_subnets: '감시 대역',
     alert_subnets_all: '전체 대역',
@@ -2765,7 +2913,7 @@ const i18n = {
     users_relogin: 'アカウントが変更されました。もう一度ログインしてください。',
     set_tab_backup: 'バックアップ',
     backup_export_title: '設定のエクスポート',
-    backup_export_desc: '一般・ログ・HTTPS タブの値とすべてのメールアラートルールを 1 つのファイルに保存します。ユーザーと HTTPS 証明書は含まれません。',
+    backup_export_desc: '一般・ログ・HTTPS・アップデート タブの値とすべてのメールアラートルールを 1 つのファイルに保存します。ユーザーと HTTPS 証明書は含まれません。',
     backup_export_warn: 'ファイルの中にはアラートルールの SMTP パスワードが読める形で入っています。それを守るのはファイルのパスワードだけなので、ファイルは安全な場所に置き、パスワードは別に保管してください。',
     backup_file_pass: 'ファイルのパスワード',
     backup_file_pass_hint: 'ファイルを暗号化します。どこにも保存されないため、パスワードを忘れると Net Finder を含め誰もそのファイルを開けません。',
@@ -2799,6 +2947,51 @@ const i18n = {
     backup_skip_locked: 'コマンドラインで指定された値',
     backup_skip_iface: 'このマシンにないインターフェース',
     backup_restart_needed: 'インポートした値の一部は再起動後に反映されます。',
+    set_tab_update: 'アップデート',
+    upd_title: 'バージョン',
+    upd_desc: 'ここで動いているバージョンと GitHub の最新リリースです。確認はこのタブを開いたときではなく下で設定した間隔で行われ、今すぐ確認を押すとすぐに GitHub に問い合わせます。',
+    upd_col_running: '実行中',
+    upd_col_latest: '最新リリース',
+    upd_col_checked: '最終確認',
+    upd_dev_build: '開発用ビルド、署名は確認しません',
+    upd_not_read: 'まだ読んでいません',
+    upd_never_checked: 'なし',
+    upd_check_btn: '今すぐ確認',
+    upd_checking: '確認しています...',
+    upd_checked: '確認しました。',
+    upd_check_failed: '最後の確認に失敗しました: {0}。最新であるという意味ではありません。',
+    upd_not_checked: 'まだ確認していません。',
+    upd_not_comparable: '最新リリースは {0} ですが、実行中のバージョンと比較できないため、インストールは勧めません。',
+    upd_newer: '{0} はここで動いているバージョンより新しいです。',
+    upd_current: '最新バージョンです。',
+    upd_install_running: 'インストール中です。最後にサービスが再起動します。',
+    upd_install_problem: '最後のインストールは反映されませんでした: {0}',
+    upd_notes_title: '変更内容',
+    upd_notes_github: 'GitHub で見る',
+    upd_install_title: 'インストール',
+    upd_install_desc: '{0} を GitHub からダウンロードし、署名とチェックサムを確認してから、このサービスが実行するプログラムと置き換えます。その後サービスが再起動し、すべてのセッションが終了します。',
+    upd_install_pass_hint: '自分のアカウントのパスワードです。プログラムを置き換えてサービスを再起動するため、改めて求めます。',
+    upd_install_btn: 'アップデートをインストール',
+    upd_install_confirm: '{0} を今すぐインストールしますか? 最後に Net Finder が再起動し、すべてのセッションが終了します。',
+    upd_not_installable: 'ここからはアップデートをインストールできません。Net Finder は -install で登録した systemd サービスとして動いていません(Docker や手動起動など)。Docker では新しいイメージを取得してコンテナを作り直してください。',
+    upd_nothing_newer: 'インストールするものはありません。最後の確認で新しいリリースは見つかりませんでした。',
+    upd_err_running: 'すでにインストール中です。',
+    upd_err_failed: 'インストールを開始できませんでした: {0}',
+    upd_install_started: 'インストールを開始しました。リリースをダウンロードして確認したあと、サービスが再起動します。このページは最大 3 分待ちます。',
+    upd_restarted_login: 'アップデート後に Net Finder が再起動しました。もう一度ログインすると、アップデートタブに現在のバージョンが表示されます。',
+    upd_installed: 'インストールが反映されました: {0} が動いています。',
+    upd_not_installed: 'インストールは反映されませんでした: {0} のままです。',
+    upd_wait_timeout: 'Net Finder は 3 分以内に再起動しませんでした。後でこのタブを開き直してください。インストールが失敗していれば理由が表示されます。インストールの記録はシステムジャーナルにあります。',
+    upd_set_title: 'アップデート設定',
+    set_update_checkEnabled: '新しいリリースを確認する',
+    upd_check_enabled_hint: 'GitHub から最新リリースと変更内容を認証情報なしで読みます。何もダウンロードしません。最後の確認の時刻と結果は設定フォルダーに残るため、再起動後も表示され、間隔が過ぎるまで再確認しません。',
+    set_update_checkIntervalHours: '確認間隔(時間)',
+    upd_interval_hint: '1~8760。最後の確認から数え、再起動しても引き継ぎます。保存するとすぐに反映されます。',
+    upd_interval_range: '1 から 8760 までの整数を入力してください',
+    set_update_autoInstall: '確認せずに新しいリリースをインストールする',
+    upd_auto_hint: '既定ではオフです。オンにすると、定期確認で見つかった新しいリリースを誰も押さなくてもインストールし、サービスを再起動します。Net Finder が登録済みの systemd サービスとして動いている場合のみです。',
+    upd_auto_warn: 'その場合、新しいリリースが出るたびに Net Finder が自動で再起動し、すべてのセッションが終了してスキャンが中断されます。オンにするには現在のパスワードが必要です。',
+    backup_file_pass_short: 'ファイルのパスワードは 8 文字以上にしてください。',
     set_https_enabled: 'Web UI を HTTPS で提供',
     https_title: 'HTTPS',
     https_enabled_hint: '再起動後に反映されます。同じポートへの平文 http:// リクエストは https:// にリダイレクトされます。',
@@ -2929,7 +3122,7 @@ const i18n = {
     set_docker_compose: 'docker compose の場合:',
     set_forgot_after: 'その後 Net Finder を再び起動し、ユーザー名は空欄のまま、設定フォルダーに新しく作られた initial-password ファイルのパスワードでログインします。',
     set_file_title: '設定の保存先',
-    set_file_desc: 'ユーザー、一般・ログ・HTTPS タブの値、アラートルール、証明書は 1 つのデータベースに保存され、その中の秘密は隣の keys/net-finder.key で暗号化されます:',
+    set_file_desc: 'ユーザー、一般・ログ・HTTPS・アップデート タブの値、アラートルール、証明書は 1 つのデータベースに保存され、その中の秘密は隣の keys/net-finder.key で暗号化されます:',
     set_file_flags: 'コマンドラインで指定したフラグが保存された値より優先され、設定ではその値がロック表示されます。',
     alert_subnets: '監視サブネット',
     alert_subnets_all: '全サブネット',
@@ -3172,7 +3365,7 @@ const i18n = {
     users_relogin: '你的账户已更改，请重新登录。',
     set_tab_backup: '备份',
     backup_export_title: '导出设置',
-    backup_export_desc: '将常规、日志、HTTPS 标签页的值和所有邮件告警规则保存到一个文件中。用户和 HTTPS 证书不包含在内。',
+    backup_export_desc: '将常规、日志、HTTPS、更新标签页的值和所有邮件告警规则保存到一个文件中。用户和 HTTPS 证书不包含在内。',
     backup_export_warn: '文件内以可读形式包含告警规则的 SMTP 密码。保护它们的只有文件密码，请将文件存放在安全的地方，并与密码分开保管。',
     backup_file_pass: '文件密码',
     backup_file_pass_hint: '用于加密文件。它不会保存在任何地方，忘记密码后包括 Net Finder 在内谁都无法打开该文件。',
@@ -3206,6 +3399,51 @@ const i18n = {
     backup_skip_locked: '通过命令行指定的值',
     backup_skip_iface: '本机没有此网络接口',
     backup_restart_needed: '部分导入的值需要重启后才会生效。',
+    set_tab_update: '更新',
+    upd_title: '版本',
+    upd_desc: '此处运行的版本和 GitHub 上的最新发布。检查按下方设置的间隔进行，而不是在打开此标签页时；点击立即检查会马上询问 GitHub。',
+    upd_col_running: '运行中',
+    upd_col_latest: '最新发布',
+    upd_col_checked: '上次检查',
+    upd_dev_build: '开发版构建，不检查签名',
+    upd_not_read: '尚未读取',
+    upd_never_checked: '从未',
+    upd_check_btn: '立即检查',
+    upd_checking: '正在检查...',
+    upd_checked: '已检查。',
+    upd_check_failed: '上次检查失败: {0}。这并不表示 Net Finder 已是最新。',
+    upd_not_checked: '尚未检查过。',
+    upd_not_comparable: '最新发布是 {0}，无法与运行中的版本比较，因此不提供安装。',
+    upd_newer: '{0} 比此处运行的版本更新。',
+    upd_current: 'Net Finder 已是最新版本。',
+    upd_install_running: '正在安装。安装结束时服务会重启。',
+    upd_install_problem: '上次安装未生效: {0}',
+    upd_notes_title: '更新说明',
+    upd_notes_github: '在 GitHub 上查看',
+    upd_install_title: '安装',
+    upd_install_desc: '从 GitHub 下载 {0}，检查其签名和校验和后，替换此服务运行的程序。随后服务重启，所有会话结束。',
+    upd_install_pass_hint: '你自己的账户密码。因为要替换程序并重启服务，所以需要再次输入。',
+    upd_install_btn: '安装更新',
+    upd_install_confirm: '现在安装 {0} 吗? 安装结束时 Net Finder 会重启，所有会话结束。',
+    upd_not_installable: '无法在此处安装更新: Net Finder 不是作为 -install 注册的 systemd 服务运行的(例如在 Docker 中运行或手动启动)。在 Docker 中请拉取新镜像并重新创建容器。',
+    upd_nothing_newer: '没有可安装的内容: 上次检查未发现更新的发布。',
+    upd_err_running: '已有安装正在进行。',
+    upd_err_failed: '无法开始安装: {0}',
+    upd_install_started: '安装已开始。下载并检查发布后服务会重启。此页面最多等待 3 分钟。',
+    upd_restarted_login: '更新后 Net Finder 已重启。请重新登录，更新标签页会显示现在运行的版本。',
+    upd_installed: '安装已生效: 正在运行 {0}。',
+    upd_not_installed: '安装未生效: 仍在运行 {0}。',
+    upd_wait_timeout: 'Net Finder 在 3 分钟内没有重启。请稍后重新打开此标签页: 如果安装失败，会显示原因。安装报告在系统日志(journal)中。',
+    upd_set_title: '更新设置',
+    set_update_checkEnabled: '检查新发布',
+    upd_check_enabled_hint: '不带凭据地从 GitHub 读取最新发布及其更新说明。不下载任何内容。上次检查的时间和结果保存在配置文件夹中，因此重启后仍会显示，且在间隔结束前不会再次检查。',
+    set_update_checkIntervalHours: '检查间隔(小时)',
+    upd_interval_hint: '1~8760。从上次检查开始计算，重启后也继续。保存后立即生效。',
+    upd_interval_range: '请输入 1 到 8760 之间的整数',
+    set_update_autoInstall: '不询问直接安装新发布',
+    upd_auto_hint: '默认关闭。开启后，定期检查发现的新发布会在无人点击的情况下安装，并重启服务。仅在 Net Finder 作为已注册的 systemd 服务运行时有效。',
+    upd_auto_warn: '这样每当有新发布时 Net Finder 都会自行重启，届时所有会话结束、扫描中断。开启此项需要当前密码。',
+    backup_file_pass_short: '文件密码至少需要 8 个字符。',
     set_https_enabled: '通过 HTTPS 提供 Web 界面',
     https_title: 'HTTPS',
     https_enabled_hint: '重启后生效。发到同一端口的明文 http:// 请求会重定向到 https://。',
@@ -3336,7 +3574,7 @@ const i18n = {
     set_docker_compose: '使用 docker compose 时:',
     set_forgot_after: '然后重新启动 Net Finder，用户名留空，使用配置目录中新生成的 initial-password 文件里的密码登录。',
     set_file_title: '设置的保存位置',
-    set_file_desc: '用户、常规/日志/HTTPS 选项卡的值、告警规则和证书保存在同一个数据库中，其中的机密由旁边的 keys/net-finder.key 加密:',
+    set_file_desc: '用户、常规/日志/HTTPS/更新 选项卡的值、告警规则和证书保存在同一个数据库中，其中的机密由旁边的 keys/net-finder.key 加密:',
     set_file_flags: '命令行指定的参数优先于保存的值，设置中会将该值显示为锁定。',
     alert_subnets: '监控子网',
     alert_subnets_all: '所有子网',
@@ -3412,6 +3650,7 @@ function applyLanguage() {
   if (settingsTabOpen === 'https') { renderCertificate(); renderHTTPSRunning(); }
   if (settingsTabOpen === 'users') renderUsers();
   if (settingsTabOpen === 'backup') renderBackupResult();
+  if (settingsTabOpen === 'update') renderUpdate();
   if (compareResult) renderCompare();
   renderProgress();
   // Re-render dynamic content
@@ -3580,7 +3819,8 @@ function showLogin(setupPending) {
   currentRole = 'viewer';
   usersData = [];
   ['accCurrent', 'accPass', 'accPass2', 'httpsOffCur', 'renewCur', 'instCur', 'instKeyPass', 'instKey',
-    'userAddPass', 'userAddPass2', 'userAddCur', 'userEditPass', 'userEditPass2', 'userEditCur'].forEach(id => { document.getElementById(id).value = ''; });
+    'userAddPass', 'userAddPass2', 'userAddCur', 'userEditPass', 'userEditPass2', 'userEditCur',
+    'updInstallCur', 'updAutoCur'].forEach(id => { document.getElementById(id).value = ''; });
   clearBackupForms();
   document.getElementById('btnLogout').style.display = 'none';
   document.getElementById('authTitle').textContent = t('auth_login_title');
@@ -3890,6 +4130,7 @@ function backupFileName(at) {
 async function exportSettingsFile() {
   const passEl = document.getElementById('bkExpPass'), pass2El = document.getElementById('bkExpPass2');
   if (!passEl.value) { authMsg('backupExportMsg', false, t('backup_need_file_pass')); passEl.focus(); return; }
+  if ([...passEl.value].length < 8) { authMsg('backupExportMsg', false, t('backup_file_pass_short')); passEl.focus(); return; }
   if (passEl.value !== pass2El.value) { authMsg('backupExportMsg', false, t('auth_mismatch')); pass2El.focus(); return; }
   const acct = userCurrentPass('bkExpCur', 'backupExportMsg');
   if (!acct) return;
@@ -3991,6 +4232,385 @@ function renderBackupResult() {
   box.innerHTML = html + '</div>';
 }
 
+// -- Update tab --
+// The tab shows what the last check found (the timer's or a press of Check
+// now); opening it asks GitHub nothing. An install answers that it started,
+// never that it finished: it ends by restarting the service, which ends every
+// session. So the page waits for the process to answer as a new one and then
+// asks for a login; a mark in sessionStorage lets the tab say afterwards
+// whether the version changed.
+const updateWaitMs = 180000;
+const updateWaitEveryMs = 2000;
+const updateMarkKey = 'nfUpdateFrom';
+let updateData = null;
+let updateWaiting = false;
+
+async function openUpdateSettings() {
+  ['updCheckMsg', 'updateMsg'].forEach(id => authMsg(id, true, ''));
+  if (!updateWaiting) authMsg('updInstallMsg', true, '');
+  ['updInstallCur', 'updAutoCur'].forEach(id => { document.getElementById(id).value = ''; });
+  markSettingField('', 'updateForm');
+  const [st] = await Promise.all([loadSettingsState(), loadUpdate()]);
+  if (st) fillUpdateForm(st.settings.update);
+  else authMsg('updateMsg', false, t('auth_error').replace('{0}', '/api/settings'));
+  sayUpdateOutcome();
+}
+
+async function loadUpdate() {
+  try {
+    const r = await api('/api/update');
+    let d = null;
+    try { d = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error((d && d.error) || String(r.status));
+    updateData = d;
+  } catch (e) {
+    updateData = null;
+    authMsg('updCheckMsg', false, t('auth_error').replace('{0}', e.message));
+  }
+  renderUpdate();
+}
+
+// sayUpdateOutcome says, once, how an install started from this browser
+// ended, where its mark is fresh enough to belong to it.
+function sayUpdateOutcome() {
+  let mark = null;
+  try { mark = JSON.parse(sessionStorage.getItem(updateMarkKey) || 'null'); } catch (e) {}
+  if (!mark || !updateData || updateWaiting) return;
+  sessionStorage.removeItem(updateMarkKey);
+  if (!(Date.now() - mark.at < 30 * 60 * 1000)) return;
+  if (updateData.version !== mark.from) authMsg('updInstallMsg', true, t('upd_installed').replace('{0}', updateData.version));
+  else authMsg('updInstallMsg', false, t('upd_not_installed').replace('{0}', updateData.version));
+}
+
+function updateStateLine(cls, text) {
+  return '<div class="alert-msg ' + cls + '" style="margin-top:6px">' + esc(text) + '</div>';
+}
+
+function renderUpdate() {
+  const d = updateData;
+  const rows = document.getElementById('updRows');
+  const state = document.getElementById('updState');
+  const form = document.getElementById('updInstallForm');
+  const why = document.getElementById('updInstallWhy');
+  if (!d) {
+    rows.innerHTML = state.innerHTML = why.innerHTML = '';
+    form.style.display = 'none';
+    renderUpdateNotes();
+    return;
+  }
+  const row = (key, html) => '<tr><th>' + esc(t(key)) + '</th><td>' + html + '</td></tr>';
+  rows.innerHTML = row('upd_col_running', esc(d.version) + (d.devBuild ? ' <span class="text-warning">(' + esc(t('upd_dev_build')) + ')</span>' : ''))
+    + row('upd_col_latest', d.latest ? esc(d.latest) : '<span style="color:var(--text-dim)">' + esc(t('upd_not_read')) + '</span>')
+    + row('upd_col_checked', esc(d.checkedAt ? fmtCertTime(d.checkedAt) : t('upd_never_checked')));
+  let html;
+  if (d.problem) html = updateStateLine('alert-msg-err', t('upd_check_failed').replace('{0}', d.problem));
+  else if (!d.checkedAt) html = updateStateLine('alert-msg-warn', t('upd_not_checked'));
+  else if (!d.comparable) html = updateStateLine('alert-msg-warn', t('upd_not_comparable').replace('{0}', d.latest));
+  else if (d.newer) html = updateStateLine('alert-msg-warn', t('upd_newer').replace('{0}', d.latest));
+  else html = updateStateLine('alert-msg-ok', t('upd_current'));
+  if (d.installRunning) html += updateStateLine('alert-msg-warn', t('upd_install_running'));
+  if (d.installProblem) html += updateStateLine('alert-msg-err', t('upd_install_problem').replace('{0}', d.installProblem));
+  state.innerHTML = html;
+  const newer = !d.problem && d.comparable && d.newer;
+  const canInstall = newer && d.installable && !d.installRunning && !updateWaiting;
+  form.style.display = canInstall ? '' : 'none';
+  document.getElementById('updInstallDesc').textContent = canInstall ? t('upd_install_desc').replace('{0}', d.latest) : '';
+  let reason = '';
+  if (updateWaiting || d.installRunning) reason = '';
+  else if (!d.installable) reason = t('upd_not_installable');
+  else if (!newer) reason = t('upd_nothing_newer');
+  why.innerHTML = reason ? '<p class="field-hint">' + esc(reason) + '</p>' : '';
+  renderUpdateNotes();
+}
+
+function renderUpdateNotes() {
+  const notes = updateData && !updateData.problem && Array.isArray(updateData.notes) ? updateData.notes : [];
+  const box = document.getElementById('updNotes');
+  box.replaceChildren(...notes.map((n, i) => releaseNoteFold(n, i === 0)));
+  document.getElementById('updNotesBox').style.display = notes.length ? '' : 'none';
+}
+
+// releaseNoteFold is one release's notes behind a summary naming its tag and
+// day. Every piece is a DOM node with text in it, so nothing in the notes is
+// read as HTML; the only link is the release page, and only on github.com.
+function releaseNoteFold(note, open) {
+  const fold = document.createElement('details');
+  fold.className = 'release-note';
+  fold.open = open;
+  const summary = document.createElement('summary');
+  summary.appendChild(document.createTextNode(String(note.tag || '')));
+  const day = note.publishedAt ? new Date(note.publishedAt) : null;
+  if (day && !isNaN(day)) {
+    const span = document.createElement('span');
+    span.className = 'release-note-day';
+    span.textContent = day.toLocaleDateString(currentLang);
+    summary.appendChild(span);
+  }
+  fold.appendChild(summary);
+  const body = document.createElement('div');
+  body.className = 'release-note-body';
+  body.lang = 'en';
+  body.dir = 'ltr';
+  body.append(...releaseNoteNodes(note.body));
+  fold.appendChild(body);
+  const page = releasePageURL(note.url);
+  if (page) {
+    const a = document.createElement('a');
+    a.href = page;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = t('upd_notes_github');
+    const p = document.createElement('p');
+    p.appendChild(a);
+    fold.appendChild(p);
+  }
+  return fold;
+}
+
+function releasePageURL(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch (e) { return ''; }
+  if (u.protocol !== 'https:' || u.hostname !== 'github.com' || u.username || u.password) return '';
+  return u.href;
+}
+
+// releaseNoteNodes reads the little Markdown releases use: # headings,
+// "- " / "* " list items, blank lines between paragraphs, and **bold** and
+// `code` inside a line. Everything else is text.
+function releaseNoteNodes(text) {
+  const nodes = [];
+  let list = null, item = null, para = null;
+  for (const line of String(text || '').replace(/\r\n?/g, '\n').split('\n')) {
+    const s = line.trim();
+    if (!s) { list = item = para = null; continue; }
+    const h = /^(#{1,6})\s+(.*)$/.exec(s);
+    if (h) {
+      const el = document.createElement(h[1].length <= 2 ? 'h4' : 'h5');
+      markInline(el, h[2].replace(/\s+#+$/, ''));
+      nodes.push(el);
+      list = item = para = null;
+      continue;
+    }
+    const b = /^[-*+]\s+(.*)$/.exec(s);
+    if (b) {
+      if (!list) { list = document.createElement('ul'); nodes.push(list); }
+      item = document.createElement('li');
+      markInline(item, b[1]);
+      list.appendChild(item);
+      para = null;
+      continue;
+    }
+    if (item) { item.appendChild(document.createTextNode(' ')); markInline(item, s); continue; }
+    if (!para) { para = document.createElement('p'); nodes.push(para); }
+    else para.appendChild(document.createTextNode(' '));
+    markInline(para, s);
+  }
+  return nodes;
+}
+
+function markInline(parent, text) {
+  let plain = '', at = 0;
+  const flush = () => { if (plain) { parent.appendChild(document.createTextNode(plain)); plain = ''; } };
+  while (at < text.length) {
+    if (text[at] === '`') {
+      const end = text.indexOf('`', at + 1);
+      if (end > at + 1) {
+        flush();
+        const code = document.createElement('code');
+        code.textContent = text.slice(at + 1, end);
+        parent.appendChild(code);
+        at = end + 1;
+        continue;
+      }
+    }
+    if (text.startsWith('**', at)) {
+      const end = text.indexOf('**', at + 2);
+      if (end > at + 2) {
+        flush();
+        const strong = document.createElement('strong');
+        markInline(strong, text.slice(at + 2, end));
+        parent.appendChild(strong);
+        at = end + 2;
+        continue;
+      }
+    }
+    plain += text[at];
+    at++;
+  }
+  flush();
+}
+
+async function checkUpdateNow() {
+  const btn = document.getElementById('btnUpdCheck');
+  btn.disabled = true;
+  authMsg('updCheckMsg', true, t('upd_checking'));
+  try {
+    const res = await apiJSON('/api/update/check', 'POST', {});
+    if (res.status === 200) {
+      updateData = res.data;
+      renderUpdate();
+      authMsg('updCheckMsg', true, t('upd_checked'));
+      return;
+    }
+    if (res.data.code === 'check_failed') {
+      await loadUpdate();
+      authMsg('updCheckMsg', false, t('upd_check_failed').replace('{0}', res.data.error || ''));
+      return;
+    }
+    authMsg('updCheckMsg', false, t('auth_error').replace('{0}', res.data.error || res.status));
+  } catch (e) {
+    authMsg('updCheckMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function updateInstallErrorText(res) {
+  switch (res.data.code) {
+    case 'not_installable': return t('upd_not_installable');
+    case 'nothing_newer': return t('upd_nothing_newer');
+    case 'install_running': return t('upd_err_running');
+    case 'reauth_required': return t('https_cur_pass_required');
+    case 'install_failed': return t('upd_err_failed').replace('{0}', res.data.error || '');
+  }
+  return authErrorText(res, 'auth_wrong_current');
+}
+
+async function installUpdate() {
+  const d = updateData;
+  if (!d) return;
+  const cur = userCurrentPass('updInstallCur', 'updInstallMsg');
+  if (!cur) return;
+  if (!confirm(t('upd_install_confirm').replace('{0}', d.latest))) return;
+  const btn = document.getElementById('btnUpdInstall');
+  btn.disabled = true;
+  authMsg('updInstallMsg', true, '');
+  let res;
+  try {
+    res = await apiJSON('/api/update/install', 'POST', { accountPassword: cur });
+  } catch (e) {
+    authMsg('updInstallMsg', false, t('auth_error').replace('{0}', e.message));
+    return;
+  } finally {
+    btn.disabled = false;
+  }
+  if (res.status !== 200) {
+    authMsg('updInstallMsg', false, updateInstallErrorText(res));
+    if (res.status === 409) await loadUpdate();
+    return;
+  }
+  document.getElementById('updInstallCur').value = '';
+  sessionStorage.setItem(updateMarkKey, JSON.stringify({ from: d.version, at: Date.now() }));
+  await waitForUpdate(d.version);
+}
+
+// waitForUpdate follows an install it started for up to three minutes. The
+// process that took the press answers until the service is stopped, and says
+// why where the install failed; the one that answers 401 afterwards is the
+// restarted service, which knows no session.
+async function waitForUpdate(was) {
+  updateWaiting = true;
+  restartInProgress = true;
+  renderUpdate();
+  authMsg('updInstallMsg', true, t('upd_install_started'));
+  const until = Date.now() + updateWaitMs;
+  let outcome = 'timeout';
+  try {
+    while (Date.now() < until) {
+      await new Promise(r => setTimeout(r, updateWaitEveryMs));
+      let r;
+      try { r = await api('/api/update', { cache: 'no-store' }); } catch (e) { continue; }
+      if (r.status === 401) { outcome = 'restarted'; break; }
+      if (!r.ok) continue;
+      let d;
+      try { d = await r.json(); } catch (e) { continue; }
+      updateData = d;
+      if (d.installProblem) { outcome = 'failed'; break; }
+      if (d.version !== was) { outcome = 'done'; break; }
+    }
+  } finally {
+    restartInProgress = false;
+    updateWaiting = false;
+  }
+  if (outcome === 'restarted') {
+    showLogin(false);
+    authMsg('loginMsg', true, t('upd_restarted_login'));
+    return;
+  }
+  renderUpdate();
+  if (outcome === 'failed') {
+    sessionStorage.removeItem(updateMarkKey);
+    authMsg('updInstallMsg', false, t('upd_not_installed').replace('{0}', updateData.version));
+  } else if (outcome === 'done') {
+    sessionStorage.removeItem(updateMarkKey);
+    authMsg('updInstallMsg', true, t('upd_installed').replace('{0}', updateData.version));
+  } else {
+    authMsg('updInstallMsg', false, t('upd_wait_timeout'));
+  }
+}
+
+function fillUpdateForm(u) {
+  document.getElementById('set-update-checkEnabled').checked = !!u.checkEnabled;
+  document.getElementById('set-update-checkIntervalHours').value = String(u.checkIntervalHours);
+  document.getElementById('set-update-autoInstall').checked = !!u.autoInstall;
+  onAutoInstallToggle();
+}
+
+function onAutoInstallToggle() {
+  const stored = settingsState && settingsState.settings.update.autoInstall;
+  const on = !stored && document.getElementById('set-update-autoInstall').checked;
+  document.getElementById('updAutoPass').style.display = on ? '' : 'none';
+}
+
+async function saveUpdateSettings() {
+  const st = settingsState;
+  if (!st) return;
+  const cur = st.settings.update;
+  const patch = {};
+  const enabled = document.getElementById('set-update-checkEnabled').checked;
+  if (enabled !== cur.checkEnabled) patch.checkEnabled = enabled;
+  const s = document.getElementById('set-update-checkIntervalHours').value.trim();
+  if (!/^\d+$/.test(s) || parseInt(s, 10) < 1 || parseInt(s, 10) > 8760) {
+    markSettingField('update.checkIntervalHours', 'updateForm');
+    authMsg('updateMsg', false, t('set_err_field').replace('{0}', settingLabel('update.checkIntervalHours')).replace('{1}', t('upd_interval_range')));
+    return;
+  }
+  if (parseInt(s, 10) !== cur.checkIntervalHours) patch.checkIntervalHours = parseInt(s, 10);
+  const auto = document.getElementById('set-update-autoInstall').checked;
+  if (auto !== cur.autoInstall) patch.autoInstall = auto;
+  if (Object.keys(patch).length === 0) { markSettingField('', 'updateForm'); authMsg('updateMsg', true, t('set_no_change')); return; }
+  const body = { update: patch };
+  if (patch.autoInstall) {
+    body.currentPassword = userCurrentPass('updAutoCur', 'updateMsg'); // hook:allow (a field name; the value is what the user typed)
+    if (!body.currentPassword) return;
+  }
+  const btn = document.getElementById('btnUpdateSave');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/settings', 'PUT', body);
+    if (res.status !== 200) {
+      const field = res.data.field || '';
+      markSettingField(field, 'updateForm');
+      let detail = res.data.error || String(res.status);
+      if (field && detail.indexOf(field + ': ') === 0) detail = detail.slice(field.length + 2);
+      if (res.data.code === 'locked') detail = t('set_locked');
+      authMsg('updateMsg', false, field ? t('set_err_field').replace('{0}', settingLabel(field)).replace('{1}', detail) : updateInstallErrorText(res));
+      return;
+    }
+    markSettingField('', 'updateForm');
+    document.getElementById('updAutoCur').value = '';
+    st.settings = res.data.settings;
+    await loadSettingsState();
+    fillUpdateForm(settingsState.settings.update);
+    const later = (res.data.changes || []).some(c => c.applied !== 'now');
+    authMsg('updateMsg', true, t(later ? 'set_saved_restart' : 'set_saved_now'));
+  } catch (e) {
+    authMsg('updateMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // -- Settings screen --
 // Each tab is an entry here plus a #settings-<id> panel in the page; open
 // runs every time the tab is shown. role is the least role that sees the tab.
@@ -4002,6 +4622,7 @@ const settingsTabs = [
   { id: 'account', label: 'set_tab_account', role: 'viewer', open: openAccountSettings },
   { id: 'users', label: 'set_tab_users', role: 'admin', open: openUserSettings },
   { id: 'backup', label: 'set_tab_backup', role: 'admin', open: openBackupSettings },
+  { id: 'update', label: 'set_tab_update', role: 'admin', open: openUpdateSettings },
   { id: 'service', label: 'set_tab_service', role: 'admin', open: null },
 ];
 
