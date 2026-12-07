@@ -2407,14 +2407,32 @@ func (s *Scanner) reverifyIPv6() {
 		s.state.Hosts = kept
 	}
 
-	// Clean up NDP spoof alerts. Drop an alert when the host was removed, or
-	// the flagged (suspicious) MAC no longer advertises that IP.
+	var seenMACs []string
+	for _, set := range currentMACs {
+		for m := range set {
+			seenMACs = append(seenMACs, m)
+		}
+	}
+	s.adoptReprobedMACs(6, currentMACs, s.vendorsFor(seenMACs))
+	hostMAC := make(map[string]string)
+	for _, h := range s.state.Hosts {
+		if h.IPVersion == 6 {
+			hostMAC[h.IP] = strings.ToLower(h.MAC)
+		}
+	}
+
+	// Clean up NDP spoof alerts. Drop an alert when the host was removed,
+	// the flagged (suspicious) MAC no longer advertises that IP, or the
+	// address has settled on it: it alone answered and the host is listed
+	// with it, as after a move to another device (adoptReprobedMACs). A
+	// gateway keeps its MAC, so its alert stays.
 	var keptAlerts []models.NDPSpoofAlert
 	for _, a := range s.state.NDPAlerts {
 		stale := rm[a.IP]
 		if !stale {
 			if set, probed := currentMACs[a.IP]; probed {
-				if !set[strings.ToLower(a.NewMAC)] {
+				newMAC := strings.ToLower(a.NewMAC)
+				if !set[newMAC] || (len(set) == 1 && hostMAC[a.IP] == newMAC) {
 					stale = true
 				}
 			}
@@ -2618,7 +2636,7 @@ func (s *Scanner) reverifyIPv4() {
 		s.state.Conflicts = keptConflicts
 	}
 
-	s.adoptReprobedMACs(currentMACs, vendors)
+	s.adoptReprobedMACs(4, currentMACs, vendors)
 	flipped := s.reclassifyLive(currentMACs, time.Now())
 	if len(flipped) > 0 && s.alertMgr != nil {
 		go s.alertMgr.SendConflictAlerts(flipped)
@@ -2690,12 +2708,13 @@ func resolvedMailKey(e models.ConflictResolvedEntry) string {
 	return e.IP + "|" + strings.Join(prev, ",") + ">" + strings.ToLower(e.CurrentMAC)
 }
 
-// arpBaseline returns the IPv4 address-to-MAC table the ARP watch checks
-// replies against: each host's MAC (every MAC of a bond) and every MAC of an
-// open conflict. It is built anew for each watch window from the current
-// state, so once the re-check has adopted a device's new MAC for an address
-// (adoptReprobedMACs), that MAC is no longer reported as a change.
-func (s *Scanner) arpBaseline() map[string][]string {
+// hostBaseline returns the address-to-MAC table the ARP (version 4) or NDP
+// (version 6) watch checks replies against: each host's MAC (every MAC of a
+// bond) and every MAC of an open conflict. It is built anew for each watch
+// window from the current state, so once the re-check has adopted a device's
+// new MAC for an address (adoptReprobedMACs), that MAC is no longer reported
+// as a change.
+func (s *Scanner) hostBaseline(version int) map[string][]string {
 	baseline := make(map[string][]string)
 	add := func(ip, mac string) {
 		mac = strings.ToLower(mac)
@@ -2707,7 +2726,7 @@ func (s *Scanner) arpBaseline() map[string][]string {
 	s.state.Mu.RLock()
 	defer s.state.Mu.RUnlock()
 	for _, h := range s.state.Hosts {
-		if h.IPVersion != 4 {
+		if h.IPVersion != version {
 			continue
 		}
 		add(h.IP, h.MAC)
@@ -2716,8 +2735,42 @@ func (s *Scanner) arpBaseline() map[string][]string {
 		}
 	}
 	for _, c := range s.state.Conflicts {
+		if ip := net.ParseIP(c.IP); ip == nil || (ip.To4() != nil) != (version == 4) {
+			continue
+		}
 		for _, m := range c.MACs {
 			add(c.IP, m)
+		}
+	}
+	return baseline
+}
+
+// ndpBaseline is hostBaseline(6) with every MAC the scan saw for an address
+// added while the host there is still listed with one of them. An IPv6
+// address answered from several MACs that are not one bond opens no conflict
+// and is listed with the first of them, so without the scan's MACs the
+// others would be reported as changes at once. Once the address has moved to
+// another device, or its host is gone, the scan's MACs are left out: the old
+// device's MAC would otherwise be held against the new one when it is seen
+// again.
+func (s *Scanner) ndpBaseline() map[string][]string {
+	baseline := s.hostBaseline(6)
+	if s.ndpResult == nil {
+		return baseline
+	}
+	s.ndpResult.Mu.Lock()
+	defer s.ndpResult.Mu.Unlock()
+	for ip, macs := range s.ndpResult.Entries {
+		listed := baseline[ip]
+		if !slices.ContainsFunc(macs, func(hw net.HardwareAddr) bool {
+			return slices.Contains(listed, strings.ToLower(hw.String()))
+		}) {
+			continue
+		}
+		for _, hw := range macs {
+			if m := strings.ToLower(hw.String()); !slices.Contains(baseline[ip], m) {
+				baseline[ip] = append(baseline[ip], m)
+			}
 		}
 	}
 	return baseline
@@ -2726,15 +2779,16 @@ func (s *Scanner) arpBaseline() map[string][]string {
 // adoptReprobedMACs records a host's new MAC when the re-check found exactly
 // one MAC answering for its address and it is not the one listed, as when
 // DHCP hands the address to another device or a device moves from one NIC to
-// another. The ARP watch reports such a change once; without this the listed
-// MAC never changed, the watch reported it again after every re-check and the
-// conflict it opened was resolved and reopened every 30 seconds. Gateways
-// keep their listed MAC, so a spoofed gateway goes on being reported.
-// The caller holds s.state.Mu.
-func (s *Scanner) adoptReprobedMACs(currentMACs map[string]map[string]bool, vendors map[string]string) {
+// another. The ARP or NDP watch reports such a change once; without this the
+// listed MAC never changed, so for IPv4 the watch reported it again after
+// every re-check and the conflict it opened was resolved and reopened every
+// 30 seconds, and for IPv6 the NDP alert stayed for good. Gateways keep their
+// listed MAC, so a spoofed gateway goes on being reported.
+// version picks IPv4 (ARP) or IPv6 (NDP) hosts. The caller holds s.state.Mu.
+func (s *Scanner) adoptReprobedMACs(version int, currentMACs map[string]map[string]bool, vendors map[string]string) {
 	for i := range s.state.Hosts {
 		h := &s.state.Hosts[i]
-		if h.IPVersion != 4 || h.MAC == "" || s.isSelf(h.IP) {
+		if h.IPVersion != version || h.MAC == "" || s.isSelf(h.IP) {
 			continue
 		}
 		set := currentMACs[h.IP]
@@ -2840,7 +2894,7 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 		default:
 		}
 
-		baseline := s.arpBaseline()
+		baseline := s.hostBaseline(4)
 		alerts, observed, err := protocol.MonitorARP(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "ARP monitor", err) {
@@ -3058,15 +3112,6 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 		return
 	}
 
-	baseline := make(map[string][]string)
-	s.ndpResult.Mu.Lock()
-	for ip, macs := range s.ndpResult.Entries {
-		for _, m := range macs {
-			baseline[ip] = append(baseline[ip], m.String())
-		}
-	}
-	s.ndpResult.Mu.Unlock()
-
 	gatewayIPv6 := netutil.GetDefaultGatewayV6()
 
 	var backoff retryBackoff
@@ -3077,6 +3122,7 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 		default:
 		}
 
+		baseline := s.ndpBaseline()
 		alerts, observed, err := protocol.MonitorNDP(s.iface.Name, baseline, gatewayIPv6, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "NDP monitor", err) {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"net-finder/internal/models"
+	"net-finder/internal/protocol"
 )
 
 func newBaselineScanner(t *testing.T) *Scanner {
@@ -42,7 +43,7 @@ func TestReprobedMACIsAdopted(t *testing.T) {
 		{IP: "192.0.2.5", MAC: "02:00:00:00:00:05", IPVersion: 4},
 	}
 
-	if got := s.arpBaseline()["192.0.2.60"]; !slices.Equal(got, []string{oldMAC}) {
+	if got := s.hostBaseline(4)["192.0.2.60"]; !slices.Equal(got, []string{oldMAC}) {
 		t.Fatalf("baseline before = %v, want [%s]", got, oldMAC)
 	}
 
@@ -53,7 +54,7 @@ func TestReprobedMACIsAdopted(t *testing.T) {
 		"192.0.2.5":  {"02:00:00:00:09:99": true}, // the scanner's own entry is left alone
 	}
 	s.state.Mu.Lock()
-	s.adoptReprobedMACs(current, map[string]string{newMAC: "New"})
+	s.adoptReprobedMACs(4, current, map[string]string{newMAC: "New"})
 	s.state.Mu.Unlock()
 
 	want := map[string]string{
@@ -75,7 +76,7 @@ func TestReprobedMACIsAdopted(t *testing.T) {
 		}
 	}
 
-	if got := s.arpBaseline()["192.0.2.60"]; !slices.Equal(got, []string{newMAC}) {
+	if got := s.hostBaseline(4)["192.0.2.60"]; !slices.Equal(got, []string{newMAC}) {
 		t.Fatalf("baseline after = %v, want [%s]", got, newMAC)
 	}
 }
@@ -92,7 +93,7 @@ func TestARPBaselineHoldsBondAndConflictMACs(t *testing.T) {
 	s.state.Conflicts = []models.ConflictEntry{
 		{IP: "192.0.2.80", MACs: []string{"02:00:00:00:00:80", "02:00:00:00:01:80"}},
 	}
-	b := s.arpBaseline()
+	b := s.hostBaseline(4)
 	if got := b["192.0.2.70"]; !slices.Equal(got, []string{"02:00:00:00:00:70", "02:00:00:00:00:71"}) {
 		t.Errorf("bond baseline = %v", got)
 	}
@@ -102,4 +103,64 @@ func TestARPBaselineHoldsBondAndConflictMACs(t *testing.T) {
 	if _, ok := b["2001:db8::80"]; ok {
 		t.Errorf("IPv6 host in the ARP baseline")
 	}
+}
+
+// IPv6 hosts move the same way. The NDP watch's table keeps every MAC the
+// scan saw for an address still listed with one of them, as an address
+// answered from two MACs that are not one bond is listed with only the
+// first, and drops the scan's MACs once the address has moved or its host
+// is gone.
+func TestNDPBaselineFollowsMovedHost(t *testing.T) {
+	s := newBaselineScanner(t)
+	const (
+		oldMAC = "02:00:00:00:00:60"
+		newMAC = "02:00:00:00:01:60"
+		first  = "02:00:00:00:00:70"
+		second = "02:00:00:00:01:70"
+	)
+	s.state.Hosts = []models.HostEntry{
+		{IP: "2001:db8::60", MAC: oldMAC, IPVersion: 6},
+		{IP: "2001:db8::70", MAC: first, IPVersion: 6},
+		{IP: "192.0.2.60", MAC: oldMAC, IPVersion: 4},
+	}
+	s.ndpResult = &protocol.NDPResult{Entries: map[string][]net.HardwareAddr{
+		"2001:db8::60": {mustMAC(t, oldMAC)},
+		"2001:db8::70": {mustMAC(t, first), mustMAC(t, second)},
+		"2001:db8::80": {mustMAC(t, "02:00:00:00:00:80")}, // its host is gone
+	}}
+
+	s.state.Mu.Lock()
+	s.adoptReprobedMACs(6, map[string]map[string]bool{
+		"2001:db8::60": {newMAC: true},
+		"192.0.2.60":   {newMAC: true}, // an IPv4 host is not touched by the IPv6 re-check
+	}, nil)
+	s.state.Mu.Unlock()
+
+	b := s.ndpBaseline()
+	if got := b["2001:db8::60"]; !slices.Equal(got, []string{newMAC}) {
+		t.Errorf("moved host baseline = %v, want [%s]", got, newMAC)
+	}
+	if got := b["2001:db8::70"]; !slices.Equal(got, []string{first, second}) {
+		t.Errorf("two-MAC address baseline = %v, want both", got)
+	}
+	if _, ok := b["192.0.2.60"]; ok {
+		t.Errorf("IPv4 host in the NDP baseline")
+	}
+	if got, ok := b["2001:db8::80"]; ok {
+		t.Errorf("gone host's address in the NDP baseline: %v", got)
+	}
+	for _, h := range s.GetHosts() {
+		if h.IP == "192.0.2.60" && h.MAC != oldMAC {
+			t.Errorf("IPv4 host changed by the IPv6 re-check: %s", h.MAC)
+		}
+	}
+}
+
+func mustMAC(t *testing.T, s string) net.HardwareAddr {
+	t.Helper()
+	m, err := net.ParseMAC(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }

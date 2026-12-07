@@ -24,7 +24,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **CDP** (Cisco Discovery Protocol) - Discovers Cisco devices and their details
 - **Security monitoring**
   - **ARP spoofing detection** - Continuously monitors ARP traffic against the MACs listed for each host, with critical alerts for gateway spoofing. When an address moves to another device (a new DHCP lease, a laptop going from Wi-Fi to cable), the change is reported once and opens a conflict; once the re-check sees only the new MAC answering, the conflict is resolved and the host is listed with the new MAC. A gateway keeps its MAC, so a spoofed gateway goes on being reported
-  - **NDP spoofing detection** - Monitors IPv6 NDP traffic for suspicious neighbor advertisements
+  - **NDP spoofing detection** - Monitors IPv6 NDP traffic for suspicious neighbor advertisements. When an address moves to another device, the change is reported once; once the re-check sees only the new MAC answering, the alert is cleared and the host is listed with the new MAC. A gateway keeps its MAC, so a spoofed gateway goes on being reported
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
