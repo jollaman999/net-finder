@@ -2355,8 +2355,12 @@ func (s *Scanner) reverifyHostsAndConflicts() {
 }
 
 func (s *Scanner) reverifyIPv6() {
-	// Send NDP multicast and collect responses
-	ndpResult, err := protocol.NDPScan(s.iface, s.linkLocalIPv6, s.localMAC, s.snapshotSubnetsV6(), 2*time.Second)
+	// Send NDP multicast and collect responses. The echo goes out from both
+	// the link-local and the global address: nodes answer from the address
+	// of the same scope, so from link-local alone the global addresses the
+	// scan found (it sends from the global one) never answered and were aged
+	// out every few minutes.
+	ndpResult, err := protocol.NDPScanFrom(s.iface, []net.IP{s.linkLocalIPv6, s.localIPv6}, s.localMAC, s.snapshotSubnetsV6(), 2*time.Second)
 	if err != nil {
 		return
 	}
