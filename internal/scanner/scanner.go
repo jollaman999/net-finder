@@ -31,8 +31,8 @@ type Scanner struct {
 	// learnedV4/learnedV6: subnets learned from passive ARP/NDP, guarded by
 	// subnetsMu/subnetsV6Mu, bounded by maxLearnedSubnets.
 	learnedV4, learnedV6 int
-	oui       *oui.OUIDatabase
-	alertMgr  *alert.AlertManager
+	oui                  *oui.OUIDatabase
+	alertMgr             *alert.AlertManager
 
 	// IPv6 fields
 	localIPv6     net.IP
@@ -696,7 +696,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				return
 			}
 			// DNS spoofing check immediately after DHCP
-			s.checkDNSSpoofing()
+			s.checkDNSSpoofing(gen)
 		}()
 	}
 
@@ -789,18 +789,18 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.state.Mu.Unlock()
 
 	// Start background listeners
-	go s.backgroundProtocolListeners(bg)
+	go s.backgroundProtocolListeners(gen, bg)
 	if s.mode() != models.IPModeIPv6 {
-		go s.backgroundARPMonitor(bg)
+		go s.backgroundARPMonitor(gen, bg)
 	}
 	if s.mode() != models.IPModeIPv4 {
-		go s.backgroundNDPMonitor(bg)
+		go s.backgroundNDPMonitor(gen, bg)
 	}
 	// Re-verify hosts and conflicts every ~30s in a goroutine of its own,
 	// whatever the mode. It used to be started by the ARP monitor, which
 	// returns at once when there was no ARP scan (no IPv4 address, or the
 	// scan failed), and then IPv6 hosts and alerts were never re-checked.
-	go s.reverifyLoop(bg)
+	go s.reverifyLoop(gen, bg)
 
 	// Background note resolution (full port scan -> HTTP title)
 	go s.backgroundResolveNotes(gen, bg)
@@ -977,8 +977,12 @@ func filterRealConflicts(conflicts []models.ConflictEntry) []models.ConflictEntr
 // reclassifyAndAlert re-runs conflict classification over the full conflict set
 // (cross-IP signals need the whole set) and alerts only for newly-added entries
 // that remain genuine conflicts.
-func (s *Scanner) reclassifyAndAlert(addedIPs map[string]bool) {
+func (s *Scanner) reclassifyAndAlert(gen uint64, addedIPs map[string]bool) {
 	s.state.Mu.Lock()
+	if gen != s.dataGen {
+		s.state.Mu.Unlock()
+		return
+	}
 	classifyConflicts(s.state.Conflicts, s.state.Hosts)
 	var realAdded []models.ConflictEntry
 	for _, c := range s.state.Conflicts {
@@ -1482,7 +1486,7 @@ func (s *Scanner) arpForHostnames() []models.HostEntry {
 }
 
 // checkDNSSpoofing runs DNS spoofing verification
-func (s *Scanner) checkDNSSpoofing() {
+func (s *Scanner) checkDNSSpoofing(gen uint64) {
 	s.state.Mu.RLock()
 	var dnsServers []string
 	for _, srv := range s.state.DHCPServers {
@@ -1499,6 +1503,10 @@ func (s *Scanner) checkDNSSpoofing() {
 	alerts := protocol.CheckDNSSpoofing(dnsServers)
 	if len(alerts) > 0 {
 		s.state.Mu.Lock()
+		if gen != s.dataGen {
+			s.state.Mu.Unlock()
+			return
+		}
 		s.state.DNSAlerts = append(s.state.DNSAlerts, alerts...)
 		s.state.Mu.Unlock()
 
@@ -1586,7 +1594,7 @@ func (s *Scanner) mayLearnSubnet(version, pending int) bool {
 //
 // baseline (owned by the calling backgroundARPMonitor goroutine) is updated in
 // place so subsequent monitor cycles track the newly-learned hosts for spoofing.
-func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string][]string) {
+func (s *Scanner) ingestObserved(gen uint64, observed map[string]string, baseline map[string][]string) {
 	if len(observed) == 0 {
 		return
 	}
@@ -1687,7 +1695,7 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new subnet via passive ARP: %s", sn)
 		}
-		go s.sweepSubnets(newSubnets)
+		go s.sweepSubnets(gen, newSubnets)
 	}
 
 	// Add passively-observed hosts (subnet label may have just been learned).
@@ -1695,7 +1703,7 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 		for i := range newHosts {
 			newHosts[i].Subnet = s.findSubnet(net.ParseIP(newHosts[i].IP))
 		}
-		added := s.addHosts(newHosts)
+		added := s.addHosts(gen, newHosts)
 		if len(added) > 0 {
 			s.resolveHostnames()
 			if s.alertMgr != nil {
@@ -1708,7 +1716,7 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 // sweepSubnets discovers hosts in newly-learned subnets and merges them into the
 // host list additively. Attached subnets use ARP; remote (routed) subnets use
 // L3 probes - never spoofed cross-subnet ARP.
-func (s *Scanner) sweepSubnets(subnets []*net.IPNet) {
+func (s *Scanner) sweepSubnets(gen uint64, subnets []*net.IPNet) {
 	if s.localIP == nil || len(subnets) == 0 {
 		return
 	}
@@ -1725,23 +1733,23 @@ func (s *Scanner) sweepSubnets(subnets []*net.IPNet) {
 	}
 	if len(attached) > 0 {
 		if result, err := protocol.ARPScan(s.iface, s.localIP, s.localMAC, attached, 3*time.Second); err == nil {
-			s.mergeARPResult(result)
+			s.mergeARPResult(gen, result)
 		} else {
 			logx.Errorf("new-subnet ARP sweep failed: %v", err)
 		}
 	}
 	if len(remote) > 0 {
-		s.harvestRemoteMACs(remote)
-		s.mergeL3Alive(protocol.L3ProbeScan(remote, s.localIP, 3*time.Second))
+		s.harvestRemoteMACs(gen, remote)
+		s.mergeL3Alive(gen, protocol.L3ProbeScan(remote, s.localIP, 3*time.Second))
 	}
 }
 
 // harvestRemoteMACs ARP-scans L2-reachable secondary subnets (Case A) from
 // per-subnet synthetic identities and merges the recovered IP->MAC pairs. Truly
 // routed subnets simply yield no ARP replies and fall through to the L3 probe.
-func (s *Scanner) harvestRemoteMACs(remote []*net.IPNet) {
+func (s *Scanner) harvestRemoteMACs(gen uint64, remote []*net.IPNet) {
 	if res := protocol.HarvestRemoteMACs(s.iface, remote, s.localIP, s.subnetIDs, 3*time.Second); res != nil {
-		s.mergeARPResult(res)
+		s.mergeARPResult(gen, res)
 	}
 }
 
@@ -1761,7 +1769,7 @@ func (s *Scanner) probeRemoteSubnets(gen uint64, subnets []*net.IPNet) {
 		return
 	}
 	s.bgScanBegin()
-	s.harvestRemoteMACs(remote)
+	s.harvestRemoteMACs(gen, remote)
 	alive := protocol.L3ProbeScan(remote, s.localIP, 3*time.Second)
 	s.bgScanEnd()
 	// Checked just before the merge rather than under one lock with it: the
@@ -1770,12 +1778,12 @@ func (s *Scanner) probeRemoteSubnets(gen uint64, subnets []*net.IPNet) {
 	if !s.writeResult(gen, func() {}) {
 		return
 	}
-	s.mergeL3Alive(alive)
+	s.mergeL3Alive(gen, alive)
 }
 
 // mergeL3Alive turns a set of L3-discovered live IPs into host entries (MAC is
 // unknowable across a router) and merges them additively.
-func (s *Scanner) mergeL3Alive(alive map[string]bool) {
+func (s *Scanner) mergeL3Alive(gen uint64, alive map[string]bool) {
 	if len(alive) == 0 {
 		return
 	}
@@ -1793,7 +1801,7 @@ func (s *Scanner) mergeL3Alive(alive map[string]bool) {
 			IPVersion: 4,
 		})
 	}
-	added := s.addHosts(hosts)
+	added := s.addHosts(gen, hosts)
 	if len(added) > 0 {
 		s.resolveHostnames()
 		if s.alertMgr != nil {
@@ -1805,7 +1813,7 @@ func (s *Scanner) mergeL3Alive(alive map[string]bool) {
 // mergeARPResult converts an ARPResult into hosts/conflicts and merges them into
 // the existing state additively (unlike processARPResults, which rebuilds the
 // whole IPv4 host list). Only newly-added entries trigger alerts.
-func (s *Scanner) mergeARPResult(result *protocol.ARPResult) {
+func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 	result.Mu.Lock()
 	var hosts []models.HostEntry
 	var conflicts []models.ConflictEntry
@@ -1850,8 +1858,8 @@ func (s *Scanner) mergeARPResult(result *protocol.ARPResult) {
 	}
 	result.Mu.Unlock()
 
-	addedHosts := s.addHosts(hosts)
-	addedConflicts := s.addConflicts(conflicts)
+	addedHosts := s.addHosts(gen, hosts)
+	addedConflicts := s.addConflicts(gen, conflicts)
 
 	if len(addedHosts) > 0 {
 		s.resolveHostnames()
@@ -1864,7 +1872,7 @@ func (s *Scanner) mergeARPResult(result *protocol.ARPResult) {
 		for _, c := range addedConflicts {
 			addedIPs[c.IP] = true
 		}
-		s.reclassifyAndAlert(addedIPs)
+		s.reclassifyAndAlert(gen, addedIPs)
 	}
 }
 
@@ -1874,7 +1882,7 @@ func (s *Scanner) mergeARPResult(result *protocol.ARPResult) {
 //
 // baseline (owned by the calling backgroundNDPMonitor goroutine) is updated in
 // place so subsequent monitor cycles track the newly-learned hosts for spoofing.
-func (s *Scanner) ingestObservedV6(observed map[string]string, baseline map[string][]string) {
+func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, baseline map[string][]string) {
 	if len(observed) == 0 {
 		return
 	}
@@ -1963,14 +1971,14 @@ func (s *Scanner) ingestObservedV6(observed map[string]string, baseline map[stri
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new IPv6 subnet via passive NDP: %s", sn)
 		}
-		go s.sweepV6()
+		go s.sweepV6(gen)
 	}
 
 	if len(newHosts) > 0 {
 		for i := range newHosts {
 			newHosts[i].Subnet = s.findSubnet(net.ParseIP(newHosts[i].IP))
 		}
-		added := s.addHosts(newHosts)
+		added := s.addHosts(gen, newHosts)
 		if len(added) > 0 {
 			s.resolveHostnames()
 			if s.alertMgr != nil {
@@ -1982,7 +1990,7 @@ func (s *Scanner) ingestObservedV6(observed map[string]string, baseline map[stri
 
 // sweepV6 runs an NDP multicast scan (which reaches every on-link node) and
 // merges newly-discovered IPv6 hosts into the host list.
-func (s *Scanner) sweepV6() {
+func (s *Scanner) sweepV6(gen uint64) {
 	srcIPv6 := s.localIPv6
 	if srcIPv6 == nil {
 		srcIPv6 = s.linkLocalIPv6
@@ -1997,14 +2005,14 @@ func (s *Scanner) sweepV6() {
 		logx.Errorf("new-subnet NDP sweep failed: %v", err)
 		return
 	}
-	s.mergeNDPResult(result)
+	s.mergeNDPResult(gen, result)
 }
 
 // mergeNDPResult converts an NDPResult into hosts and merges them additively
 // (unlike processNDPResults, which rebuilds the whole IPv6 host list). Only
 // newly-added hosts trigger alerts. Link-local addresses are skipped when the
 // same MAC already has a global address.
-func (s *Scanner) mergeNDPResult(result *protocol.NDPResult) {
+func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 	result.Mu.Lock()
 	globalMACs := make(map[string]bool)
 	for ipStr, macs := range result.Entries {
@@ -2053,7 +2061,7 @@ func (s *Scanner) mergeNDPResult(result *protocol.NDPResult) {
 	}
 	result.Mu.Unlock()
 
-	added := s.addHosts(hosts)
+	added := s.addHosts(gen, hosts)
 	if len(added) > 0 {
 		s.resolveHostnames()
 		if s.alertMgr != nil {
@@ -2064,12 +2072,16 @@ func (s *Scanner) mergeNDPResult(result *protocol.NDPResult) {
 
 // addHosts merges hosts into state, adding only IPs not already present.
 // Returns the subset that was newly added. The host list is kept sorted by IP.
-func (s *Scanner) addHosts(hosts []models.HostEntry) []models.HostEntry {
+func (s *Scanner) addHosts(gen uint64, hosts []models.HostEntry) []models.HostEntry {
 	if len(hosts) == 0 {
 		return nil
 	}
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
+	// A scan stopped and replaced writes nothing into the new one's lists.
+	if gen != s.dataGen {
+		return nil
+	}
 
 	existing := make(map[string]bool, len(s.state.Hosts))
 	for _, h := range s.state.Hosts {
@@ -2093,12 +2105,16 @@ func (s *Scanner) addHosts(hosts []models.HostEntry) []models.HostEntry {
 
 // addConflicts merges conflict entries into state, adding only IPs not already
 // present. Returns the subset that was newly added.
-func (s *Scanner) addConflicts(conflicts []models.ConflictEntry) []models.ConflictEntry {
+func (s *Scanner) addConflicts(gen uint64, conflicts []models.ConflictEntry) []models.ConflictEntry {
 	if len(conflicts) == 0 {
 		return nil
 	}
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
+	// A scan stopped and replaced writes nothing into the new one's lists.
+	if gen != s.dataGen {
+		return nil
+	}
 
 	existing := make(map[string]bool, len(s.state.Conflicts))
 	for _, c := range s.state.Conflicts {
@@ -2305,7 +2321,7 @@ func (s *Scanner) lookupVendor(macStr string) string {
 }
 
 // backgroundProtocolListeners continuously listens for protocol advertisements
-func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
+func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 	var backoff retryBackoff
 	for {
 		select {
@@ -2332,6 +2348,10 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenHSRP(s.iface.Name, 30*time.Second, bg, s.mode())
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
+				if gen != s.dataGen {
+					s.state.Mu.Unlock()
+					return
+				}
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.HSRPEntries, entries, func(e models.HSRPEntry) string { return fmt.Sprintf("%d-%d-%s", e.Version, e.Group, e.SourceIP) })
 				s.state.HSRPEntries = deduplicateHSRP(append(s.state.HSRPEntries, entries...))
@@ -2350,6 +2370,10 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenVRRP(s.iface.Name, 30*time.Second, bg, s.mode())
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
+				if gen != s.dataGen {
+					s.state.Mu.Unlock()
+					return
+				}
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.VRRPEntries, entries, func(e models.VRRPEntry) string { return fmt.Sprintf("%d-%s", e.RouterID, e.SourceIP) })
 				s.state.VRRPEntries = deduplicateVRRP(append(s.state.VRRPEntries, entries...))
@@ -2368,6 +2392,10 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenLLDP(s.iface.Name, 30*time.Second, bg)
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
+				if gen != s.dataGen {
+					s.state.Mu.Unlock()
+					return
+				}
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.LLDPNeighbors, entries, func(e models.LLDPNeighbor) string { return e.ChassisID + "-" + e.PortID })
 				s.state.LLDPNeighbors = deduplicateLLDP(append(s.state.LLDPNeighbors, entries...))
@@ -2386,6 +2414,10 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenCDP(s.iface.Name, 30*time.Second, bg)
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
+				if gen != s.dataGen {
+					s.state.Mu.Unlock()
+					return
+				}
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.CDPNeighbors, entries, func(e models.CDPNeighbor) string { return e.DeviceID + "-" + e.PortID })
 				s.state.CDPNeighbors = deduplicateCDP(append(s.state.CDPNeighbors, entries...))
@@ -2430,7 +2462,7 @@ const reverifyInterval = 30 * time.Second
 
 // reverifyLoop runs reverifyHostsAndConflicts every reverifyInterval until bg
 // closes. A pass that takes longer than the interval delays the next one.
-func (s *Scanner) reverifyLoop(bg <-chan struct{}) {
+func (s *Scanner) reverifyLoop(gen uint64, bg <-chan struct{}) {
 	t := time.NewTicker(reverifyInterval)
 	defer t.Stop()
 	for {
@@ -2438,26 +2470,26 @@ func (s *Scanner) reverifyLoop(bg <-chan struct{}) {
 		case <-bg:
 			return
 		case <-t.C:
-			s.reverifyHostsAndConflicts()
+			s.reverifyHostsAndConflicts(gen)
 		}
 	}
 }
 
-func (s *Scanner) reverifyHostsAndConflicts() {
+func (s *Scanner) reverifyHostsAndConflicts(gen uint64) {
 	s.bgScanBegin()
 	defer s.bgScanEnd()
 	// Each family only in a mode that includes it: the mode can be changed
 	// from the UI while both addresses are known.
 	mode := s.mode()
 	if s.localIP != nil && mode != models.IPModeIPv6 {
-		s.reverifyIPv4()
+		s.reverifyIPv4(gen)
 	}
 	if s.linkLocalIPv6 != nil && mode != models.IPModeIPv4 {
-		s.reverifyIPv6()
+		s.reverifyIPv6(gen)
 	}
 }
 
-func (s *Scanner) reverifyIPv6() {
+func (s *Scanner) reverifyIPv6(gen uint64) {
 	// Send NDP multicast and collect responses. The echo goes out from both
 	// the link-local and the global address: nodes answer from the address
 	// of the same scope, so from link-local alone the global addresses the
@@ -2492,6 +2524,9 @@ func (s *Scanner) reverifyIPv6() {
 
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
+	if gen != s.dataGen {
+		return
+	}
 
 	s.hostMissMu.Lock()
 	rm := make(map[string]bool)
@@ -2557,7 +2592,7 @@ func (s *Scanner) reverifyIPv6() {
 	pruneMailed(s.emailedNDPKeys, time.Now())
 }
 
-func (s *Scanner) reverifyIPv4() {
+func (s *Scanner) reverifyIPv4(gen uint64) {
 
 	s.state.Mu.RLock()
 	var ips []net.IP
@@ -2659,6 +2694,9 @@ func (s *Scanner) reverifyIPv4() {
 
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
+	if gen != s.dataGen {
+		return
+	}
 
 	// Update miss counts for IPv4 hosts and decide removals
 	s.hostMissMu.Lock()
@@ -2988,7 +3026,7 @@ func (s *Scanner) reclassifyLive(currentMACs map[string]map[string]bool, now tim
 }
 
 // backgroundARPMonitor continuously monitors ARP traffic for spoofing
-func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
+func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 	if s.arpResult == nil {
 		return
 	}
@@ -3025,7 +3063,7 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 		backoff.ok("ARP monitor")
 
 		// Passively learn newly-appeared hosts and subnets from observed traffic.
-		s.ingestObserved(observed, baseline)
+		s.ingestObserved(gen, observed, baseline)
 
 		if len(alerts) > 0 {
 			var alertMACs []string
@@ -3035,6 +3073,10 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 			vendors := s.vendorsFor(alertMACs)
 			var newARPAlerts []models.ARPSpoofAlert
 			s.state.Mu.Lock()
+			if gen != s.dataGen {
+				s.state.Mu.Unlock()
+				return
+			}
 			for _, a := range alerts {
 				// The type is part of the key: a MAC flap (critical) after a
 				// spoof (warning) by the same MAC is an alert of its own.
@@ -3230,7 +3272,7 @@ func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6Server
 }
 
 // backgroundNDPMonitor continuously monitors NDP traffic for spoofing
-func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
+func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 	if s.ndpResult == nil {
 		return
 	}
@@ -3256,7 +3298,7 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 		backoff.ok("NDP monitor")
 
 		// Passively learn newly-appeared IPv6 hosts and subnets.
-		s.ingestObservedV6(observed, baseline)
+		s.ingestObservedV6(gen, observed, baseline)
 
 		if len(alerts) > 0 {
 			var alertMACs []string
@@ -3266,6 +3308,10 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 			vendors := s.vendorsFor(alertMACs)
 			var newNDPAlerts []models.NDPSpoofAlert
 			s.state.Mu.Lock()
+			if gen != s.dataGen {
+				s.state.Mu.Unlock()
+				return
+			}
 			for _, a := range alerts {
 				// The type is part of the key: a MAC flap (critical) after a
 				// spoof (warning) by the same MAC is an alert of its own.

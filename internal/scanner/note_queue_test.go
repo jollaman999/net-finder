@@ -58,10 +58,10 @@ func TestHostAddedAfterScanIsServiceScanned(t *testing.T) {
 	}
 	waitNote(1)
 
-	s.addHosts([]models.HostEntry{{IP: "2001:db8::2", IPVersion: 6}, {IP: "2001:db8::3", IPVersion: 6}})
+	s.addHosts(0, []models.HostEntry{{IP: "2001:db8::2", IPVersion: 6}, {IP: "2001:db8::3", IPVersion: 6}})
 	waitNote(3)
 	// A host already scanned, or added again, is not scanned twice.
-	s.addHosts([]models.HostEntry{{IP: "2001:db8::2", IPVersion: 6}})
+	s.addHosts(0, []models.HostEntry{{IP: "2001:db8::2", IPVersion: 6}})
 	time.Sleep(200 * time.Millisecond)
 	if total, _, running := noteCounts(s); total != 3 || running {
 		t.Fatalf("after a repeat: total=%d running=%v, want 3 false", total, running)
@@ -72,7 +72,7 @@ func TestHostAddedAfterScanIsServiceScanned(t *testing.T) {
 // after a new Start the old one's queue is dropped: nothing is queued then.
 func TestNoteQueueClosedOutsideNoteScan(t *testing.T) {
 	s := loopbackScanner(t)
-	s.addHosts([]models.HostEntry{{IP: "2001:db8::9", IPVersion: 6}})
+	s.addHosts(0, []models.HostEntry{{IP: "2001:db8::9", IPVersion: 6}})
 	s.noteScanMu.RLock()
 	n, sig := len(s.noteQueue), s.noteQueueSig
 	s.noteScanMu.RUnlock()

@@ -40,7 +40,7 @@ func TestPassiveLearningIsBounded(t *testing.T) {
 	for i := 0; i < 10; i++ { // private senders in ten /24s
 		observed[net.IPv4(10, 77, byte(i), 9).String()] = senderMAC(2000 + i)
 	}
-	s.ingestObserved(observed, map[string][]string{})
+	s.ingestObserved(0, observed, map[string][]string{})
 
 	s.subnetsMu.RLock()
 	learned, total := s.learnedV4, len(s.subnets)
@@ -67,11 +67,11 @@ func TestPassiveHostsPerWindowBounded(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		observed[net.IPv4(10, 9, byte(1+i/200), byte(1+i%200)).String()] = senderMAC(i)
 	}
-	s.ingestObserved(observed, map[string][]string{})
+	s.ingestObserved(0, observed, map[string][]string{})
 	if n := len(s.GetHosts()); n != maxNewHostsWindow {
 		t.Fatalf("%d hosts listed in one window, want %d", n, maxNewHostsWindow)
 	}
-	s.ingestObserved(observed, map[string][]string{})
+	s.ingestObserved(0, observed, map[string][]string{})
 	if n := len(s.GetHosts()); n != 2*maxNewHostsWindow {
 		t.Fatalf("%d hosts after two windows, want %d", n, 2*maxNewHostsWindow)
 	}
@@ -104,5 +104,31 @@ func TestProtoListsBounded(t *testing.T) {
 	list, _ = capEntries(list, nil)
 	if list[0].SysName != "renamed" {
 		t.Errorf("known neighbour not updated past the bound")
+	}
+}
+
+// A watch of a scan that was stopped and replaced still returns the frames it
+// caught in its last window; what it found is not written into the new scan.
+func TestOldScanWritesNothingIntoTheNewOne(t *testing.T) {
+	_, known, _ := net.ParseCIDR("192.0.2.0/24")
+	s := passiveScanner(t, known)
+	s.state.Mu.Lock()
+	s.dataGen = 2
+	s.state.Mu.Unlock()
+
+	old := uint64(1)
+	s.ingestObserved(old, map[string]string{"192.0.2.7": senderMAC(7)}, map[string][]string{})
+	if got := s.addHosts(old, []models.HostEntry{{IP: "192.0.2.8", IPVersion: 4}}); got != nil {
+		t.Errorf("old scan added hosts %v", got)
+	}
+	if got := s.addConflicts(old, []models.ConflictEntry{{IP: "192.0.2.9", MACs: []string{senderMAC(1), senderMAC(2)}}}); got != nil {
+		t.Errorf("old scan added conflicts %v", got)
+	}
+	if hosts := s.GetHosts(); len(hosts) != 0 {
+		t.Fatalf("new scan's hosts = %v, want none", hosts)
+	}
+	s.ingestObserved(2, map[string]string{"192.0.2.7": senderMAC(7)}, map[string][]string{})
+	if hosts := s.GetHosts(); len(hosts) != 1 {
+		t.Fatalf("current scan's own write lost: %v", hosts)
 	}
 }

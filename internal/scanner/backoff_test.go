@@ -45,8 +45,8 @@ func TestBackgroundLoopsBackOffOnCaptureFailure(t *testing.T) {
 	bg := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); s.backgroundProtocolListeners(bg) }()
-	go func() { defer wg.Done(); s.backgroundARPMonitor(bg) }()
+	go func() { defer wg.Done(); s.backgroundProtocolListeners(0, bg) }()
+	go func() { defer wg.Done(); s.backgroundARPMonitor(0, bg) }()
 	time.Sleep(2 * time.Second)
 	close(bg)
 	wg.Wait()
