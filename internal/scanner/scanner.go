@@ -793,12 +793,11 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	if s.mode() != models.IPModeIPv4 {
 		go s.backgroundNDPMonitor(bg)
 	}
-	// The ARP monitor starts the re-verification loop; with no ARP monitor
-	// (IPv6 only) start it here, or IPv6 hosts, alerts and baselines are never
-	// re-checked and only grow.
-	if s.mode() == models.IPModeIPv6 {
-		go s.reverifyLoop(bg)
-	}
+	// Re-verify hosts and conflicts every ~30s in a goroutine of its own,
+	// whatever the mode. It used to be started by the ARP monitor, which
+	// returns at once when there was no ARP scan (no IPv4 address, or the
+	// scan failed), and then IPv6 hosts and alerts were never re-checked.
+	go s.reverifyLoop(bg)
 
 	// Background note resolution (full port scan -> HTTP title)
 	go s.backgroundResolveNotes(gen, bg)
@@ -2946,12 +2945,6 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 		}
 		s.state.Mu.RUnlock()
 	}
-
-	// Re-verify hosts and conflicts every ~30s in a goroutine of its own.
-	// It used to run inline every sixth cycle, and while its ARP probes went
-	// out (10/s, so N hosts took N/10 s) no capture was open: spoofing in that
-	// window went unseen.
-	go s.reverifyLoop(bg)
 
 	var backoff retryBackoff
 	for {
