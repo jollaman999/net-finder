@@ -1,6 +1,6 @@
 services:
   net-finder:
-    image: jollaman999/net-finder:4.1.4
+    image: jollaman999/net-finder:4.1.5
     container_name: net-finder
     network_mode: host
     cap_add:
