@@ -12,6 +12,10 @@ import "time"
 // within globalWindow, every further attempt waits globalDelay before its
 // password is checked. That slows guessing from many addresses at once
 // without locking out the admin, who still gets in with the right password.
+//
+// A successful login takes back only the failures from its address that
+// named the same user, so logging in as oneself does not clear the guesses
+// at another user's password from there.
 const (
 	ipFreeFails  = 5
 	ipBaseLock   = time.Minute
@@ -23,7 +27,9 @@ const (
 )
 
 type ipState struct {
-	fails     int
+	fails int
+	// byUser splits fails by the username each attempt named.
+	byUser    map[string]int
 	lockUntil time.Time
 	last      time.Time
 }
@@ -37,6 +43,7 @@ type limiter struct {
 // attempt is one attempt counted by reserve, until failed or passed settles it.
 type attempt struct {
 	ip    string
+	user  string
 	at    time.Time
 	state *ipState
 	// lock is how long the lock this attempt started lasts, 0 if it started none.
@@ -61,22 +68,23 @@ func (l *limiter) prune(now time.Time) {
 	}
 }
 
-// reserve counts an attempt from ip as a failure, or returns false while ip
-// is locked out.
-func (l *limiter) reserve(ip string, now time.Time) (*attempt, bool) {
+// reserve counts an attempt from ip at user's password as a failure, or
+// returns false while ip is locked out.
+func (l *limiter) reserve(ip, user string, now time.Time) (*attempt, bool) {
 	l.prune(now)
 	s := l.ips[ip]
 	if s != nil && now.Before(s.lockUntil) {
 		return nil, false
 	}
-	a := &attempt{ip: ip, at: now, slow: len(l.recent) >= globalFails}
+	a := &attempt{ip: ip, user: user, at: now, slow: len(l.recent) >= globalFails}
 	l.recent = append(l.recent, now)
 	if s == nil {
-		s = &ipState{}
+		s = &ipState{byUser: make(map[string]int)}
 		l.ips[ip] = s
 	}
 	a.state = s
 	s.fails++
+	s.byUser[user]++
 	s.last = now
 	if over := s.fails - ipFreeFails; over >= 0 {
 		a.lock = min(ipBaseLock<<min(over, 4), ipMaxLock) // 1, 2, 4, 8, then 15 minutes
@@ -111,13 +119,31 @@ func (l *limiter) passed(a *attempt) {
 	if l.ips[a.ip] != s {
 		return
 	}
-	s.fails--
+	if s.byUser[a.user] > 0 {
+		s.fails--
+		s.byUser[a.user]--
+		if s.byUser[a.user] == 0 {
+			delete(s.byUser, a.user)
+		}
+	}
 	if a.lock > 0 && s.lockUntil.Equal(a.at.Add(a.lock)) {
 		s.lockUntil = a.prevLock
 	}
 }
 
-func (l *limiter) succeed(ip string) { delete(l.ips, ip) }
+// succeed takes back the failures from ip that named user, after user logged
+// in from there. The address is forgotten once no failure is left.
+func (l *limiter) succeed(ip, user string) {
+	s := l.ips[ip]
+	if s == nil {
+		return
+	}
+	s.fails -= s.byUser[user]
+	delete(s.byUser, user)
+	if s.fails <= 0 {
+		delete(l.ips, ip)
+	}
+}
 
 // RetryAfter is how long ip must wait before its next login is accepted.
 func (m *Manager) RetryAfter(ip string) time.Duration {

@@ -853,3 +853,147 @@ func TestDamagedFileMovedAwayAndReset(t *testing.T) {
 		t.Fatalf("after moving the file away and resetting: %q %v", pending, err)
 	}
 }
+
+// A user's own login from an address clears only that user's failures: the
+// guesses at another user's password from there keep counting.
+func TestRateLimitOtherUserLogin(t *testing.T) {
+	m, admin, _, _ := setUp(t)
+	const ip = "192.0.2.90"
+	m.sleep = func(time.Duration) {}
+	if _, err := m.AddUser(admin.Token, "correct horse", "viewer", "viewer password", RoleViewer, "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	guesses := 0
+	for round := 0; round < 10; round++ {
+		for range ipFreeFails - 1 {
+			_, err := m.Login("admin", "guess", ip)
+			if errors.Is(err, ErrRateLimited) {
+				if guesses != ipFreeFails {
+					t.Fatalf("locked after %d guesses, want %d", guesses, ipFreeFails)
+				}
+				if d := m.RetryAfter(ip); d != ipBaseLock {
+					t.Errorf("retry after %v, want %v", d, ipBaseLock)
+				}
+				return
+			}
+			if !errors.Is(err, ErrBadCredentials) {
+				t.Fatalf("guess %d: %v", guesses+1, err)
+			}
+			guesses++
+		}
+		if _, err := m.Login("viewer", "viewer password", ip); err != nil && !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("viewer login: %v", err)
+		}
+	}
+	t.Fatalf("%d guesses at the admin password from one address and no lock", guesses)
+}
+
+// A request that passed the administrator check is refused, and writes
+// nothing, when its actor is demoted or deleted while its password is being
+// checked.
+func TestUserChangeByActorChangedMeanwhile(t *testing.T) {
+	const cur, ip = "correct horse", "192.0.2.1"
+	cases := []struct {
+		name      string
+		meanwhile func(m *Manager, admin *Session) error
+		do        func(m *Manager, bob *Session) error
+		want      []User
+	}{
+		{"demoted, promotes self",
+			func(m *Manager, admin *Session) error {
+				_, err := m.UpdateUser(admin.Token, cur, "bob", RoleViewer, "", ip)
+				return err
+			},
+			func(m *Manager, bob *Session) error {
+				_, err := m.UpdateUser(bob.Token, "bob password", "bob", RoleAdmin, "", "192.0.2.2")
+				return err
+			},
+			[]User{{"admin", RoleAdmin}, {"bob", RoleViewer}, {"carol", RoleViewer}}},
+		{"deleted, adds an admin",
+			func(m *Manager, admin *Session) error {
+				return m.DeleteUser(admin.Token, cur, "bob", ip)
+			},
+			func(m *Manager, bob *Session) error {
+				_, err := m.AddUser(bob.Token, "bob password", "eve", "eve password", RoleAdmin, "192.0.2.2")
+				return err
+			},
+			[]User{{"admin", RoleAdmin}, {"carol", RoleViewer}}},
+		{"demoted, deletes a user",
+			func(m *Manager, admin *Session) error {
+				_, err := m.UpdateUser(admin.Token, cur, "bob", RoleViewer, "", ip)
+				return err
+			},
+			func(m *Manager, bob *Session) error {
+				return m.DeleteUser(bob.Token, "bob password", "carol", "192.0.2.2")
+			},
+			[]User{{"admin", RoleAdmin}, {"bob", RoleViewer}, {"carol", RoleViewer}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m, admin, _, _ := setUp(t)
+			if _, err := m.AddUser(admin.Token, cur, "bob", "bob password", RoleAdmin, ip); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.AddUser(admin.Token, cur, "carol", "carol password", RoleViewer, ip); err != nil {
+				t.Fatal(err)
+			}
+			bob, err := m.Login("bob", "bob password", "192.0.2.2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Past the global threshold every check waits in m.sleep, after
+			// the administrator check and before the password is checked.
+			for i := range globalFails {
+				m.Login("nobody", "bad password", fmt.Sprintf("198.51.100.%d", i+1))
+			}
+			var meanwhile func()
+			m.sleep = func(time.Duration) {
+				if f := meanwhile; f != nil {
+					meanwhile = nil
+					f()
+				}
+			}
+			meanwhile = func() {
+				if err := c.meanwhile(m, admin); err != nil {
+					t.Errorf("meanwhile: %v", err)
+				}
+			}
+			if err := c.do(m, bob); !errors.Is(err, ErrForbidden) && !errors.Is(err, ErrNotSetup) {
+				t.Errorf("request of a changed actor: %v", err)
+			}
+			if got := m.Users(); !slices.Equal(got, c.want) {
+				t.Errorf("users = %v, want %v", got, c.want)
+			}
+			var n int64
+			if err := m.db.Model(&account{}).Count(&n).Error; err != nil || int(n) != len(c.want) {
+				t.Errorf("%d users in the table (%v), want %d", n, err, len(c.want))
+			}
+		})
+	}
+}
+
+// Sessions left without a logout go when a new one is opened.
+func TestAbandonedSessionsPruned(t *testing.T) {
+	m, s, now, _ := setUp(t)
+	idle, err := m.Login("admin", "correct horse", "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(sessionIdle - time.Hour)
+	if m.Session(s.Token) == nil {
+		t.Fatal("session expired early")
+	}
+	*now = now.Add(2 * time.Hour) // idle past sessionIdle, s used an hour ago
+	fresh, err := m.Login("admin", "correct horse", "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, idleKept := m.sessions[idle.Token]
+	_, sKept := m.sessions[s.Token]
+	_, freshKept := m.sessions[fresh.Token]
+	m.mu.Unlock()
+	if idleKept || !sKept || !freshKept {
+		t.Errorf("after a new login: idle kept %v, used kept %v, new kept %v; want false, true, true", idleKept, sKept, freshKept)
+	}
+}

@@ -347,13 +347,20 @@ func (m *Manager) SetupPending() bool {
 func (m *Manager) Login(username, password, ip string) (*Session, error) {
 	now := m.now()
 	m.mu.Lock()
-	try, allowed := m.limit.reserve(ip, now)
+	initPass := m.initPass
+	setup := initPass != "" && (len(m.users) == 0 || username == "")
+	// Failures count per username, so a login clears only the guesses at its
+	// own password. Guesses at the initial password count as one, whatever
+	// username came with them.
+	key := username
+	if setup {
+		key = ""
+	}
+	try, allowed := m.limit.reserve(ip, key, now)
 	if !allowed {
 		m.mu.Unlock()
 		return nil, ErrRateLimited
 	}
-	initPass := m.initPass
-	setup := initPass != "" && (len(m.users) == 0 || username == "")
 	acct := m.userLocked(username)
 	m.mu.Unlock()
 	m.slowDown(try)
@@ -378,7 +385,7 @@ func (m *Manager) Login(username, password, ip string) (*Session, error) {
 		return nil, ErrBadCredentials
 	}
 	m.limit.passed(try)
-	m.limit.succeed(ip)
+	m.limit.succeed(ip, key)
 	// The user may have changed while the hash ran.
 	if !setup && !sameUser(m.userLocked(username), acct) {
 		m.mu.Unlock()
@@ -511,10 +518,21 @@ func (m *Manager) hash(password string) (string, error) {
 	return string(h), nil
 }
 
+// newSessionLocked opens a session, first dropping the ones that expired
+// without a logout.
 func (m *Manager) newSessionLocked(now time.Time) *Session {
+	for t, old := range m.sessions {
+		if old.expired(now) {
+			delete(m.sessions, t)
+		}
+	}
 	s := &Session{Token: rand.Text() + rand.Text(), CSRF: rand.Text() + rand.Text(), created: now, lastSeen: now}
 	m.sessions[s.Token] = s
 	return s
+}
+
+func (s *Session) expired(now time.Time) bool {
+	return now.Sub(s.lastSeen) > sessionIdle || now.Sub(s.created) > sessionMax
 }
 
 // Session returns the live session for token and marks it used, or nil.
@@ -529,7 +547,7 @@ func (m *Manager) Session(token string) *Session {
 	if s == nil {
 		return nil
 	}
-	if now.Sub(s.lastSeen) > sessionIdle || now.Sub(s.created) > sessionMax {
+	if s.expired(now) {
 		delete(m.sessions, token)
 		return nil
 	}
@@ -657,7 +675,7 @@ func (m *Manager) checkCurrent(token, password, ip string, admin bool) (*account
 		return nil, ErrForbidden
 	}
 	// A stolen session must not be able to guess the password here either.
-	try, allowed := m.limit.reserve(ip, now)
+	try, allowed := m.limit.reserve(ip, acct.Username, now)
 	if !allowed {
 		m.mu.Unlock()
 		return nil, ErrRateLimited
@@ -671,6 +689,24 @@ func (m *Manager) checkCurrent(token, password, ip string, admin bool) (*account
 		return nil, ErrBadCredentials
 	}
 	return acct, nil
+}
+
+// stillAdminLocked checks again, right before a write, that token is still
+// actor's session and actor still an administrator: a change made while the
+// password was being checked may have taken that away.
+func (m *Manager) stillAdminLocked(token string, actor *account) error {
+	s := m.sessions[token]
+	if s == nil || s.Setup {
+		return ErrNotSetup
+	}
+	cur := m.userLocked(s.Username)
+	if cur == nil {
+		return ErrNotSetup
+	}
+	if !sameUser(cur, actor) || cur.Role != RoleAdmin {
+		return ErrForbidden
+	}
+	return nil
 }
 
 // Users lists the users.
@@ -694,7 +730,8 @@ func (m *Manager) AddUser(token, current, username, password, role, ip string) (
 	if !ValidRole(role) {
 		return User{}, fmt.Errorf("%w: unknown role %q", ErrBadInput, role)
 	}
-	if _, err := m.checkCurrent(token, current, ip, true); err != nil {
+	actor, err := m.checkCurrent(token, current, ip, true)
+	if err != nil {
 		return User{}, err
 	}
 	h, err := m.hash(password)
@@ -704,6 +741,9 @@ func (m *Manager) AddUser(token, current, username, password, role, ip string) (
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.stillAdminLocked(token, actor); err != nil {
+		return User{}, err
+	}
 	if m.userLocked(username) != nil {
 		return User{}, ErrUserExists
 	}
@@ -733,12 +773,12 @@ func (m *Manager) UpdateUser(token, current, username, role, password, ip string
 	if role == "" && password == "" {
 		return User{}, fmt.Errorf("%w: nothing to change", ErrBadInput)
 	}
-	if _, err := m.checkCurrent(token, current, ip, true); err != nil {
+	actor, err := m.checkCurrent(token, current, ip, true)
+	if err != nil {
 		return User{}, err
 	}
 	var fresh string
 	if password != "" {
-		var err error
 		if fresh, err = m.hash(password); err != nil {
 			return User{}, err
 		}
@@ -746,6 +786,9 @@ func (m *Manager) UpdateUser(token, current, username, role, password, ip string
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.stillAdminLocked(token, actor); err != nil {
+		return User{}, err
+	}
 	old := m.userLocked(username)
 	if old == nil {
 		return User{}, ErrNoUser
@@ -774,11 +817,15 @@ func (m *Manager) UpdateUser(token, current, username, role, password, ip string
 // DeleteUser removes a user, for an administrator who gives their current
 // password. The user's sessions end.
 func (m *Manager) DeleteUser(token, current, username, ip string) error {
-	if _, err := m.checkCurrent(token, current, ip, true); err != nil {
+	actor, err := m.checkCurrent(token, current, ip, true)
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.stillAdminLocked(token, actor); err != nil {
+		return err
+	}
 	old := m.userLocked(username)
 	if old == nil {
 		return ErrNoUser
