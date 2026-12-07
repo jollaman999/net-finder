@@ -2281,13 +2281,13 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenHSRP(s.iface.Name, 30*time.Second, bg, s.mode())
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
-				before := len(s.state.HSRPEntries)
+				// Only the entries not known before are mailed.
+				added := newEntries(s.state.HSRPEntries, entries, func(e models.HSRPEntry) string { return fmt.Sprintf("%d-%d-%s", e.Version, e.Group, e.SourceIP) })
 				s.state.HSRPEntries = deduplicateHSRP(append(s.state.HSRPEntries, entries...))
-				after := len(s.state.HSRPEntries)
 				s.state.Mu.Unlock()
-				if after > before {
+				if len(added) > 0 {
 					protoMu.Lock()
-					newHSRP = entries
+					newHSRP = added
 					protoMu.Unlock()
 				}
 			}
@@ -2298,13 +2298,13 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenVRRP(s.iface.Name, 30*time.Second, bg, s.mode())
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
-				before := len(s.state.VRRPEntries)
+				// Only the entries not known before are mailed.
+				added := newEntries(s.state.VRRPEntries, entries, func(e models.VRRPEntry) string { return fmt.Sprintf("%d-%s", e.RouterID, e.SourceIP) })
 				s.state.VRRPEntries = deduplicateVRRP(append(s.state.VRRPEntries, entries...))
-				after := len(s.state.VRRPEntries)
 				s.state.Mu.Unlock()
-				if after > before {
+				if len(added) > 0 {
 					protoMu.Lock()
-					newVRRP = entries
+					newVRRP = added
 					protoMu.Unlock()
 				}
 			}
@@ -2315,13 +2315,13 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenLLDP(s.iface.Name, 30*time.Second, bg)
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
-				before := len(s.state.LLDPNeighbors)
+				// Only the entries not known before are mailed.
+				added := newEntries(s.state.LLDPNeighbors, entries, func(e models.LLDPNeighbor) string { return e.ChassisID + "-" + e.PortID })
 				s.state.LLDPNeighbors = deduplicateLLDP(append(s.state.LLDPNeighbors, entries...))
-				after := len(s.state.LLDPNeighbors)
 				s.state.Mu.Unlock()
-				if after > before {
+				if len(added) > 0 {
 					protoMu.Lock()
-					newLLDP = entries
+					newLLDP = added
 					protoMu.Unlock()
 				}
 			}
@@ -2332,13 +2332,13 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 			entries, _ := protocol.ListenCDP(s.iface.Name, 30*time.Second, bg)
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
-				before := len(s.state.CDPNeighbors)
+				// Only the entries not known before are mailed.
+				added := newEntries(s.state.CDPNeighbors, entries, func(e models.CDPNeighbor) string { return e.DeviceID + "-" + e.PortID })
 				s.state.CDPNeighbors = deduplicateCDP(append(s.state.CDPNeighbors, entries...))
-				after := len(s.state.CDPNeighbors)
 				s.state.Mu.Unlock()
-				if after > before {
+				if len(added) > 0 {
 					protoMu.Lock()
-					newCDP = entries
+					newCDP = added
 					protoMu.Unlock()
 				}
 			}
@@ -3243,6 +3243,22 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 			}
 		}
 	}
+}
+
+// newEntries returns the entries whose key is not among known's, each once.
+func newEntries[T any](known, entries []T, key func(T) string) []T {
+	seen := make(map[string]bool, len(known)+len(entries))
+	for _, e := range known {
+		seen[key(e)] = true
+	}
+	var out []T
+	for _, e := range entries {
+		if k := key(e); !seen[k] {
+			seen[k] = true
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // Deduplication helpers
