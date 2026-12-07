@@ -2981,10 +2981,13 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 			var newARPAlerts []models.ARPSpoofAlert
 			s.state.Mu.Lock()
 			for _, a := range alerts {
-				key := a.IP + ":" + a.NewMAC
+				// The type is part of the key: a MAC flap (critical) after a
+				// spoof (warning) by the same MAC is an alert of its own.
+				key := a.AlertType + ":" + a.IP + ":" + a.NewMAC
 				merged := false
 				for i := range s.state.ARPAlerts {
-					eKey := s.state.ARPAlerts[i].IP + ":" + s.state.ARPAlerts[i].NewMAC
+					e := s.state.ARPAlerts[i]
+					eKey := e.AlertType + ":" + e.IP + ":" + e.NewMAC
 					if eKey == key {
 						s.state.ARPAlerts[i].Count += a.Count
 						s.state.ARPAlerts[i].Timestamp = a.Timestamp
@@ -3209,10 +3212,13 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 			var newNDPAlerts []models.NDPSpoofAlert
 			s.state.Mu.Lock()
 			for _, a := range alerts {
-				key := a.IP + ":" + a.NewMAC
+				// The type is part of the key: a MAC flap (critical) after a
+				// spoof (warning) by the same MAC is an alert of its own.
+				key := a.AlertType + ":" + a.IP + ":" + a.NewMAC
 				merged := false
 				for i := range s.state.NDPAlerts {
-					eKey := s.state.NDPAlerts[i].IP + ":" + s.state.NDPAlerts[i].NewMAC
+					e := s.state.NDPAlerts[i]
+					eKey := e.AlertType + ":" + e.IP + ":" + e.NewMAC
 					if eKey == key {
 						s.state.NDPAlerts[i].Count += a.Count
 						s.state.NDPAlerts[i].Timestamp = a.Timestamp
