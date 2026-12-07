@@ -2378,6 +2378,15 @@ func (s *Scanner) reverifyIPv6() {
 	}
 	ndpResult.Mu.Unlock()
 
+	// Vendors may be looked up online: not under state.Mu.
+	var seenMACs []string
+	for _, set := range currentMACs {
+		for m := range set {
+			seenMACs = append(seenMACs, m)
+		}
+	}
+	vendors := s.vendorsFor(seenMACs)
+
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
 
@@ -2411,13 +2420,7 @@ func (s *Scanner) reverifyIPv6() {
 		s.state.Hosts = kept
 	}
 
-	var seenMACs []string
-	for _, set := range currentMACs {
-		for m := range set {
-			seenMACs = append(seenMACs, m)
-		}
-	}
-	s.adoptReprobedMACs(6, currentMACs, s.vendorsFor(seenMACs))
+	s.adoptReprobedMACs(6, currentMACs, vendors)
 	hostMAC := make(map[string]string)
 	for _, h := range s.state.Hosts {
 		if h.IPVersion == 6 {
