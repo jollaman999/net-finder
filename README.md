@@ -150,7 +150,7 @@ The web dashboard opens automatically at `https://localhost:9090` (or your chose
 
 Change the username or password in the Account tab of the settings screen. If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
 
-A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes, and no more than 20 failures are accepted per 15 minutes in all.
+A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes. Past 20 failures in 15 minutes from all addresses together, each login attempt is slowed down by a second; a right password still gets in.
 
 ### Logs
 

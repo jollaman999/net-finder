@@ -2,9 +2,13 @@ package auth
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -213,6 +217,27 @@ func TestVerifyPassword(t *testing.T) {
 	if m.Session(s.Token) == nil {
 		t.Fatal("a wrong password ended the session")
 	}
+
+	// A right password after ipFreeFails-1 wrong ones does not lock the
+	// address, nor does it clear the failures before it.
+	ip = "192.0.2.61"
+	for i := 0; i < ipFreeFails-1; i++ {
+		if err := m.VerifyPassword(s.Token, "wrong", ip); !errors.Is(err, ErrBadCredentials) {
+			t.Fatalf("try %d: %v", i+1, err)
+		}
+	}
+	if err := m.VerifyPassword(s.Token, "correct horse", ip); err != nil {
+		t.Fatalf("right password after %d failures: %v", ipFreeFails-1, err)
+	}
+	if d := m.RetryAfter(ip); d != 0 {
+		t.Fatalf("right password locked the address for %v", d)
+	}
+	if err := m.VerifyPassword(s.Token, "wrong", ip); !errors.Is(err, ErrBadCredentials) {
+		t.Fatal(err)
+	}
+	if d := m.RetryAfter(ip); d != ipBaseLock {
+		t.Errorf("retry after %v, want %v", d, ipBaseLock)
+	}
 }
 
 func TestLogout(t *testing.T) {
@@ -266,21 +291,130 @@ func TestRateLimitPerIP(t *testing.T) {
 	}
 }
 
+// Wrong passwords sent at once from one address get no more checks than
+// ones sent one after another. The test holds every hash slot so all the
+// attempts are in flight together before any of them can fail.
+func TestRateLimitConcurrent(t *testing.T) {
+	const tries = 40
+	cases := []struct {
+		name string
+		try  func(m *Manager, s *Session, ip string) error
+	}{
+		{"login", func(m *Manager, _ *Session, ip string) error {
+			_, err := m.Login("admin", "bad", ip)
+			return err
+		}},
+		{"verify", func(m *Manager, s *Session, ip string) error {
+			return m.VerifyPassword(s.Token, "bad password", ip)
+		}},
+		{"change", func(m *Manager, s *Session, ip string) error {
+			_, err := m.ChangeAccount(s.Token, "bad password", "root", "new password", ip)
+			return err
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m, s, _, _ := setUp(t)
+			ip := "192.0.2.70"
+			for range cap(m.hashSlots) {
+				m.hashSlots <- struct{}{}
+			}
+			var limited, bad, other atomic.Int32
+			var wg sync.WaitGroup
+			for range tries {
+				wg.Go(func() {
+					switch err := c.try(m, s, ip); {
+					case errors.Is(err, ErrRateLimited):
+						limited.Add(1)
+					case errors.Is(err, ErrBadCredentials):
+						bad.Add(1)
+					default:
+						other.Add(1)
+					}
+				})
+			}
+			for i := 0; i < 200 && limited.Load() < tries-ipFreeFails; i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			for range cap(m.hashSlots) {
+				<-m.hashSlots
+			}
+			wg.Wait()
+			if bad.Load() != ipFreeFails || limited.Load() != tries-ipFreeFails || other.Load() != 0 {
+				t.Fatalf("%d wrong, %d refused, %d other; want %d wrong and %d refused",
+					bad.Load(), limited.Load(), other.Load(), ipFreeFails, tries-ipFreeFails)
+			}
+			if d := m.RetryAfter(ip); d != ipBaseLock {
+				t.Errorf("retry after %v, want %v", d, ipBaseLock)
+			}
+		})
+	}
+}
+
+// Past globalFails failures from many addresses every attempt waits
+// globalDelay, but none is refused for that: the admin still gets in.
 func TestRateLimitGlobal(t *testing.T) {
 	m, _, now, _ := setUp(t)
-	for i := 0; i < globalFails; i++ {
-		ip := "192.0.2." + string(rune('A'+i)) // a different address each time
+	var slept []time.Duration
+	m.sleep = func(d time.Duration) {
+		slept = append(slept, d)
+		*now = now.Add(d)
+	}
+	bad := func(ip string) {
+		t.Helper()
 		if _, err := m.Login("admin", "bad", ip); !errors.Is(err, ErrBadCredentials) {
-			t.Fatalf("try %d: %v", i+1, err)
+			t.Fatalf("wrong password from %s: %v", ip, err)
 		}
+	}
+	good := func(ip string) {
+		t.Helper()
+		if _, err := m.Login("admin", "correct horse", ip); err != nil {
+			t.Fatalf("right password from %s: %v", ip, err)
+		}
+	}
+	for i := 0; i < globalFails-1; i++ {
+		bad(fmt.Sprintf("198.51.100.%d", i+1)) // a different address each time
 		*now = now.Add(time.Second)
 	}
-	if _, err := m.Login("admin", "correct horse", "198.51.100.1"); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("after %d failures from many addresses: %v", globalFails, err)
+	// A right password takes back its own count.
+	good("192.0.2.80")
+	bad("198.51.100.100")
+	if len(slept) != 0 {
+		t.Fatalf("slowed down before %d failures: %v", globalFails, slept)
 	}
+
+	// Past the threshold a right password from a fresh address gets in,
+	// after the delay.
+	good("192.0.2.81")
+	if !slices.Equal(slept, []time.Duration{globalDelay}) {
+		t.Fatalf("delays %v, want one of %v", slept, globalDelay)
+	}
+	if d := m.RetryAfter("192.0.2.81"); d != 0 {
+		t.Errorf("retry after %v for an address with no failures", d)
+	}
+
+	// The per-address limit still holds while slowed down, and its lock runs
+	// from when the password turned out wrong, after the delay.
+	ip := "192.0.2.82"
+	for range ipFreeFails {
+		bad(ip)
+	}
+	if _, err := m.Login("admin", "correct horse", ip); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("after %d failures: %v", ipFreeFails, err)
+	}
+	if d := m.RetryAfter(ip); d != ipBaseLock {
+		t.Errorf("retry after %v, want %v", d, ipBaseLock)
+	}
+	if len(slept) != 1+ipFreeFails {
+		t.Errorf("%d delays, want %d", len(slept), 1+ipFreeFails)
+	}
+
+	// Once the failures leave the window there is no delay.
+	slept = nil
 	*now = now.Add(globalWindow)
-	if _, err := m.Login("admin", "correct horse", "198.51.100.1"); err != nil {
-		t.Fatalf("after the window: %v", err)
+	good("192.0.2.83")
+	if len(slept) != 0 {
+		t.Errorf("slowed down after the window: %v", slept)
 	}
 }
 

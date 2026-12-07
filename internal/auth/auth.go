@@ -86,6 +86,7 @@ type Manager struct {
 	// good fraction of a second of CPU, and login is open to anyone.
 	hashSlots chan struct{}
 	now       func() time.Time
+	sleep     func(time.Duration)
 }
 
 // New loads the account from dir, or creates the initial password file when
@@ -98,6 +99,7 @@ func New(dir string) (*Manager, string, error) {
 		limit:     newLimiter(),
 		hashSlots: make(chan struct{}, 2),
 		now:       time.Now,
+		sleep:     time.Sleep,
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, "", err
@@ -193,12 +195,14 @@ func (m *Manager) SetupPending() bool {
 func (m *Manager) Login(username, password, ip string) (*Session, error) {
 	now := m.now()
 	m.mu.Lock()
-	if !m.limit.allow(ip, now) {
+	try, allowed := m.limit.reserve(ip, now)
+	if !allowed {
 		m.mu.Unlock()
 		return nil, ErrRateLimited
 	}
 	acct, initPass := m.acct, m.initPass
 	m.mu.Unlock()
+	m.slowDown(try)
 
 	var ok, setup bool
 	if acct == nil {
@@ -214,9 +218,10 @@ func (m *Manager) Login(username, password, ip string) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !ok {
-		m.limit.fail(ip, m.now())
+		m.limit.failed(try, m.now())
 		return nil, ErrBadCredentials
 	}
+	m.limit.passed(try)
 	m.limit.succeed(ip)
 	// The account may have changed while the hash ran.
 	if m.acct != acct {
@@ -228,6 +233,25 @@ func (m *Manager) Login(username, password, ip string) (*Session, error) {
 		s.Username = acct.Username
 	}
 	return s, nil
+}
+
+// slowDown makes an attempt past the global threshold wait, without holding
+// the lock.
+func (m *Manager) slowDown(try *attempt) {
+	if try.slow {
+		m.sleep(globalDelay)
+	}
+}
+
+// settle records how an attempt reserved without the lock held came out.
+func (m *Manager) settle(try *attempt, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ok {
+		m.limit.passed(try)
+	} else {
+		m.limit.failed(try, m.now())
+	}
 }
 
 func (m *Manager) verify(a *account, password string) bool {
@@ -344,16 +368,17 @@ func (m *Manager) ChangeAccount(token, current, username, password, ip string) (
 		return nil, ErrNotSetup
 	}
 	// A stolen session must not be able to guess the password here either.
-	if !m.limit.allow(ip, now) {
+	try, allowed := m.limit.reserve(ip, now)
+	if !allowed {
 		m.mu.Unlock()
 		return nil, ErrRateLimited
 	}
 	m.mu.Unlock()
+	m.slowDown(try)
 
-	if !m.verify(acct, current) {
-		m.mu.Lock()
-		m.limit.fail(ip, m.now())
-		m.mu.Unlock()
+	ok := m.verify(acct, current)
+	m.settle(try, ok)
+	if !ok {
 		return nil, ErrBadCredentials
 	}
 	a, err := m.hash(username, password)
@@ -384,16 +409,17 @@ func (m *Manager) VerifyPassword(token, password, ip string) error {
 		m.mu.Unlock()
 		return ErrNotSetup
 	}
-	if !m.limit.allow(ip, now) {
+	try, allowed := m.limit.reserve(ip, now)
+	if !allowed {
 		m.mu.Unlock()
 		return ErrRateLimited
 	}
 	m.mu.Unlock()
+	m.slowDown(try)
 
-	if !m.verify(acct, password) {
-		m.mu.Lock()
-		m.limit.fail(ip, m.now())
-		m.mu.Unlock()
+	ok := m.verify(acct, password)
+	m.settle(try, ok)
+	if !ok {
 		return ErrBadCredentials
 	}
 	return nil

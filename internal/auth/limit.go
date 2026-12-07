@@ -2,11 +2,16 @@ package auth
 
 import "time"
 
-// Login rate limit. The ipFreeFails-th failure from an address, and every
-// one after it, locks the address out, for ipBaseLock at first and twice as long
-// each time up to ipMaxLock. Across all addresses at most globalFails
-// failures are accepted per globalWindow, which bounds guessing from many
-// addresses at once.
+// Login rate limit. An attempt counts as a failure from the moment it starts,
+// so attempts sent at once cannot all pass the check before any of them has
+// failed; a right password takes its count back.
+//
+// The ipFreeFails-th failure from an address, and every one after it, locks
+// the address out, for ipBaseLock at first and twice as long each time up to
+// ipMaxLock. Once globalFails failures from all addresses together fall
+// within globalWindow, every further attempt waits globalDelay before its
+// password is checked. That slows guessing from many addresses at once
+// without locking out the admin, who still gets in with the right password.
 const (
 	ipFreeFails  = 5
 	ipBaseLock   = time.Minute
@@ -14,6 +19,7 @@ const (
 	ipForget     = time.Hour
 	globalFails  = 20
 	globalWindow = 15 * time.Minute
+	globalDelay  = time.Second
 )
 
 type ipState struct {
@@ -26,6 +32,18 @@ type ipState struct {
 type limiter struct {
 	ips    map[string]*ipState
 	recent []time.Time // failures within globalWindow, oldest first
+}
+
+// attempt is one attempt counted by reserve, until failed or passed settles it.
+type attempt struct {
+	ip    string
+	at    time.Time
+	state *ipState
+	// lock is how long the lock this attempt started lasts, 0 if it started none.
+	lock     time.Duration
+	prevLock time.Time
+	// slow is set past the global threshold: the caller waits globalDelay.
+	slow bool
 }
 
 func newLimiter() *limiter { return &limiter{ips: make(map[string]*ipState)} }
@@ -43,27 +61,59 @@ func (l *limiter) prune(now time.Time) {
 	}
 }
 
-func (l *limiter) allow(ip string, now time.Time) bool {
+// reserve counts an attempt from ip as a failure, or returns false while ip
+// is locked out.
+func (l *limiter) reserve(ip string, now time.Time) (*attempt, bool) {
 	l.prune(now)
-	if len(l.recent) >= globalFails {
-		return false
+	s := l.ips[ip]
+	if s != nil && now.Before(s.lockUntil) {
+		return nil, false
 	}
-	s := l.ips[ip]
-	return s == nil || !now.Before(s.lockUntil)
-}
-
-func (l *limiter) fail(ip string, now time.Time) {
+	a := &attempt{ip: ip, at: now, slow: len(l.recent) >= globalFails}
 	l.recent = append(l.recent, now)
-	s := l.ips[ip]
 	if s == nil {
 		s = &ipState{}
 		l.ips[ip] = s
 	}
+	a.state = s
 	s.fails++
 	s.last = now
 	if over := s.fails - ipFreeFails; over >= 0 {
-		lock := ipBaseLock << min(over, 4) // 1, 2, 4, 8, then 15 minutes
-		s.lockUntil = now.Add(min(lock, ipMaxLock))
+		a.lock = min(ipBaseLock<<min(over, 4), ipMaxLock) // 1, 2, 4, 8, then 15 minutes
+		a.prevLock = s.lockUntil
+		s.lockUntil = now.Add(a.lock)
+	}
+	return a, true
+}
+
+// failed settles a as a failure. A lock it started runs from now, when the
+// password turned out wrong, not from when the attempt began.
+func (l *limiter) failed(a *attempt, now time.Time) {
+	s := a.state
+	if l.ips[a.ip] != s {
+		return
+	}
+	s.last = now
+	if a.lock > 0 && s.lockUntil.Equal(a.at.Add(a.lock)) {
+		s.lockUntil = now.Add(a.lock)
+	}
+}
+
+// passed takes back the failure that a counted.
+func (l *limiter) passed(a *attempt) {
+	for i := len(l.recent) - 1; i >= 0; i-- {
+		if l.recent[i].Equal(a.at) {
+			l.recent = append(l.recent[:i], l.recent[i+1:]...)
+			break
+		}
+	}
+	s := a.state
+	if l.ips[a.ip] != s {
+		return
+	}
+	s.fails--
+	if a.lock > 0 && s.lockUntil.Equal(a.at.Add(a.lock)) {
+		s.lockUntil = a.prevLock
 	}
 }
 
@@ -76,12 +126,8 @@ func (m *Manager) RetryAfter(ip string) time.Duration {
 	defer m.mu.Unlock()
 	l := m.limit
 	l.prune(now)
-	var d time.Duration
 	if s := l.ips[ip]; s != nil && now.Before(s.lockUntil) {
-		d = s.lockUntil.Sub(now)
+		return s.lockUntil.Sub(now)
 	}
-	if len(l.recent) >= globalFails {
-		d = max(d, globalWindow-now.Sub(l.recent[0]))
-	}
-	return d
+	return 0
 }
