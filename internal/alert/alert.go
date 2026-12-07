@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"gorm.io/gorm"
 	"net"
 	"net/smtp"
 	"strings"
@@ -157,6 +158,45 @@ func withStoredPass(stored, cfg models.AlertConfig) (models.AlertConfig, error) 
 	}
 	cfg.SmtpPass = stored.SmtpPass
 	return cfg, nil
+}
+
+// ReplaceConfigs puts cfgs in place of every stored rule, in one
+// transaction: on an error nothing changes. A rule without an ID, or with
+// one already taken in cfgs, gets a new ID. The passwords in cfgs are sealed.
+func (am *AlertManager) ReplaceConfigs(cfgs []models.AlertConfig) error {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	next := make([]models.AlertConfig, len(cfgs))
+	rows := make([]ruleRow, 0, len(cfgs))
+	seen := make(map[string]bool, len(cfgs))
+	for i, cfg := range cfgs {
+		if cfg.ID == "" || seen[cfg.ID] {
+			cfg.ID = fmt.Sprintf("%d-%d", time.Now().UnixNano(), i)
+		}
+		seen[cfg.ID] = true
+		migrateFields(&cfg)
+		row, err := am.sealRow(cfg)
+		if err != nil {
+			return err
+		}
+		next[i] = cfg
+		rows = append(rows, row)
+	}
+	err := am.store.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("1 = 1").Delete(&ruleRow{}).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		return tx.Create(&rows).Error
+	})
+	if err != nil {
+		return fmt.Errorf("failed to replace the alert rules: %w", err)
+	}
+	am.configs = next
+	am.lostPass = map[string]bool{}
+	return nil
 }
 
 // DeleteConfig removes an alert configuration by ID. It returns false when

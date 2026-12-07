@@ -37,6 +37,8 @@ func TestPermitted(t *testing.T) {
 		{"POST", "/api/logout", true, true, true},
 		{"POST", "/api/hosts", true, false, false},
 		{"GET", "/api/unknown", true, false, false},
+		{"POST", "/api/export/settings", true, false, false},
+		{"POST", "/api/import/settings", true, false, false},
 	} {
 		for role, want := range map[string]bool{auth.RoleAdmin: tc.admin, auth.RoleOperator: tc.op, auth.RoleViewer: tc.viewer} {
 			if got := permitted(role, tc.method, tc.path); got != want {

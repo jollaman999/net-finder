@@ -262,3 +262,35 @@ func TestLegacyFromOtherMachineIsLeftAlone(t *testing.T) {
 		t.Fatalf("rules once the machine-id matches: %+v", got)
 	}
 }
+
+func TestReplaceConfigs(t *testing.T) {
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	am, err := NewAlertManager(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	am.AddConfig(models.AlertConfig{ID: "old", SmtpHost: "mail.example.com"})
+	err = am.ReplaceConfigs([]models.AlertConfig{
+		{ID: "a", SmtpHost: "smtp.example.com", SmtpAuth: true, SmtpUser: "u", SmtpPass: "imported secret"},
+		{ID: "a", SmtpHost: "smtp.example.org"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := am.GetConfigs()
+	if len(got) != 2 || got[0].ID != "a" || got[1].ID == "a" || got[0].SmtpPass != "imported secret" {
+		t.Fatalf("after replace: %+v", got)
+	}
+	store.Close()
+	store2, _ := db.Open(filepath.Dir(store.Path))
+	am2, err := NewAlertManager(store2, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := am2.GetConfigs(); len(got) != 2 || got[0].SmtpPass != "imported secret" {
+		t.Fatalf("after reopen: %+v", got)
+	}
+}

@@ -48,6 +48,7 @@ func StartWebServer(cfg Config) error {
 	registerAuth(mux, am)
 	newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked).register(mux)
 	registerLogs(mux)
+	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, locked: cfg.Locked, version: version, ifaceExists: settings.InterfaceExists}).register(mux)
 	if cfg.TLS != nil {
 		(&certAPI{certs: cfg.TLS, am: am, settings: cfg.Settings, running: cfg.Running.HTTPS.Enabled, now: time.Now}).register(mux)
 	}
