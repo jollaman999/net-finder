@@ -41,7 +41,7 @@ func main() {
 	probeRate := flag.Int("probe-rate", d.ProbeRate, "max routed L3 liveness probes per sec")
 	portScanRate := flag.Int("portscan-rate", d.PortscanRate, "ceiling for the adaptive connect-scan rate in conns/sec (fallback service scan)")
 	synRate := flag.Int("syn-rate", d.SYNRate, "SYN-scan send rate in packets/sec (full 1-65535 sweep)")
-	resetPassword := flag.Bool("reset-password", false, "remove the web UI account, write a new initial password file and exit")
+	resetPassword := flag.Bool("reset-password", false, "write a new initial password file to set up a web UI administrator (other users are kept) and exit")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Net Finder\n\n")
@@ -85,8 +85,9 @@ func main() {
 		if err != nil {
 			logx.Fatalf("Reset password: %v", err)
 		}
-		fmt.Printf("The web UI account is removed. Restart net-finder, then log in with the password in %s\n"+
-			"(leave the username empty) and choose a new username and password.\n", p)
+		fmt.Printf("Restart net-finder, then log in with the password in %s\n"+
+			"(leave the username empty) and choose an administrator's username and password.\n"+
+			"The other users are kept.\n", p)
 		return
 	}
 

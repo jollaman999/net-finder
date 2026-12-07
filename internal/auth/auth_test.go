@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -88,7 +89,7 @@ func TestSetupFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ns.Setup || ns.Username != "admin" || ns.Token == s.Token {
+	if ns.Setup || ns.Username != "admin" || ns.Role != RoleAdmin || ns.Token == s.Token {
 		t.Fatalf("after setup: %+v", ns)
 	}
 	if m.Session(s.Token) != nil || m.Session(other.Token) != nil {
@@ -100,9 +101,9 @@ func TestSetupFlow(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, initialPassFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("initial password file still there: %v", err)
 	}
-	st, err := os.Stat(filepath.Join(dir, accountFile))
+	st, err := os.Stat(filepath.Join(dir, usersFile))
 	if err != nil || st.Mode().Perm() != 0600 {
-		t.Fatalf("account file: %v %v", st, err)
+		t.Fatalf("users file: %v %v", st, err)
 	}
 	if _, err := m.Login("", p, "192.0.2.3"); err == nil {
 		t.Error("initial password still works after setup")
@@ -418,22 +419,156 @@ func TestRateLimitGlobal(t *testing.T) {
 	}
 }
 
+// -reset-password keeps the users and lets the initial password set up an
+// administrator: a new one, or a new password for an existing name.
 func TestResetPassword(t *testing.T) {
-	m, _, _, dir := setUp(t)
-	_ = m
+	m, s, _, dir := setUp(t)
+	if _, err := m.AddUser(s.Token, "correct horse", "bob", "bob password", RoleViewer, "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
 	p, err := ResetPassword(dir)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, accountFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Error("account file left after reset")
 	}
 	m2, pending, err := New(dir)
 	if err != nil || pending != p || !m2.SetupPending() {
 		t.Fatalf("after reset: %q %v", pending, err)
 	}
-	if _, err := m2.Login("", initialPass(t, dir), "192.0.2.1"); err != nil {
+	if _, err := m2.Login("bob", "bob password", "192.0.2.2"); err != nil {
+		t.Fatalf("other user lost by the reset: %v", err)
+	}
+	if _, err := m2.Login("admin", initialPass(t, dir), "192.0.2.3"); err == nil {
+		t.Fatal("initial password worked with a username")
+	}
+	ss, err := m2.Login("", initialPass(t, dir), "192.0.2.4")
+	if err != nil || !ss.Setup {
+		t.Fatalf("initial password after reset: %+v %v", ss, err)
+	}
+	ns, err := m2.Setup(ss.Token, "admin", "brand new password")
+	if err != nil || ns.Role != RoleAdmin {
+		t.Fatalf("setup after reset: %+v %v", ns, err)
+	}
+	if _, err := m2.Login("admin", "brand new password", "192.0.2.5"); err != nil {
+		t.Fatalf("new admin password: %v", err)
+	}
+	if got := m2.Users(); len(got) != 2 {
+		t.Fatalf("users after reset = %v, want admin and bob", got)
+	}
+	if m2.SetupPending() {
+		t.Error("initial password still works after the setup")
+	}
+}
+
+// A 4.x account.json becomes the administrator of users.json.
+func TestAccountFileMovedToUsers(t *testing.T) {
+	m, _, _, dir := setUp(t)
+	_ = m
+	b, _ := os.ReadFile(filepath.Join(dir, usersFile))
+	var d usersDoc
+	json.Unmarshal(b, &d)
+	// account.json as 4.x wrote it: no role.
+	old, _ := json.Marshal(struct {
+		Username string `json:"username"`
+		Salt     string `json:"salt"`
+		Hash     string `json:"hash"`
+		Iter     int    `json:"iter"`
+	}{d.Users[0].Username, d.Users[0].Salt, d.Users[0].Hash, d.Users[0].Iter})
+	os.Remove(filepath.Join(dir, usersFile))
+	os.WriteFile(filepath.Join(dir, accountFile), old, 0600)
+
+	m2, pending, err := New(dir)
+	if err != nil || pending != "" {
+		t.Fatalf("New with account.json: %q %v", pending, err)
+	}
+	s, err := m2.Login("admin", "correct horse", "192.0.2.1")
+	if err != nil || s.Role != RoleAdmin {
+		t.Fatalf("moved account: %+v %v", s, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, usersFile)); err != nil {
+		t.Errorf("users.json not written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, accountFile)); err != nil {
+		t.Errorf("account.json removed: %v", err)
+	}
+}
+
+func TestUserManagement(t *testing.T) {
+	m, admin, _, _ := setUp(t)
+	const ip, cur = "192.0.2.1", "correct horse"
+
+	if _, err := m.AddUser(admin.Token, "wrong", "op", "op password", RoleOperator, ip); !errors.Is(err, ErrBadCredentials) {
+		t.Fatalf("add with a wrong current password: %v", err)
+	}
+	if _, err := m.AddUser(admin.Token, cur, "op", "op password", "root", ip); !errors.Is(err, ErrBadInput) {
+		t.Fatalf("unknown role: %v", err)
+	}
+	if _, err := m.AddUser(admin.Token, cur, "op", "op password", RoleOperator, ip); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := m.AddUser(admin.Token, cur, "op", "op password", RoleViewer, ip); !errors.Is(err, ErrUserExists) {
+		t.Fatalf("duplicate user: %v", err)
+	}
+	op, err := m.Login("op", "op password", ip)
+	if err != nil || op.Role != RoleOperator {
+		t.Fatalf("operator login: %+v %v", op, err)
+	}
+	if _, err := m.AddUser(op.Token, "op password", "x", "x password", RoleAdmin, ip); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("operator added a user: %v", err)
+	}
+
+	// Changing a user ends their sessions.
+	u, err := m.UpdateUser(admin.Token, cur, "op", RoleViewer, "", ip)
+	if err != nil || u.Role != RoleViewer {
+		t.Fatalf("role change: %+v %v", u, err)
+	}
+	if m.Session(op.Token) != nil {
+		t.Error("operator's session survived the role change")
+	}
+	if m.Session(admin.Token) == nil {
+		t.Error("admin's own session ended by a change to another user")
+	}
+	if _, err := m.UpdateUser(admin.Token, cur, "op", "", "reset password", ip); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Login("op", "op password", ip); err == nil {
+		t.Error("old password works after the reset")
+	}
+	v, err := m.Login("op", "reset password", ip)
+	if err != nil || v.Role != RoleViewer {
+		t.Fatalf("login after reset: %+v %v", v, err)
+	}
+
+	// The last administrator stays.
+	if _, err := m.UpdateUser(admin.Token, cur, "admin", RoleOperator, "", ip); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("demoted the last admin: %v", err)
+	}
+	if err := m.DeleteUser(admin.Token, cur, "admin", ip); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("deleted the last admin: %v", err)
+	}
+	if err := m.DeleteUser(admin.Token, cur, "nobody", ip); !errors.Is(err, ErrNoUser) {
+		t.Fatalf("deleted a missing user: %v", err)
+	}
+	if err := m.DeleteUser(admin.Token, cur, "op", ip); err != nil {
+		t.Fatal(err)
+	}
+	if m.Session(v.Token) != nil {
+		t.Error("deleted user's session survived")
+	}
+	if _, err := m.Login("op", "reset password", ip); err == nil {
+		t.Error("deleted user can log in")
+	}
+
+	// A wrong username and a wrong password look the same.
+	if _, err := m.Login("nobody", cur, ip); !errors.Is(err, ErrBadCredentials) {
+		t.Errorf("unknown user: %v", err)
+	}
+}
+
+func TestDamagedUsersFile(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, usersFile), []byte(`{"users":[{"username":"a","role":"root","hash":"x","iter":1}]}`), 0600)
+	if _, _, err := New(dir); err == nil || !strings.Contains(err.Error(), "-reset-password") {
+		t.Fatalf("damaged users file: %v", err)
 	}
 }
 

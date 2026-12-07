@@ -47,8 +47,41 @@ func requireAuth(am *auth.Manager, next http.Handler) http.Handler {
 			jsonError(w, http.StatusForbidden, "account setup required")
 			return
 		}
+		if !s.Setup && !permitted(s.Role, r.Method, p) {
+			jsonError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, s)))
 	})
+}
+
+// readPaths are the results every role may read.
+var readPaths = map[string]bool{
+	"/api/status": true, "/api/hosts": true, "/api/conflicts": true, "/api/dhcp": true,
+	"/api/dhcpv6": true, "/api/hsrp": true, "/api/vrrp": true, "/api/lldp": true,
+	"/api/cdp": true, "/api/hostnames": true, "/api/security/arp": true,
+	"/api/security/dns": true, "/api/security/ndp": true, "/api/mode": true,
+	"/api/version": true,
+}
+
+// permitted says whether role may make a method request to path. An admin
+// may do everything. An operator may also start and stop scans, switch the
+// IP mode and manage the alert rules. Everyone may read the results and
+// change their own account. Settings, logs, the certificate, restarting and
+// the users are the admin's.
+func permitted(role, method, path string) bool {
+	if role == auth.RoleAdmin {
+		return true
+	}
+	switch path {
+	case "/api/logout", "/api/account":
+		return true
+	case "/api/scan/start", "/api/scan/stop", "/api/alerts", "/api/alerts/test":
+		return role == auth.RoleOperator
+	case "/api/mode":
+		return method == http.MethodGet || method == http.MethodHead || role == auth.RoleOperator
+	}
+	return readPaths[path] && (method == http.MethodGet || method == http.MethodHead)
 }
 
 func constantEqual(a, b string) bool {
@@ -90,13 +123,14 @@ func jsonError(w http.ResponseWriter, code int, msg string) {
 type sessionView struct {
 	LoggedIn     bool   `json:"loggedIn"`
 	Username     string `json:"username,omitempty"`
+	Role         string `json:"role,omitempty"`
 	Setup        bool   `json:"setup,omitempty"`
 	CSRF         string `json:"csrf,omitempty"`
 	SetupPending bool   `json:"setupPending,omitempty"`
 }
 
 func viewOf(s *auth.Session) sessionView {
-	return sessionView{LoggedIn: true, Username: s.Username, Setup: s.Setup, CSRF: s.CSRF}
+	return sessionView{LoggedIn: true, Username: s.Username, Role: s.Role, Setup: s.Setup, CSRF: s.CSRF}
 }
 
 // authError answers a failed login or account change. A wrong password is
@@ -121,8 +155,12 @@ func authError(w http.ResponseWriter, r *http.Request, am *auth.Manager, ip stri
 		json.NewEncoder(w).Encode(map[string]string{"error": err.Error(), "code": "bad_credentials"})
 	case errors.Is(err, auth.ErrBadInput):
 		jsonError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, auth.ErrNotSetup):
+	case errors.Is(err, auth.ErrNotSetup), errors.Is(err, auth.ErrForbidden):
 		jsonError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, auth.ErrNoUser):
+		jsonError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, auth.ErrUserExists), errors.Is(err, auth.ErrLastAdmin):
+		jsonError(w, http.StatusConflict, err.Error())
 	default:
 		logx.Errorf("account error: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not save the account")
@@ -164,7 +202,7 @@ func registerAuth(mux *http.ServeMux, am *auth.Manager) {
 			authError(w, r, am, ip, err)
 			return
 		}
-		logx.Infof("Login from %s (setup=%v)", ip, s.Setup)
+		logx.Infof("Login of %q from %s (setup=%v)", s.Username, ip, s.Setup)
 		setSessionCookie(w, r, s.Token, 0)
 		writeJSON(w, viewOf(s))
 	})
@@ -225,5 +263,65 @@ func registerAuth(mux *http.ServeMux, am *auth.Manager) {
 		logx.Infof("Account changed to %q from %s", s.Username, ip)
 		setSessionCookie(w, r, s.Token, 0)
 		writeJSON(w, viewOf(s))
+	})
+
+	// /api/users is the admin's (see permitted). Every change needs the
+	// admin's current password and is logged with who made it.
+	mux.HandleFunc("/api/users", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			self := sessionFrom(r).Username
+			type userView struct {
+				auth.User
+				Self bool `json:"self"`
+			}
+			var out []userView
+			for _, u := range am.Users() {
+				out = append(out, userView{User: u, Self: u.Username == self})
+			}
+			writeJSON(w, out)
+			return
+		}
+		var body struct {
+			Current  string `json:"current"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Role     string `json:"role"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			jsonError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		s, ip := sessionFrom(r), clientIP(r)
+		switch r.Method {
+		case http.MethodPost:
+			u, err := am.AddUser(s.Token, body.Current, body.Username, body.Password, body.Role, ip)
+			if err != nil {
+				authError(w, r, am, ip, err)
+				return
+			}
+			logx.Infof("User %q (%s) added by %q from %s", u.Username, u.Role, s.Username, ip)
+			writeJSON(w, u)
+		case http.MethodPut:
+			u, err := am.UpdateUser(s.Token, body.Current, body.Username, body.Role, body.Password, ip)
+			if err != nil {
+				authError(w, r, am, ip, err)
+				return
+			}
+			what := "role " + u.Role
+			if body.Password != "" {
+				what += ", new password"
+			}
+			logx.Infof("User %q changed (%s) by %q from %s", u.Username, what, s.Username, ip)
+			writeJSON(w, u)
+		case http.MethodDelete:
+			if err := am.DeleteUser(s.Token, body.Current, body.Username, ip); err != nil {
+				authError(w, r, am, ip, err)
+				return
+			}
+			logx.Infof("User %q deleted by %q from %s", body.Username, s.Username, ip)
+			writeJSON(w, map[string]string{"status": "ok"})
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
 	})
 }
