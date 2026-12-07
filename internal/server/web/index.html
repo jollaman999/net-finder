@@ -4636,7 +4636,30 @@ function compareIP(a, b) {
   }
   if (a4 && !b4) return -1;
   if (!a4 && b4) return 1;
+  const ea = expandIPv6(a), eb = expandIPv6(b);
+  if (ea && eb) return ea < eb ? -1 : ea > eb ? 1 : 0;
   return a.localeCompare(b);
+}
+// expandIPv6 writes an IPv6 address as 32 hex digits, so addresses compare
+// in numeric order as strings ('::9' before '::10'). Null if it is not one.
+function expandIPv6(ip) {
+  ip = ip.split('%')[0].toLowerCase();
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const part = h => h ? h.split(':') : [];
+  let head = part(halves[0]), tail = halves.length === 2 ? part(halves[1]) : [];
+  const v4 = (tail.length ? tail : head).at(-1);
+  if (v4 && v4.includes('.')) {
+    const o = v4.split('.').map(Number);
+    if (o.length !== 4 || o.some(x => !(x >= 0 && x <= 255))) return null;
+    const groups = [((o[0] << 8) | o[1]).toString(16), ((o[2] << 8) | o[3]).toString(16)];
+    if (tail.length) tail = tail.slice(0, -1).concat(groups); else head = head.slice(0, -1).concat(groups);
+  }
+  const fill = 8 - head.length - tail.length;
+  if (halves.length === 1 ? fill !== 0 : fill < 0) return null;
+  const all = head.concat(Array(fill).fill('0'), tail);
+  if (all.some(g => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return all.map(g => g.padStart(4, '0')).join('');
 }
 function fieldCompare(va, vb, asc) {
   if (isIP(va) && isIP(vb)) return asc ? compareIP(va, vb) : compareIP(vb, va);
