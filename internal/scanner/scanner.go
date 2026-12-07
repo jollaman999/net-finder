@@ -183,6 +183,23 @@ func (s *Scanner) Start() {
 	if s.running {
 		return
 	}
+	s.startLocked()
+}
+
+// Restart stops whatever runs, switches to mode and starts a new scan, all
+// under runMu: done as Stop, SetIPMode and Start one after another, a Start
+// from elsewhere landing in between began a scan in the old mode and the
+// Start after the switch did nothing.
+func (s *Scanner) Restart(mode models.IPMode) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	s.stopLocked()
+	s.SetIPMode(mode)
+	s.startLocked()
+}
+
+// startLocked starts a new generation. runMu must be held.
+func (s *Scanner) startLocked() {
 	s.stopLocked()
 	s.gen++
 	s.running = true

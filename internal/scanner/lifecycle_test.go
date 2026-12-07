@@ -84,6 +84,14 @@ func TestStopEndsBackgroundWork(t *testing.T) {
 	if n := countGoroutines(loop); n != 1 {
 		t.Fatalf("%d background loops after restarting, want 1", n)
 	}
+
+	// A mode switch replaces the scan in one step and leaves one loop.
+	s.Restart(models.IPModeIPv6)
+	waitFor("scan after the switch", scanDone)
+	if got := s.GetIPMode(); got != models.IPModeIPv6 {
+		t.Fatalf("mode after Restart = %s, want ipv6", got)
+	}
+	waitFor("one background loop after the switch", loops(1))
 	s.Stop()
 	waitFor("final Stop", loops(0))
 }

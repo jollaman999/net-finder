@@ -199,9 +199,7 @@ func StartWebServer(cfg Config) error {
 				return
 			}
 			mode := models.ParseIPMode(body.Mode)
-			sc.Stop()
-			sc.SetIPMode(mode)
-			sc.Start()
+			sc.Restart(mode)
 			writeJSON(w, map[string]string{"status": "ok", "mode": string(mode)})
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
