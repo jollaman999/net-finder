@@ -180,6 +180,20 @@ func (s systemd) Stop() error {
 	return err
 }
 
+// MainPID answers the process id systemd runs the service as, 0 when it is
+// not running.
+func (s systemd) MainPID() (int, error) {
+	value, err := s.property("MainPID")
+	if err != nil {
+		return 0, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0, fmt.Errorf("systemctl answered %q for the main process of %s, which is not a number", value, s.unit)
+	}
+	return pid, nil
+}
+
 // OpenFiles answers the files the running service has open. The process id
 // comes from systemd, so a copy started by hand is not asked.
 func (s systemd) OpenFiles() ([]string, error) {

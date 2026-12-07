@@ -67,7 +67,8 @@ release: clean
 		os=$${p%%/*}; arch=$${p##*/}; \
 		out=$(BINARY)-$$os-$$arch; \
 		echo "GOOS=$$os GOARCH=$$arch go build -o $$out"; \
-		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=$$tag" -o $$out ./cmd/net-finder || exit 1; \
+		GOFLAGS= GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=$$tag" -o $$out ./cmd/net-finder || exit 1; \
+		if go version -m $$out | grep -q -- '-tags=.*dev'; then echo "$$out is a development build (-tags dev): it would install updates unsigned" >&2; exit 1; fi; \
 		files="$$files $$out"; \
 	done; \
 	{ printf '# net-finder %s\n' "$$tag" && sha256sum $$files; } > SHA256SUMS || exit 1; \

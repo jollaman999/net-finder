@@ -173,11 +173,11 @@ func main() {
 	}
 	// An update can be installed from the web UI only when this process is
 	// the registered systemd service; elsewhere the Update tab only checks.
-	updateExe := updateExecutable(configDir)
+	updateExe, unitArgs := updateExecutable(configDir)
 	var updates *server.UpdateHandler
 	updates = server.NewUpdateHandler(version, updateExe != "", keptUpdateChecks(configDir, install.Check),
 		func() error {
-			return startUpdateInstall(updateExe, configDir, os.Args[1:], updates.InstallEnded)
+			return startUpdateInstall(updateExe, configDir, unitArgs, updates.InstallEnded)
 		},
 		func() bool { return install.InstallRunning(configDir) })
 	keepUpdateLooks(configDir, updates)

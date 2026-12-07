@@ -93,6 +93,9 @@ type service interface {
 	// OpenFiles answers the files the running service holds open, or an
 	// error wrapping ErrOpenFilesUnknown.
 	OpenFiles() ([]string, error)
+	// MainPID answers the process id the service runs as, 0 when it is not
+	// running.
+	MainPID() (int, error)
 	// Start starts the service and returns once it is up or has failed.
 	Start() error
 	// Stop stops the service and returns once it has stopped.
@@ -118,21 +121,40 @@ func Defaults() Plan {
 // system starts, as the unit spells it. It reports ErrNotInstalled where
 // nothing is registered.
 func RegisteredExecutable() (string, error) {
-	if newService == nil {
-		return "", ErrNoBackend
-	}
-
-	svc, err := newService()
-	if err != nil {
-		return "", err
-	}
-
-	current, err := svc.Current()
+	current, _, err := Registered()
 	if err != nil {
 		return "", err
 	}
 
 	return current.ExecutablePath, nil
+}
+
+// Registered answers what the registered service starts, with which
+// arguments, and the process id it runs as now (0 when it is not running).
+// An update started from the web UI keeps the unit's own arguments and is
+// offered only by the process that is the service's main process: a copy
+// started by hand with other flags must not write its flags into the unit.
+func Registered() (Installed, int, error) {
+	if newService == nil {
+		return Installed{}, 0, ErrNoBackend
+	}
+
+	svc, err := newService()
+	if err != nil {
+		return Installed{}, 0, err
+	}
+
+	current, err := svc.Current()
+	if err != nil {
+		return Installed{}, 0, err
+	}
+
+	pid, err := svc.MainPID()
+	if err != nil {
+		return Installed{}, 0, err
+	}
+
+	return current, pid, nil
 }
 
 // Outcome is what an install did: which file is in place now, whether it is

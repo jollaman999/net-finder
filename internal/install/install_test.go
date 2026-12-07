@@ -51,6 +51,8 @@ func (f *fakeService) Register(plan Plan) error {
 	return nil
 }
 
+func (f *fakeService) MainPID() (int, error) { return 0, nil }
+
 func (f *fakeService) OpenFiles() ([]string, error) {
 	f.calls = append(f.calls, "openfiles")
 

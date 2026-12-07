@@ -24,26 +24,37 @@ import (
 // the service is installed with, or is not the executable the registered
 // systemd service starts. Run from a build directory or in a container, an
 // install would register a service beside this process rather than update it.
-func updateExecutable(configDir string) string {
+func updateExecutable(configDir string) (string, []string) {
 	if install.CheckPrivilege() != nil {
-		return ""
+		return "", nil
 	}
 
 	if filepath.Clean(configDir) != install.ServiceConfigDir {
-		return ""
+		return "", nil
 	}
 
 	running, err := os.Executable()
 	if err != nil {
-		return ""
+		return "", nil
 	}
 
-	planned, err := install.RegisteredExecutable()
+	unit, pid, err := install.Registered()
 	if err != nil {
-		return ""
+		return "", nil
 	}
 
-	return runningAt(running, planned)
+	// Only the service's own process: a copy started by hand, even from the
+	// same file, would otherwise write its own flags into the unit.
+	if pid != os.Getpid() {
+		return "", nil
+	}
+
+	exe := runningAt(running, unit.ExecutablePath)
+	if exe == "" {
+		return "", nil
+	}
+
+	return exe, unit.Args
 }
 
 // runningAt answers planned where it is the file running is, compared with
