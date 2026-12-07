@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -196,35 +197,64 @@ func (am *AlertManager) AddConfig(cfg models.AlertConfig) {
 	am.save()
 }
 
-// UpdateConfig updates an existing alert configuration by ID and saves to file
-func (am *AlertManager) UpdateConfig(cfg models.AlertConfig) bool {
+// ErrRuleNotFound is returned for an alert rule ID that is not stored.
+var ErrRuleNotFound = errors.New("alert rule not found")
+
+// ErrPassNeeded is returned when a rule leaves the SMTP password empty to
+// keep the stored one, but names another SMTP server, port or user than the
+// one the password was saved for. The stored password is never sent to
+// another server or for another account.
+var ErrPassNeeded = errors.New("the SMTP server, port or user changed, so the saved password is not used: enter the SMTP password again")
+
+// UpdateConfig updates an existing alert configuration by ID and saves to
+// file. It returns ErrRuleNotFound or ErrPassNeeded and changes nothing then.
+func (am *AlertManager) UpdateConfig(cfg models.AlertConfig) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	for i, c := range am.configs {
 		if c.ID == cfg.ID {
-			// The API never hands the password out, so an edit that leaves
-			// the field empty means "keep the stored one".
-			if cfg.SmtpAuth && cfg.SmtpPass == "" {
-				cfg.SmtpPass = c.SmtpPass
+			next, err := withStoredPass(c, cfg)
+			if err != nil {
+				return err
 			}
-			am.configs[i] = cfg
+			am.configs[i] = next
 			am.save()
-			return true
+			return nil
 		}
 	}
-	return false
+	return ErrRuleNotFound
 }
 
-// StoredPassword returns the SMTP password saved with rule id, or "".
-func (am *AlertManager) StoredPassword(id string) string {
+// FillStoredPass returns cfg with the password stored for rule cfg.ID when
+// cfg leaves it empty, as a form opened from a saved rule does. A cfg whose
+// ID is empty or not stored comes back as it is.
+func (am *AlertManager) FillStoredPass(cfg models.AlertConfig) (models.AlertConfig, error) {
+	if cfg.ID == "" {
+		return cfg, nil
+	}
 	am.mu.RLock()
 	defer am.mu.RUnlock()
 	for _, c := range am.configs {
-		if c.ID == id {
-			return c.SmtpPass
+		if c.ID == cfg.ID {
+			return withStoredPass(c, cfg)
 		}
 	}
-	return ""
+	return cfg, nil
+}
+
+// withStoredPass fills cfg's empty SMTP password from stored. The API never
+// hands the password out, so an empty field means "keep the stored one",
+// but only for the same server, port and user: otherwise it is
+// ErrPassNeeded.
+func withStoredPass(stored, cfg models.AlertConfig) (models.AlertConfig, error) {
+	if !cfg.SmtpAuth || cfg.SmtpPass != "" || stored.SmtpPass == "" {
+		return cfg, nil
+	}
+	if !strings.EqualFold(stored.SmtpHost, cfg.SmtpHost) || smtpPort(stored) != smtpPort(cfg) || stored.SmtpUser != cfg.SmtpUser {
+		return cfg, ErrPassNeeded
+	}
+	cfg.SmtpPass = stored.SmtpPass
+	return cfg, nil
 }
 
 // DeleteConfig removes an alert configuration by ID and saves to file
@@ -697,15 +727,7 @@ func sendEmailHTML(cfg models.AlertConfig, subject, htmlBody string) error {
 	if cfg.SmtpHost == "" || cfg.SmtpTo == "" || cfg.SmtpFrom == "" {
 		return fmt.Errorf("SMTP host, sender and recipient required")
 	}
-	port := cfg.SmtpPort
-	if port == 0 {
-		if cfg.SmtpSSL {
-			port = 465
-		} else {
-			port = 25
-		}
-	}
-	addr := fmt.Sprintf("%s:%d", cfg.SmtpHost, port)
+	addr := fmt.Sprintf("%s:%d", cfg.SmtpHost, smtpPort(cfg))
 
 	from := cfg.SmtpFrom
 	if from == "" {
@@ -719,6 +741,18 @@ func sendEmailHTML(cfg models.AlertConfig, subject, htmlBody string) error {
 		return sendEmailSSL(cfg, addr, from, msg)
 	}
 	return sendEmailStartTLS(cfg, addr, from, msg)
+}
+
+// smtpPort is the port cfg connects to: its own, or 465 with SSL and 25
+// without when none is set.
+func smtpPort(cfg models.AlertConfig) int {
+	if cfg.SmtpPort != 0 {
+		return cfg.SmtpPort
+	}
+	if cfg.SmtpSSL {
+		return 465
+	}
+	return 25
 }
 
 // An SMTP server that accepts the connection and then goes quiet would

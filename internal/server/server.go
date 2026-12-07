@@ -3,6 +3,7 @@ package server
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -257,9 +258,12 @@ func StartWebServer(cfg Config) error {
 				writeJSON(w, map[string]interface{}{"status": "error", "message": "smtpFrom, smtpTo and smtpHost are required"})
 				return
 			}
-			if alertMgr.UpdateConfig(cfg) {
+			switch err := alertMgr.UpdateConfig(cfg); {
+			case err == nil:
 				writeJSON(w, map[string]string{"status": "ok"})
-			} else {
+			case errors.Is(err, alert.ErrPassNeeded):
+				passNeeded(w)
+			default:
 				http.Error(w, "not found", http.StatusNotFound)
 			}
 		case http.MethodDelete:
@@ -290,8 +294,10 @@ func StartWebServer(cfg Config) error {
 		}
 		// A form opened from a saved rule comes back without the password,
 		// which is never sent out; test with the one that is stored.
-		if cfg.SmtpPass == "" && cfg.ID != "" {
-			cfg.SmtpPass = alertMgr.StoredPassword(cfg.ID)
+		cfg, err := alertMgr.FillStoredPass(cfg)
+		if err != nil {
+			passNeeded(w)
+			return
 		}
 		if err := alertMgr.TestAlert(cfg); err != nil {
 			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
@@ -321,6 +327,15 @@ func StartWebServer(cfg Config) error {
 		return err
 	}
 	return serveHTTPS(ln, server, port, cfg.TLS)
+}
+
+// passNeeded answers an alert rule that asks to keep the stored SMTP
+// password for another server, port or user. The body has the same shape
+// as the other alert errors, so the form shows the message.
+func passNeeded(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": alert.ErrPassNeeded.Error()})
 }
 
 // alertView is an alert rule as the API hands it out: the SMTP password is
