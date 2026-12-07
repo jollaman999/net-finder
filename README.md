@@ -28,9 +28,10 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
-- **Settings screen** - Settings in the header menu opens tabs for the General options (the command-line values below), logs, email alerts, HTTPS, the account and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs
+- **Settings screen** - Settings in the header menu opens tabs for the General options (the command-line values below), logs, email alerts, HTTPS, your own account, the users and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs. Each role sees only the tabs it may use
 - **HTTPS** - The web UI is served over HTTPS by default with a self-signed certificate made on first start; `http://` on the same port redirects to it. The certificate can be renewed or replaced with your own from the settings screen without a restart
-- **Login** - The web UI and API need a login. One account; on first start a random initial password is written to a file only root can read, and the first login with it sets the real username and password. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
+- **Login** - The web UI and API need a login. Several users, each an admin, operator or viewer (see [Users and roles](#users-and-roles)); on first start a random initial password is written to a file only root can read, and the first login with it sets up the first administrator. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
+- **One database** - Users, settings, email alert rules and the HTTPS certificate are kept in one SQLite file, the secrets in it encrypted with a key file of its own (see [Stored data](#stored-data)). The settings and the alert rules can be exported to a password-protected file and imported on another machine
 - **Export and compare** - Export / Compare in the header menu opens a page of its own, from the dashboard or the settings screen. Export JSON saves every list (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; for CSV you pick one list, whatever tab is open, and hosts and IP conflicts follow the dashboard's IPv4/IPv6 view, subnet checkboxes and search. Drag a JSON export onto the compare box (or click it to choose the file) and the page lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
 ## Requirements
@@ -87,7 +88,7 @@ docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN \
   net-finder
 ```
 
-`--network host` is required for raw packet capture on the host network. The `./config` mount keeps the account, the HTTPS certificate and the settings across runs, and the initial password appears in it as `./config/initial-password`; `/etc/machine-id` is what the stored private key and alert settings are encrypted with. Pass flags after the image name:
+`--network host` is required for raw packet capture on the host network. The `./config` mount keeps the database and its key file across runs (see [Stored data](#stored-data)), and the initial password appears in it as `./config/initial-password`. `/etc/machine-id` is needed only at the first start after an upgrade from 4.x, to move the alert rules and the HTTPS key that 4.x encrypted with it (see [Upgrading from 4.x](#upgrading-from-4x)). Pass flags after the image name:
 
 ```bash
 docker run --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN \
@@ -114,9 +115,10 @@ sudo ./net-finder [options]
 | `-probe-rate` | `100` | Max routed L3 liveness probes/sec |
 | `-syn-rate` | `20000` | SYN-scan send rate (packets/sec) for the background service scan |
 | `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned |
-| `-reset-password` | | Remove the web UI account, write a new initial password file and exit |
+| `-https` | `true` | Serve the web UI over HTTPS; `-https=false` serves plain HTTP |
+| `-reset-password` | | Write a new initial password file to set up an administrator (the other users are kept) and exit |
 
-The same values (all but `-reset-password`) can be changed in the web UI's settings, which saves them to `~/.config/net-finder/settings.json` (mode 0600; `./config/settings.json` with `docker compose`). A flag given on the command line wins over the file, and the settings screen shows that value as locked. Values saved from the settings screen take effect on the next restart, which the settings screen can do in place.
+The same values (all but `-reset-password`) can be changed in the web UI's settings (`-https` in the HTTPS tab), which saves them in the database (see [Stored data](#stored-data)). A flag given on the command line wins over the stored value, and the settings screen shows that value as locked. Values saved from the settings screen take effect on the next restart, which the settings screen can do in place.
 
 ### Examples
 
@@ -138,6 +140,9 @@ sudo ./net-finder -mode ipv4
 
 # Start without auto-scan (manual trigger from the web UI)
 sudo ./net-finder -auto=false
+
+# Serve the web UI over plain HTTP
+sudo ./net-finder -https=false
 ```
 
 The web dashboard opens automatically at `https://localhost:9090` (or your chosen port). The browser warns about the self-signed certificate on the first visit; see [HTTPS](#https).
@@ -146,15 +151,32 @@ The web dashboard opens automatically at `https://localhost:9090` (or your chose
 
 1. On the first start Net Finder writes a random password to `~/.config/net-finder/initial-password` (mode 0600; for root that is `/root/.config/net-finder/`). With `docker compose` the file appears as `./config/initial-password`. The log names the file but never prints the password.
 2. Open the dashboard (`https://<host>:9090`; `http://` redirects there), accept the browser's warning about the self-signed certificate (see [HTTPS](#https)), leave the username empty and log in with that password.
-3. Choose your username and password (at least 8 characters). The initial password stops working and its file is deleted.
+3. Choose the username and password of the first administrator (at least 8 characters and at most 72 bytes). The initial password stops working and its file is deleted.
 
-Change the username or password in the Account tab of the settings screen. If you forget the password, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start again from step 1.
+Change your own username or password in the Account tab of the settings screen. If you forget the password, an admin can set a new one in the Users tab. If no admin can log in, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start it again. The users are kept, and a new initial password is written as in step 1. Log in with it, leaving the username empty, and choose an administrator's username and password: a new name adds an admin, and an existing name gets the new password and the admin role.
 
 A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes. Past 20 failures in 15 minutes from all addresses together, each login attempt is slowed down by a second; a right password still gets in.
 
+### Users and roles
+
+Net Finder keeps up to 100 users, each with one role:
+
+| Role | May |
+|------|-----|
+| Admin | Everything, including the settings, logs, HTTPS, restarting, the users and the [settings export and import](#settings-export-and-import) |
+| Operator | What a viewer may, and also start and stop scans, switch the IP mode the scan runs in, and manage the email alert rules |
+| Viewer | Read the scan results only. Switching the dashboard between IPv4 and IPv6 changes only the view in that user's own browser |
+
+- Every user changes their own username and password in the Account tab of the settings screen.
+- Admins manage the users in the Users tab: add a user, change a role, set a new password, delete a user. Each change asks for the admin's current password and is logged with who made it.
+- The last admin cannot be deleted or given another role.
+- When a user is changed or deleted, that user's sessions end.
+- Passwords are at least 8 characters and at most 72 bytes (bcrypt reads no further).
+- The settings screen shows each role only the tabs it may use (a viewer sees Account, an operator also the email alerts), and the server answers 403 to a request the role may not make.
+
 ### Logs
 
-Log lines go to stderr as before, now with a level: `2026/12/06 11:52:16 [INFO] Mode: both`. The Logs tab of the settings screen shows the last 2000 lines, which are kept in memory (filter by level, search, refresh every 5 seconds, download), and holds the log settings, saved in `settings.json` under `log`:
+Log lines go to stderr as before, now with a level: `2026/12/06 11:52:16 [INFO] Mode: both`. The Logs tab of the settings screen shows the last 2000 lines, which are kept in memory (filter by level, search, refresh every 5 seconds, download), and holds the log settings, saved in the database with the other settings:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -172,15 +194,44 @@ The log file is created with mode 0600 and its folder with mode 0700.
 
 The web UI is served over HTTPS by default, so the password and the session cookie never cross the network in the clear.
 
-- On the first start Net Finder makes a self-signed certificate (ECDSA P-256, valid 825 days) for `localhost`, the host name and the machine's addresses, and keeps it in `~/.config/net-finder/tls/` (folder 0700; `./config/tls/` with `docker compose`): the certificate as `cert.pem` and its private key, encrypted with AES-256-GCM, as `key.enc` (mode 0600 each). The log prints its SHA-256 fingerprint.
-- The private key is encrypted with a key made from `/etc/machine-id` (the host name when there is none). This keeps it unreadable when the config folder, or a backup of it, is copied to another machine; it does not keep it from root on the same machine, who can read `/etc/machine-id` as well. When the machine ID changes (a reinstalled OS, or a container recreated without `/etc/machine-id` mounted), the key can no longer be decrypted: a new self-signed certificate is made at start, and a certificate you installed has to be installed again. `docker-compose.yaml` mounts `/etc/machine-id` read-only for this; with `docker run`, add `-v /etc/machine-id:/etc/machine-id:ro`.
-- An unencrypted `key.pem` beside `cert.pem`, as version 4.0.0 and older kept it (or as you put it there), is encrypted into `key.enc` at start and then removed, when the two are a usable pair; a pair that is not usable is left as it is. Going back to 4.0.0 or older after that finds no `key.pem` and replaces the certificate with a new self-signed one.
+- On the first start Net Finder makes a self-signed certificate (ECDSA P-256, valid 825 days) for `localhost`, the host name and the machine's addresses, and keeps it in the database. The private key is encrypted there with the key file, as the SMTP passwords are (see [Stored data](#stored-data)). The log prints its SHA-256 fingerprint.
+- The key file keeps the private key unreadable when the database, or a backup of it, is copied without the key file; it does not keep it from root on the same machine, who can read the key file as well. When the key file is lost or replaced, the private key can no longer be decrypted: a new self-signed certificate is made at start, and a certificate you installed has to be installed again.
+- A certificate that 4.x kept in `tls/` is moved into the database at the first start (see [Upgrading from 4.x](#upgrading-from-4x)).
 - Because the certificate is self-signed, the browser warns on the first visit. Check that the fingerprint matches the one in the log or the HTTPS tab, then continue. The certificate is limited by name constraints to this machine's own names and addresses, so trusting it in the browser or the OS cannot make it vouch for any other site.
 - `http://` addresses keep working: plain HTTP to the same port is answered with a 307 redirect to `https://` on that port, for host names and addresses the certificate covers.
-- The HTTPS tab of the settings screen shows the certificate (subject, issuer, names, validity, days left), makes a new self-signed one, or replaces it with your own certificate chain and private key in PEM (the server certificate first). An encrypted key is accepted with its passphrase in two forms: PKCS#8 `ENCRYPTED PRIVATE KEY` with PBES2 (PBKDF2 and AES-CBC, as `openssl genpkey ... -aes256` and `openssl pkcs8 -topk8 -v2 aes-256-cbc` write it), and the older `Proc-Type: 4,ENCRYPTED` form (`openssl ec -aes256`, `openssl rsa -aes256`). The passphrase only decrypts the key, which is then stored in `key.enc` as above; the passphrase is not stored or logged. Renewing and replacing apply to new connections at once, without a restart, and need the current password. A certificate saved while HTTPS is off is used once HTTPS is on.
-- A stored certificate that is missing, unreadable, expired, does not match its key or whose key cannot be decrypted is replaced with a new self-signed one at start, and the log says why. If no certificate can be prepared, Net Finder stops instead of falling back to plain HTTP.
+- The HTTPS tab of the settings screen shows the certificate (subject, issuer, names, validity, days left), makes a new self-signed one, or replaces it with your own certificate chain and private key in PEM (the server certificate first). An encrypted key is accepted with its passphrase in two forms: PKCS#8 `ENCRYPTED PRIVATE KEY` with PBES2 (PBKDF2 and AES-CBC, as `openssl genpkey ... -aes256` and `openssl pkcs8 -topk8 -v2 aes-256-cbc` write it), and the older `Proc-Type: 4,ENCRYPTED` form (`openssl ec -aes256`, `openssl rsa -aes256`). The passphrase only decrypts the key, which is then stored in the database as above; the passphrase is not stored or logged. Renewing and replacing apply to new connections at once, without a restart, and need the current password. A certificate saved while HTTPS is off is used once HTTPS is on.
+- A stored certificate that is missing, unreadable, expired, does not match its key or whose key cannot be decrypted is replaced with a new self-signed one at start, and the log says why. If no certificate can be prepared, Net Finder stops instead of falling back to plain HTTP; start it with `-https=false` to serve plain HTTP.
 - `Strict-Transport-Security` (30 days) is sent only with a certificate issued by a CA, never with the self-signed one.
-- To turn HTTPS off, untick it in the HTTPS tab (this needs the current password) and restart, or set `"https": {"enabled": false}` in `settings.json` and restart. The restart button opens the page again on the new scheme.
+- To turn HTTPS off, untick it in the HTTPS tab (this needs the current password) and restart, or start Net Finder with `-https=false`, which also locks the setting in the HTTPS tab. The restart button opens the page again on the new scheme.
+
+### Stored data
+
+Users, settings, email alert rules and the HTTPS certificate are kept in one SQLite database, `~/.config/net-finder/net-finder.db` (`./config/net-finder.db` with `docker compose`), mode 0600. The secrets in it, the SMTP passwords and the certificate's private key, are encrypted with AES-256-GCM under a random key in `~/.config/net-finder/keys/net-finder.key` (mode 0600, folder 0700), made at the first start. A key file that others can read is refused, and Net Finder does not start until it is made 0600.
+
+- A copy of the database alone does not give away the SMTP passwords or the private key. Back up the key file together with the database.
+- If the key file is lost, a new one is made at the next start: the SMTP passwords have to be entered again, and a new self-signed certificate is made (a certificate you installed has to be installed again).
+- `/etc/machine-id` is no longer used for encryption. It is read only to move what 4.x encrypted with it.
+
+### Upgrading from 4.x
+
+At the first start of 5.0.0 the files 4.x kept in the config folder are moved into the database once. They are left in place, never changed or removed:
+
+| File | Moved into the database as |
+|------|----------------------------|
+| `account.json` | An admin. Its password still works, and is hashed again with bcrypt at the first login |
+| `settings.json` | The settings |
+| `alerts.dat` | The email alert rules. The file is decrypted with `/etc/machine-id`, so keep that mount for the first start in docker. If it does not decrypt, a warning is logged and the rules have to be entered again |
+| `tls/cert.pem` with `tls/key.enc` or `tls/key.pem` | The HTTPS certificate. `key.enc` is decrypted with `/etc/machine-id` as well; if it does not decrypt, a new self-signed certificate is made |
+
+After the move these files are no longer read and can be removed by hand (`tls/key.pem`, where there is one, holds the private key unencrypted). Going back to 4.x reads the old files again; changes made since are not there.
+
+### Settings export and import
+
+In the Backup tab of the settings screen, admins can export the settings and the email alert rules, SMTP passwords included, as a file encrypted with a password they choose (saved as `net-finder-settings-<date>-<time>.nfsettings`), and import that file on another machine by choosing it or dropping it on the tab. After an import the tab lists the settings it changed and the ones it skipped, and offers a restart when a changed setting needs one. The file is encrypted with scrypt (N=2^15, r=8, p=1) and AES-256-GCM in the format of [tunnel-manager](https://github.com/jollaman999/tunnel-manager), and starts with `nfpwenc:v1:`. Both export and import ask for the account password again.
+
+- Import replaces the email alert rules with those in the file and applies the settings, except those set on the command line and a network interface this machine does not have. Those are reported as skipped.
+- Users and the HTTPS certificate are not in the file.
+- See `/api/export/settings` and `/api/import/settings` under [API Endpoints](#api-endpoints).
 
 ## How It Works
 
@@ -202,14 +253,14 @@ The SYN scan sends from a raw socket, so the kernel would otherwise create a con
 
 ## API Endpoints
 
-Every endpoint except `/api/login` and `/api/session` needs a logged-in session (the `nf_session` cookie). Requests other than GET must also send the session's CSRF token, returned by `/api/login`, in an `X-CSRF-Token` header.
+Every endpoint except `/api/login` and `/api/session` needs a logged-in session (the `nf_session` cookie) whose role may use it (see [Users and roles](#users-and-roles)); otherwise the answer is 403. A session opened with the initial password may only use `/api/setup` and `/api/logout`. Requests other than GET must also send the session's CSRF token, returned by `/api/login`, in an `X-CSRF-Token` header.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/login` | POST | Log in with `username` and `password`; sets the session cookie and returns the CSRF token |
-| `/api/session` | GET | Whether this browser is logged in, and whether the first setup is still pending |
-| `/api/setup` | POST | Set the first username and password (setup session only) |
-| `/api/account` | PUT | Change the username and password (needs the current password) |
+| `/api/session` | GET | Whether this browser is logged in, as whom and with which `role`, and whether the first setup is still pending |
+| `/api/setup` | POST | Set up an administrator with `username` and `password` (setup session only): a new user, or a new password and the admin role for an existing name |
+| `/api/account` | PUT | Change your own username and password with `{current, username, password}` |
 | `/api/logout` | POST | End the session |
 | `/api/status` | GET | Scan status and progress |
 | `/api/scan/start` | POST | Start a new scan |
@@ -226,7 +277,8 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/security/arp` | GET | ARP spoofing alerts |
 | `/api/security/ndp` | GET | NDP spoofing alerts |
 | `/api/security/dns` | GET | DNS spoofing alerts |
-| `/api/mode` | GET | Current IP version mode |
+| `/api/mode` | GET/PUT | Current IP version mode; PUT `{mode}` switches it and restarts the scan |
+| `/api/version` | GET | The running version: `{version}` |
 | `/api/interfaces` | GET | Available network interfaces |
 | `/api/settings` | GET/PUT | Saved settings, the values running now, the fields locked by command-line flags and the saved values waiting for a restart; PUT changes only the fields it sends, and turning `https.enabled` off also needs `currentPassword` (a wrong one is 403 with `code: "bad_credentials"`) |
 | `/api/restart` | GET/POST | POST restarts Net Finder in place (same binary, arguments and environment) so saved settings take effect |
@@ -237,6 +289,14 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/certificate/renew` | POST | Make a new self-signed certificate with `{currentPassword}`; returns `{certificate, previousFingerprintSha256, httpsRunning}` |
 | `/api/alerts` | GET/POST/PUT/DELETE | Manage email alert configurations |
 | `/api/alerts/test` | POST | Send a test alert email |
+| `/api/users` | GET | The users: `[{username, role, self}]`, `self` marking your own |
+| `/api/users` | POST | Add a user with `{current, username, password, role}` |
+| `/api/users` | PUT | Change a user's role, set a new password, or both, with `{current, username, role, password}`; leave out what stays |
+| `/api/users` | DELETE | Delete a user with `{current, username}` |
+| `/api/export/settings` | POST | Export the settings and the email alert rules with `{password, accountPassword}`; returns `{kind, file, exportedAt, alerts}`, `file` being the encrypted text |
+| `/api/import/settings` | POST | Import a file with `{password, file, accountPassword}`; returns `{status, changes, skipped, alerts, restartRequired, exportedAt, exportedBy}` |
+
+`/api/users` is for admins only; `current` is the admin's own password. It answers 400 for a bad value, 403 with `code: "bad_credentials"` for a wrong current password, 404 for a user that does not exist, and 409 for a name already taken or a change that would leave no admin. In the export and import, `password` is the file's password and `accountPassword` is your own account password.
 
 ## License
 
