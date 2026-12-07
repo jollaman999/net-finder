@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"net-finder/internal/auth"
 	"net-finder/internal/db"
 	"net-finder/internal/hostname"
+	"net-finder/internal/install"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
@@ -44,12 +46,17 @@ func main() {
 	synRate := flag.Int("syn-rate", d.SYNRate, "SYN-scan send rate in packets/sec (full 1-65535 sweep)")
 	httpsOn := flag.Bool("https", d.HTTPS.Enabled, "serve the web UI over HTTPS (-https=false serves plain HTTP, e.g. when the certificate cannot be used)")
 	resetPassword := flag.Bool("reset-password", false, "write a new initial password file to set up a web UI administrator (other users are kept) and exit")
+	installFlag := flag.Bool("install", false, "put this executable in place as the net-finder systemd service and start it,\n"+
+		"keeping its data in "+install.ServiceConfigDir+". The other flags given go into the unit.\n"+
+		"Takes the latest release from GitHub when it checks out, else this executable")
+	binPath := flag.String("bin", "", "with -install, where the executable goes (default "+install.Defaults().ExecutablePath+")")
+	fromUpdate := flag.Bool(fromUpdateFlag, false, "with -install, install the release or nothing (the service starts its updates with it)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Net Finder\n\n")
 		fmt.Fprintf(os.Stderr, "Usage:\n  sudo %s [options]\n\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "Options:\n")
-		flag.PrintDefaults()
+		printShownFlags(os.Stderr)
 		fmt.Fprintf(os.Stderr, "\nA flag given here wins over the same setting saved from the web UI\n"+
 			"(kept in ~/.config/net-finder/%s).\n", db.File)
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
@@ -57,6 +64,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  sudo %s -p 9090\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  sudo %s -auto=false\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  sudo %s -mode ipv6\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  sudo %s -install -i eth0\n", os.Args[0])
 	}
 
 	flag.Parse()
@@ -76,6 +84,10 @@ func main() {
 			fmt.Fprintf(os.Stderr, "-%s must be at least 1 (got %d)\n", r.name, r.val)
 			os.Exit(2)
 		}
+	}
+
+	if asked := installationAsked(*installFlag, *binPath, *fromUpdate); asked.asked() {
+		os.Exit(runInstallation(asked, os.Stdout))
 	}
 
 	configDir, err := configDirPath()
@@ -154,6 +166,23 @@ func main() {
 	if initialPassPath != "" {
 		logx.Infof("No web UI account yet: log in with the password in %s (leave the username empty) to set one up", initialPassPath)
 	}
+
+	// The development build installs a release on its checksum alone.
+	if install.DevBuild {
+		logx.Warnf("This is a development build (-tags dev): an update is installed without checking the release signature")
+	}
+	// An update can be installed from the web UI only when this process is
+	// the registered systemd service; elsewhere the Update tab only checks.
+	updateExe := updateExecutable(configDir)
+	var updates *server.UpdateHandler
+	updates = server.NewUpdateHandler(version, updateExe != "", keptUpdateChecks(configDir, install.Check),
+		func() error {
+			return startUpdateInstall(updateExe, configDir, os.Args[1:], updates.InstallEnded)
+		},
+		func() bool { return install.InstallRunning(configDir) })
+	keepUpdateLooks(configDir, updates)
+	answerInstallProblemLeft(configDir, updates.InstallEndedBefore)
+	go runUpdateChecks(context.Background(), store, updates, updateExe != "", configDir)
 
 	certs := tlscert.New(dbStore, configDir)
 	if run.HTTPS.Enabled {
@@ -374,6 +403,7 @@ func main() {
 		Running:  run,
 		Locked:   locked,
 		TLS:      certs,
+		Update:   updates,
 	}); err != nil {
 		fatalf("Web server failed: %v", err)
 	}

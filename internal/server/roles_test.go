@@ -10,7 +10,7 @@ import (
 
 func TestPermitted(t *testing.T) {
 	type c struct {
-		method, path string
+		method, path      string
 		admin, op, viewer bool
 	}
 	for _, tc := range []c{
@@ -39,6 +39,9 @@ func TestPermitted(t *testing.T) {
 		{"GET", "/api/unknown", true, false, false},
 		{"POST", "/api/export/settings", true, false, false},
 		{"POST", "/api/import/settings", true, false, false},
+		{"GET", "/api/update", true, false, false},
+		{"POST", "/api/update/check", true, false, false},
+		{"POST", "/api/update/install", true, false, false},
 	} {
 		for role, want := range map[string]bool{auth.RoleAdmin: tc.admin, auth.RoleOperator: tc.op, auth.RoleViewer: tc.viewer} {
 			if got := permitted(role, tc.method, tc.path); got != want {

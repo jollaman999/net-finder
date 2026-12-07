@@ -63,12 +63,21 @@ type HTTPS struct {
 	Enabled bool `json:"enabled"`
 }
 
+// Update is how net-finder looks for a newer release and whether it installs
+// one on its own.
+type Update struct {
+	CheckEnabled       bool `json:"checkEnabled"`
+	CheckIntervalHours int  `json:"checkIntervalHours"`
+	AutoInstall        bool `json:"autoInstall"`
+}
+
 // Settings is the whole file. General is embedded so its fields sit at the
 // top level of the JSON; later sections go in their own objects.
 type Settings struct {
 	General
-	Log   Log   `json:"log"`
-	HTTPS HTTPS `json:"https"`
+	Log    Log    `json:"log"`
+	HTTPS  HTTPS  `json:"https"`
+	Update Update `json:"update"`
 }
 
 // GeneralPatch is a partial update of General: a nil field is left alone.
@@ -105,11 +114,19 @@ type HTTPSPatch struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
 
+// UpdatePatch is a partial update of Update.
+type UpdatePatch struct {
+	CheckEnabled       *bool `json:"checkEnabled,omitempty"`
+	CheckIntervalHours *int  `json:"checkIntervalHours,omitempty"`
+	AutoInstall        *bool `json:"autoInstall,omitempty"`
+}
+
 // Patch is a partial update of Settings, shaped like it.
 type Patch struct {
 	GeneralPatch
-	Log   *LogPatch   `json:"log,omitempty"`
-	HTTPS *HTTPSPatch `json:"https,omitempty"`
+	Log    *LogPatch    `json:"log,omitempty"`
+	HTTPS  *HTTPSPatch  `json:"https,omitempty"`
+	Update *UpdatePatch `json:"update,omitempty"`
 }
 
 // Defaults are the values used when neither the file nor the command line
@@ -131,7 +148,11 @@ func Defaults() Settings {
 			MaxAgeDays: 30,
 			Compress:   true,
 		},
-	}, HTTPS: HTTPS{Enabled: true}}
+	}, HTTPS: HTTPS{Enabled: true}, Update: Update{
+		CheckEnabled:       true,
+		CheckIntervalHours: 24,
+		AutoInstall:        false,
+	}}
 }
 
 // LogDir is the directory the log file goes in when no path is set.
@@ -168,6 +189,13 @@ func patchOne[T any](p *T, dst *T) bool {
 	}
 	*dst = *p
 	return true
+}
+
+func updatePatch(p *Patch) *UpdatePatch {
+	if p.Update == nil {
+		return &UpdatePatch{}
+	}
+	return p.Update
 }
 
 func logFilePatch(p *Patch) *LogFilePatch {
@@ -246,6 +274,21 @@ var fields = []field{
 		func(s *Settings) any { return s.HTTPS.Enabled },
 		func(d, s *Settings) { d.HTTPS.Enabled = s.HTTPS.Enabled },
 		func(p *Patch, s *Settings) bool { return p.HTTPS != nil && patchOne(p.HTTPS.Enabled, &s.HTTPS.Enabled) }},
+	// The update loop reads these on every pass, so they apply at once.
+	{"update.checkEnabled", "", AppliedNow,
+		func(s *Settings) any { return s.Update.CheckEnabled },
+		func(d, s *Settings) { d.Update.CheckEnabled = s.Update.CheckEnabled },
+		func(p *Patch, s *Settings) bool { return patchOne(updatePatch(p).CheckEnabled, &s.Update.CheckEnabled) }},
+	{"update.checkIntervalHours", "", AppliedNow,
+		func(s *Settings) any { return s.Update.CheckIntervalHours },
+		func(d, s *Settings) { d.Update.CheckIntervalHours = s.Update.CheckIntervalHours },
+		func(p *Patch, s *Settings) bool {
+			return patchOne(updatePatch(p).CheckIntervalHours, &s.Update.CheckIntervalHours)
+		}},
+	{"update.autoInstall", "", AppliedNow,
+		func(s *Settings) any { return s.Update.AutoInstall },
+		func(d, s *Settings) { d.Update.AutoInstall = s.Update.AutoInstall },
+		func(p *Patch, s *Settings) bool { return patchOne(updatePatch(p).AutoInstall, &s.Update.AutoInstall) }},
 }
 
 // Log file limits accepted by Validate.
@@ -254,6 +297,12 @@ const (
 	MaxLogBackups = 10000
 	MaxLogAgeDays = 36500
 	minLogSizeMB  = 1
+)
+
+// Update check interval accepted by Validate: an hour to a year.
+const (
+	MinUpdateCheckIntervalHours = 1
+	MaxUpdateCheckIntervalHours = 8760
 )
 
 // Resolve takes each value from the command line when its flag was given
@@ -330,6 +379,10 @@ func Validate(s Settings, ifaceExists func(string) bool) error {
 		if r.val < r.min || r.val > r.max {
 			return &FieldError{Field: r.name, Msg: fmt.Sprintf("must be %d-%d (got %d)", r.min, r.max, r.val)}
 		}
+	}
+	if h := s.Update.CheckIntervalHours; h < MinUpdateCheckIntervalHours || h > MaxUpdateCheckIntervalHours {
+		return &FieldError{Field: "update.checkIntervalHours", Msg: fmt.Sprintf("must be %d-%d (got %d)",
+			MinUpdateCheckIntervalHours, MaxUpdateCheckIntervalHours, h)}
 	}
 	return nil
 }

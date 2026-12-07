@@ -299,7 +299,7 @@ func TestValidateRejects(t *testing.T) {
 	if err := Validate(ok, exists); err != nil {
 		t.Fatalf("port 1 refused: %v", err)
 	}
-	if err := Validate(Settings{General: General{Port: 9090, Interface: "nope0", Mode: "both", ARPRate: 1, ProbeRate: 1, PortscanRate: 1, SYNRate: 1}, Log: Defaults().Log}, nil); err != nil {
+	if err := Validate(Settings{General: General{Port: 9090, Interface: "nope0", Mode: "both", ARPRate: 1, ProbeRate: 1, PortscanRate: 1, SYNRate: 1}, Log: Defaults().Log, Update: Defaults().Update}, nil); err != nil {
 		t.Fatalf("nil ifaceExists should skip the interface check: %v", err)
 	}
 }
@@ -612,5 +612,55 @@ func TestUpdateRefusesLogPathOfOtherFiles(t *testing.T) {
 	got, _, err = st.Update(Patch{Log: &LogPatch{File: &LogFilePatch{Path: ptr("")}}}, nil, nil)
 	if err != nil || got.Log.File.Path != "" {
 		t.Fatalf("back to the default: %q %v", got.Log.File.Path, err)
+	}
+}
+
+func TestUpdateSection(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(`{"port": 8080}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, d, err := load(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Settings saved before the section existed take its defaults.
+	if got := st.Get().Update; got != (Update{CheckEnabled: true, CheckIntervalHours: 24, AutoInstall: false}) {
+		t.Fatalf("defaults %+v", got)
+	}
+	running := st.Get()
+
+	for _, h := range []int{0, -1, MaxUpdateCheckIntervalHours + 1} {
+		_, _, err := st.Update(Patch{Update: &UpdatePatch{CheckIntervalHours: ptr(h)}}, nil, nil)
+		var fe *FieldError
+		if !errors.As(err, &fe) || fe.Field != "update.checkIntervalHours" {
+			t.Fatalf("interval %d: %v", h, err)
+		}
+	}
+
+	got, changes, err := st.Update(Patch{Update: &UpdatePatch{
+		CheckEnabled: ptr(false), CheckIntervalHours: ptr(MaxUpdateCheckIntervalHours), AutoInstall: ptr(true),
+	}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Change{
+		{"update.checkEnabled", true, false, AppliedNow},
+		{"update.checkIntervalHours", 24, MaxUpdateCheckIntervalHours, AppliedNow},
+		{"update.autoInstall", false, true, AppliedNow},
+	}
+	if !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes %+v", changes)
+	}
+	if p := PendingRestart(running, got, nil); len(p) != 0 {
+		t.Fatalf("an update setting waits for a restart: %+v", p)
+	}
+	if r, _ := stored(t, d); !strings.Contains(r.Data, `"autoInstall": true`) {
+		t.Fatalf("stored:\n%s", r.Data)
+	}
+	d.Close()
+	again, _, err := load(t, dir)
+	if err != nil || again.Get().Update != (Update{CheckEnabled: false, CheckIntervalHours: MaxUpdateCheckIntervalHours, AutoInstall: true}) {
+		t.Fatalf("reloaded %+v %v", again.Get().Update, err)
 	}
 }

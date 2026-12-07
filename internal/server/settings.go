@@ -77,8 +77,12 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 				return
 			}
 			p := body.Patch
-			if p.HTTPS != nil && p.HTTPS.Enabled != nil && !*p.HTTPS.Enabled && a.store.Get().HTTPS.Enabled &&
-				!reauth(w, r, a.am, body.CurrentPassword) {
+			// Turning HTTPS off and letting updates install on their own
+			// both take the account password again.
+			cur := a.store.Get()
+			httpsOff := p.HTTPS != nil && p.HTTPS.Enabled != nil && !*p.HTTPS.Enabled && cur.HTTPS.Enabled
+			autoOn := p.Update != nil && p.Update.AutoInstall != nil && *p.Update.AutoInstall && !cur.Update.AutoInstall
+			if (httpsOff || autoOn) && !reauth(w, r, a.am, body.CurrentPassword) {
 				return
 			}
 			stored, changes, err := a.store.Update(p, a.locked, a.ifaceExists)

@@ -38,6 +38,9 @@ type Config struct {
 	// TLS is the HTTPS certificate. It is served when Running.HTTPS is on,
 	// and can be replaced from the web UI either way.
 	TLS *tlscert.Store
+
+	// Update serves the Update tab of Settings; nil leaves it out.
+	Update *UpdateHandler
 }
 
 // StartWebServer starts the HTTP server with API endpoints
@@ -49,6 +52,9 @@ func StartWebServer(cfg Config) error {
 	newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked).register(mux)
 	registerLogs(mux)
 	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, locked: cfg.Locked, version: version, ifaceExists: settings.InterfaceExists}).register(mux)
+	if cfg.Update != nil {
+		cfg.Update.register(mux, am)
+	}
 	if cfg.TLS != nil {
 		(&certAPI{certs: cfg.TLS, am: am, settings: cfg.Settings, running: cfg.Running.HTTPS.Enabled, now: time.Now}).register(mux)
 	}

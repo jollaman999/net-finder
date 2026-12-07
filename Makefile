@@ -8,7 +8,7 @@ VERSION   := $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 
 .PHONY: all build clean install uninstall run dev deps fmt vet \
-        update docker-build docker-push docker-run docker-up docker-down
+        update release docker-build docker-push docker-run docker-up docker-down
 
 all: build
 
@@ -16,7 +16,63 @@ build:
 	$(GO) build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/net-finder
 
 clean:
-	rm -f $(BINARY)
+	rm -f $(BINARY) $(BINARY)-linux-* SHA256SUMS SHA256SUMS.sig
+
+# RELEASE_PLATFORMS is what a release is built for. net-finder runs on Linux
+# only. Each entry becomes net-finder-<os>-<arch>, the name the update on the
+# Settings page downloads (internal/install, assetName).
+RELEASE_PLATFORMS := linux/amd64 linux/arm64
+
+# RELEASE_SIGNING_KEY is the private half of the release key, the PKCS#8 PEM
+# file `openssl genpkey -algorithm ed25519` writes. net-finder releases are
+# signed with tunnel-manager's key. It is read by tools/releasesign and
+# nothing else, and never copied into the tree.
+RELEASE_SIGNING_KEY ?= $(HOME)/tunnel-manager/tm-jolla.key
+
+# release builds the binaries for RELEASE_PLATFORMS with CGO off, writes
+# SHA256SUMS and signs it into SHA256SUMS.sig. The four files go up on the
+# GitHub release.
+#
+# The version is the vX.Y.Z tag on HEAD, built into the binaries with
+# -X main.version and named on the first line of SHA256SUMS,
+# "# net-finder vX.Y.Z", which the signature covers. An update refuses a
+# release whose tag is not the version that line names, so the release has
+# to go up under that tag. Tag the commit first; a working tree with changes
+# is refused, since the binaries would claim a version they were not built
+# from. tools/releasesign refuses a key that is not the one the program
+# checks against, and SHA256SUMS is taken away again when signing fails: a
+# release with checksums and no signature is one no update takes.
+release: clean
+	@if [ ! -f "$(RELEASE_SIGNING_KEY)" ]; then \
+		echo "no signing key at $(RELEASE_SIGNING_KEY): a release is not made unsigned; set RELEASE_SIGNING_KEY to where the key is" >&2; \
+		exit 1; \
+	fi; \
+	tags=$$(git tag --list 'v*' --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$'); \
+	if [ -z "$$tags" ]; then \
+		echo "HEAD has no vX.Y.Z tag: tag the commit the release is made from first" >&2; \
+		exit 1; \
+	fi; \
+	if [ $$(printf '%s\n' "$$tags" | wc -l) -ne 1 ]; then \
+		echo "HEAD has more than one vX.Y.Z tag:" $$tags >&2; \
+		exit 1; \
+	fi; \
+	if [ -n "$$(git status --porcelain --untracked-files=no)" ]; then \
+		echo "the working tree has changes: the binaries would say $$tags and not be $$tags" >&2; \
+		exit 1; \
+	fi; \
+	tag=$$tags; \
+	echo "signing the release as $$tag"; \
+	files=; \
+	for p in $(RELEASE_PLATFORMS); do \
+		os=$${p%%/*}; arch=$${p##*/}; \
+		out=$(BINARY)-$$os-$$arch; \
+		echo "GOOS=$$os GOARCH=$$arch go build -o $$out"; \
+		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=$$tag" -o $$out ./cmd/net-finder || exit 1; \
+		files="$$files $$out"; \
+	done; \
+	{ printf '# net-finder %s\n' "$$tag" && sha256sum $$files; } > SHA256SUMS || exit 1; \
+	echo "wrote SHA256SUMS"; \
+	go run ./tools/releasesign "$(RELEASE_SIGNING_KEY)" SHA256SUMS "$$tag" || { rm -f SHA256SUMS; exit 1; }
 
 install: build
 	sudo install -m 755 $(BINARY) $(PREFIX)/$(BINARY)
