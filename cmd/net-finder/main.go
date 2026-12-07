@@ -254,13 +254,10 @@ func main() {
 				subnets = netutil.ParseSubnets("", iface)
 				discovered, err := protocol.DiscoverSubnets(iface, 5*time.Second)
 				if err == nil {
-					seen := make(map[string]bool)
-					for _, s := range subnets {
-						seen[s.String()] = true
-					}
+					// A /24 inside the interface's own wider subnet is
+					// already scanned with it.
 					for _, s := range discovered {
-						if !seen[s.String()] {
-							seen[s.String()] = true
+						if !coveredBy(s, subnets) {
 							subnets = append(subnets, s)
 						}
 					}

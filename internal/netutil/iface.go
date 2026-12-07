@@ -196,6 +196,15 @@ func ExpandCIDR(ipnet *net.IPNet) []net.IP {
 	return ips
 }
 
+// SweepableIPv4 reports whether ip, seen as a sender on the link, stands for
+// a subnet worth learning and sweeping: not unspecified, loopback,
+// self-assigned link-local (169.254/16), multicast or broadcast.
+func SweepableIPv4(ip net.IP) bool {
+	ip = ip.To4()
+	return ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
+		!ip.IsMulticast() && !ip.Equal(net.IPv4bcast)
+}
+
 func GroupMACsByDevice(macs []net.HardwareAddr) [][]net.HardwareAddr {
 	if len(macs) == 0 {
 		return nil

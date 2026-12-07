@@ -77,7 +77,7 @@ func DiscoverSubnets(iface *net.Interface, duration time.Duration) ([]*net.IPNet
 		}
 
 		ip := net.IP(arp.SourceProtAddress).To4()
-		if ip == nil || ip.IsUnspecified() {
+		if ip == nil || !netutil.SweepableIPv4(ip) {
 			continue
 		}
 

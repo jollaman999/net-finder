@@ -1583,6 +1583,11 @@ func (s *Scanner) ingestObserved(observed map[string]string, baseline map[string
 		if ip == nil || ip.To4() == nil {
 			continue
 		}
+		// A self-assigned (169.254/16), loopback or multicast sender is no
+		// subnet to learn and sweep.
+		if !netutil.SweepableIPv4(ip) {
+			continue
+		}
 		// Skip our own IP and any traffic sourced from our own MAC
 		// (e.g. the synthesized source IPs we emit while sweeping).
 		if s.localIP != nil && ip.Equal(s.localIP) {

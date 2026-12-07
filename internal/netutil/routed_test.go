@@ -36,3 +36,22 @@ eth1	800200C0	FE6433C6	0003	0	0	0	80FFFFFF	0	0	0
 		t.Fatalf("routed subnets = %v, want %v", got, want)
 	}
 }
+
+func TestSweepableIPv4(t *testing.T) {
+	for _, c := range []struct {
+		ip   net.IP
+		want bool
+	}{
+		{net.ParseIP("192.0.2.9"), true},
+		{net.IPv4(169, 254, 7, 9), false}, // self-assigned
+		{net.ParseIP("127.0.0.1"), false},
+		{net.IPv4zero, false},
+		{net.IPv4(224, 0, 0, 251), false}, // multicast
+		{net.IPv4bcast, false},
+		{net.ParseIP("2001:db8::1"), false},
+	} {
+		if got := SweepableIPv4(c.ip); got != c.want {
+			t.Errorf("SweepableIPv4(%s) = %v, want %v", c.ip, got, c.want)
+		}
+	}
+}
