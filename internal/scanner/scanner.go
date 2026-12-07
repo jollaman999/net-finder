@@ -82,6 +82,9 @@ type Scanner struct {
 	emailedARPKeys      map[string]time.Time
 	emailedNDPKeys      map[string]time.Time
 	emailedResolvedKeys map[string]time.Time
+	// emailedFlipKeys: conflicts mailed when a re-check found them genuine
+	// after all (reclassifyLive).
+	emailedFlipKeys map[string]time.Time
 
 	// Background note scanning progress. noteScanGen is the generation
 	// whose note scan may write them (and the notes): one of an older
@@ -156,6 +159,7 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 		emailedARPKeys:      make(map[string]time.Time),
 		emailedNDPKeys:      make(map[string]time.Time),
 		emailedResolvedKeys: make(map[string]time.Time),
+		emailedFlipKeys:     make(map[string]time.Time),
 		hostMissCount:       make(map[string]int),
 		subnetIDs:           protocol.NewSubnetIdentityStore(),
 	}
@@ -571,6 +575,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.emailedARPKeys = make(map[string]time.Time)
 	s.emailedNDPKeys = make(map[string]time.Time)
 	s.emailedResolvedKeys = make(map[string]time.Time)
+	s.emailedFlipKeys = make(map[string]time.Time)
 	s.state.Mu.Unlock()
 
 	s.state.Mu.Lock()
@@ -913,7 +918,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		sorted[ipIndex[h.IP]] = h
 	}
 
-	classifyConflicts(conflicts)
+	classifyConflicts(conflicts, sorted)
 	if !s.writeResult(gen, func() {
 		s.arpResult = result
 		// Preserve hosts from other IP versions (e.g. IPv6 from NDP)
@@ -957,7 +962,7 @@ func filterRealConflicts(conflicts []models.ConflictEntry) []models.ConflictEntr
 // that remain genuine conflicts.
 func (s *Scanner) reclassifyAndAlert(addedIPs map[string]bool) {
 	s.state.Mu.Lock()
-	classifyConflicts(s.state.Conflicts)
+	classifyConflicts(s.state.Conflicts, s.state.Hosts)
 	var realAdded []models.ConflictEntry
 	for _, c := range s.state.Conflicts {
 		if addedIPs[c.IP] && c.Kind == "conflict" {
@@ -2013,7 +2018,7 @@ func (s *Scanner) addConflicts(conflicts []models.ConflictEntry) []models.Confli
 	// kind/reason labels are set the moment a conflict is added, independent of
 	// any slower downstream work (e.g. hostname resolution).
 	if len(added) > 0 {
-		classifyConflicts(s.state.Conflicts)
+		classifyConflicts(s.state.Conflicts, s.state.Hosts)
 	}
 	return added
 }
@@ -2024,7 +2029,9 @@ func (s *Scanner) addConflicts(conflicts []models.ConflictEntry) []models.Confli
 //
 // Downgrade signals (strongest first):
 //   - shared_mac: a MAC also answers for another IP -> one host holds several IPs
-//     (VIP / bond / floating IP).
+//     (VIP / bond / floating IP). The other IP is another conflict, or a host
+//     of the same IP version listed with that MAC: a machine with two NICs of
+//     different makers on one LAN answers ARP for its address on both.
 //   - oui_pair:   the same set of vendor OUIs conflicts on more than one IP -> a
 //     systematic multi-NIC or VIP deployment, not random collisions.
 //   - neutron:    an OpenStack (fa:16:3e) VM MAC alongside another responder -> an
@@ -2033,7 +2040,7 @@ func (s *Scanner) addConflicts(conflicts []models.ConflictEntry) []models.Confli
 //
 // A genuine accidental collision - two unrelated global-vendor MACs, appearing on
 // a single IP with no repeated pattern - keeps kind "conflict".
-func classifyConflicts(conflicts []models.ConflictEntry) {
+func classifyConflicts(conflicts []models.ConflictEntry, hosts []models.HostEntry) {
 	if len(conflicts) == 0 {
 		return
 	}
@@ -2054,15 +2061,45 @@ func classifyConflicts(conflicts []models.ConflictEntry) {
 		}
 		ouiSetIPs[key][c.IP] = true
 	}
+	// mac -> IP version -> set of host IPs listed with that MAC
+	hostIPs := make(map[string]map[int]map[string]bool)
+	for _, h := range hosts {
+		for _, m := range append([]string{h.MAC}, h.BondMACs...) {
+			m = strings.ToLower(m)
+			if m == "" {
+				continue
+			}
+			if hostIPs[m] == nil {
+				hostIPs[m] = make(map[int]map[string]bool)
+			}
+			if hostIPs[m][h.IPVersion] == nil {
+				hostIPs[m][h.IPVersion] = make(map[string]bool)
+			}
+			hostIPs[m][h.IPVersion][h.IP] = true
+		}
+	}
 
 	for i := range conflicts {
 		c := &conflicts[i]
 		macs := lowerMACs(c.MACs)
 
+		version := 4
+		if ip := net.ParseIP(c.IP); ip != nil && ip.To4() == nil {
+			version = 6
+		}
 		sharedMAC := false
 		for _, m := range macs {
 			if len(macIPs[m]) > 1 {
 				sharedMAC = true
+				break
+			}
+			for ip := range hostIPs[m][version] {
+				if ip != c.IP {
+					sharedMAC = true
+					break
+				}
+			}
+			if sharedMAC {
 				break
 			}
 		}
@@ -2582,6 +2619,10 @@ func (s *Scanner) reverifyIPv4() {
 	}
 
 	s.adoptReprobedMACs(currentMACs, vendors)
+	flipped := s.reclassifyLive(currentMACs, time.Now())
+	if len(flipped) > 0 && s.alertMgr != nil {
+		go s.alertMgr.SendConflictAlerts(flipped)
+	}
 
 	// Clean up ARP spoof alerts. Drop an alert when any of:
 	//   - its IP's conflict has resolved,
@@ -2720,6 +2761,52 @@ func (s *Scanner) adoptReprobedMACs(currentMACs map[string]map[string]bool, vend
 	}
 }
 
+// reclassifyLive classifies the conflicts again with only the IPv4 hosts that
+// answered this re-check from their listed MAC. When a conflict is added, a
+// host listed with one of its MACs at another address marks it as one
+// machine's second NIC; that host may be gone already, as when a PC that had
+// one address by DHCP is set by hand to an address in use. Such a conflict
+// is genuine, and it is returned (once per repeatMailWindow) to be mailed.
+// The caller holds s.state.Mu.
+func (s *Scanner) reclassifyLive(currentMACs map[string]map[string]bool, now time.Time) []models.ConflictEntry {
+	if len(s.state.Conflicts) == 0 {
+		return nil
+	}
+	var live []models.HostEntry
+	for _, h := range s.state.Hosts {
+		if h.IPVersion != 4 || s.isSelf(h.IP) {
+			live = append(live, h)
+			continue
+		}
+		set := currentMACs[h.IP]
+		ok := set[strings.ToLower(h.MAC)]
+		for _, m := range h.BondMACs {
+			ok = ok || set[strings.ToLower(m)]
+		}
+		if ok {
+			live = append(live, h)
+		}
+	}
+	was := make(map[string]string, len(s.state.Conflicts))
+	for _, c := range s.state.Conflicts {
+		was[c.IP] = c.Kind
+	}
+	classifyConflicts(s.state.Conflicts, live)
+	pruneMailed(s.emailedFlipKeys, now)
+	var flipped []models.ConflictEntry
+	for _, c := range s.state.Conflicts {
+		if c.Kind != "conflict" || was[c.IP] != "likely" {
+			continue
+		}
+		macs := lowerMACs(c.MACs)
+		sort.Strings(macs)
+		if mailDue(s.emailedFlipKeys, c.IP+"|"+strings.Join(macs, ","), now) {
+			flipped = append(flipped, c)
+		}
+	}
+	return flipped
+}
+
 // backgroundARPMonitor continuously monitors ARP traffic for spoofing
 func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 	if s.arpResult == nil {
@@ -2823,7 +2910,7 @@ func (s *Scanner) backgroundARPMonitor(bg <-chan struct{}) {
 								Vendors: conflictVendors,
 								Subnet:  a.Subnet,
 							})
-							classifyConflicts(s.state.Conflicts)
+							classifyConflicts(s.state.Conflicts, s.state.Hosts)
 						}
 					}
 					if mailDue(s.emailedARPKeys, key, time.Now()) {
