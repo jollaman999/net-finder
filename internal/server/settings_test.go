@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -226,5 +227,13 @@ func TestRestartExecsAfterAnswering(t *testing.T) {
 	time.Sleep(3 * api.restartDelay)
 	if len(called) != 0 {
 		t.Fatal("exec called twice")
+	}
+}
+
+func TestSettingsPutRefusesSystemLogPath(t *testing.T) {
+	a, _, _ := newSettingsServer(t, settings.Defaults(), nil)
+	code, out := a.do("PUT", "/api/settings", `{"log":{"file":{"path":"/etc/passwd"}}}`, true)
+	if code != 400 || out["field"] != "log.file.path" || !strings.Contains(fmt.Sprint(out["error"]), "/etc") {
+		t.Fatalf("PUT /etc/passwd: %d %v, want 400 on log.file.path", code, out)
 	}
 }

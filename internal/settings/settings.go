@@ -445,6 +445,14 @@ func (st *Store) Update(p Patch, locked []string, ifaceExists func(string) bool)
 	if err := Validate(next, ifaceExists); err != nil {
 		return st.cur, nil, err
 	}
+	// The log file is written as root, so a path set from the web UI may
+	// not name a system file or a file of another program. The default
+	// path, in the config directory, is not checked.
+	if lp := next.Log.File.Path; lp != "" && lp != st.cur.Log.File.Path {
+		if err := logx.CheckPath(lp); err != nil {
+			return st.cur, nil, &FieldError{Field: "log.file.path", Msg: err.Error()}
+		}
+	}
 	if len(changes) == 0 {
 		return st.cur, changes, nil
 	}

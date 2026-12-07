@@ -160,7 +160,7 @@ Log lines go to stderr as before, now with a level: `2026/12/06 11:52:16 [INFO] 
 |---------|---------|-------------|
 | Level | `info` | `debug`, `info`, `warn` or `error`. Applies as soon as it is saved. Web requests are logged at `debug`, so the default level leaves them out; the dashboard's own polling (`/api/status`, `/api/hosts`, `/api/logs`) is never logged |
 | File | off | Also write the log to a file. This and the settings below take effect on the next restart |
-| Path | `~/.config/net-finder/logs/net-finder.log` | `./config/logs/net-finder.log` with `docker compose`. Any other absolute path can be set |
+| Path | `~/.config/net-finder/logs/net-finder.log` | `./config/logs/net-finder.log` with `docker compose`. Another absolute path can be set outside the system folders (/etc, /usr, /proc and the like); a new file's name must end in `.log`, and an existing file must be a Net Finder log |
 | Max size | 100 MB | When the file would grow past this, it is renamed `net-finder-<time>.log` and a new one is started |
 | Old files to keep | 5 | 0 keeps all of them |
 | Days to keep old files | 30 | 0 keeps them however old they are |
@@ -235,7 +235,7 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/certificate` | GET | The HTTPS certificate in use: `{fingerprintSha256, subject, issuer, selfSigned, hosts, notBefore, notAfter, daysRemaining, certPem, httpsEnabled, httpsRunning}`. The private key is never returned |
 | `/api/certificate` | PUT | Replace the certificate with `{certPem, keyPem, keyPassphrase, currentPassword}`; returns `{certificate, previousFingerprintSha256, warning, httpsRunning}` |
 | `/api/certificate/renew` | POST | Make a new self-signed certificate with `{currentPassword}`; returns `{certificate, previousFingerprintSha256, httpsRunning}` |
-| `/api/alerts` | GET/POST/DELETE | Manage email alert configurations |
+| `/api/alerts` | GET/POST/PUT/DELETE | Manage email alert configurations |
 | `/api/alerts/test` | POST | Send a test alert email |
 
 ## License

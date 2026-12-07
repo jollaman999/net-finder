@@ -156,7 +156,7 @@ sudo ./net-finder -auto=false
 |------|--------|------|
 | 수준 | `info` | `debug`, `info`, `warn`, `error` 중 하나. 저장하면 바로 반영됩니다. 웹 요청 줄은 `debug` 라서 기본 수준에서는 나오지 않습니다. 대시보드가 주기적으로 부르는 `/api/status`, `/api/hosts`, `/api/logs` 는 남기지 않습니다 |
 | 파일 저장 | 꺼짐 | 로그를 파일에도 씁니다. 이것과 아래 설정은 다음 재시작 때 반영됩니다 |
-| 경로 | `~/.config/net-finder/logs/net-finder.log` | `docker compose` 는 `./config/logs/net-finder.log`. 다른 절대 경로도 쓸 수 있습니다 |
+| 경로 | `~/.config/net-finder/logs/net-finder.log` | `docker compose` 는 `./config/logs/net-finder.log`. 시스템 폴더(/etc, /usr, /proc 등) 밖의 다른 절대 경로도 쓸 수 있습니다. 새 파일은 이름이 `.log` 로 끝나야 하고, 이미 있는 파일은 Net Finder 로그여야 합니다 |
 | 최대 크기 | 100 MB | 파일이 이 크기를 넘게 되면 `net-finder-<시각>.log` 로 이름을 바꾸고 새 파일을 시작합니다 |
 | 보관할 옛 파일 수 | 5 | 0 이면 모두 보관 |
 | 옛 파일 보관 일수 | 30 | 0 이면 기간 제한 없음 |
@@ -229,7 +229,7 @@ sudo ./net-finder -auto=false
 | `/api/certificate` | GET | 지금 쓰는 HTTPS 인증서: `{fingerprintSha256, subject, issuer, selfSigned, hosts, notBefore, notAfter, daysRemaining, certPem, httpsEnabled, httpsRunning}`. 개인 키는 주지 않음 |
 | `/api/certificate` | PUT | `{certPem, keyPem, keyPassphrase, currentPassword}` 로 인증서 교체. 응답은 `{certificate, previousFingerprintSha256, warning, httpsRunning}` |
 | `/api/certificate/renew` | POST | `{currentPassword}` 로 새 자체 서명 인증서를 만듦. 응답은 `{certificate, previousFingerprintSha256, httpsRunning}` |
-| `/api/alerts` | GET/POST/DELETE | 이메일 알림 설정 관리 |
+| `/api/alerts` | GET/POST/PUT/DELETE | 이메일 알림 설정 관리 |
 | `/api/alerts/test` | POST | 테스트 알림 이메일 발송 |
 
 ## 라이선스

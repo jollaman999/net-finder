@@ -276,3 +276,81 @@ func TestLoggerWritesFile(t *testing.T) {
 		t.Fatal("SetFile(nil) left the old file open")
 	}
 }
+
+func TestCheckPath(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "net-finder.log")
+	w, err := openFile(FileConfig{Path: logPath}, newClock().now, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte(Entry{Time: "2026/12/06 11:52:16", Level: "info", Message: "Mode: both"}.Line()))
+	w.Close()
+	other := filepath.Join(dir, "authorized_keys")
+	os.WriteFile(other, []byte("ssh-ed25519 AAAA key\n"), 0644)
+	empty := filepath.Join(dir, "empty")
+	os.WriteFile(empty, nil, 0644)
+	link := filepath.Join(dir, "link.log")
+	os.Symlink(logPath, link)
+	etcLink := filepath.Join(dir, "etc-link")
+	os.Symlink("/etc", etcLink)
+
+	for _, tc := range []struct {
+		path string
+		ok   bool
+	}{
+		{filepath.Join(dir, "new", "net-finder.log"), true},
+		{logPath, true},
+		{"/etcetera/net-finder.log", true},
+		{"/libfoo/net-finder.log", true},
+		{"/etc/passwd", false},
+		{"/etc", false},
+		{"/etc/net-finder/new.log", false},
+		{"/proc/self/environ", false},
+		{"/sys/kernel/x", false},
+		{"/dev/sda", false},
+		{"/boot/grub/grub.cfg", false},
+		{"/usr/local/bin/x", false},
+		{"/bin/sh", false},
+		{"/sbin/init", false},
+		{"/lib/x", false},
+		{"/lib64/x", false},
+		{"/tmp/../etc/shadow", false},
+		{filepath.Join(etcLink, "new.log"), false},
+		{other, false},
+		{empty, false},
+		{link, false},
+		{dir, false},
+		{"relative.log", false},
+		{filepath.Join(dir, ".ssh", "authorized_keys"), false}, // new, not a .log name
+		{filepath.Join(dir, "crontabs", "root"), false},
+		{filepath.Join(dir, "net-finder.txt"), false},
+	} {
+		err := CheckPath(tc.path)
+		if (err == nil) != tc.ok {
+			t.Errorf("CheckPath(%q) = %v, want ok=%v", tc.path, err, tc.ok)
+		}
+	}
+}
+
+func TestOpenRefusesLinkAndSystemDir(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	os.WriteFile(target, []byte("not a log\n"), 0644)
+	link := filepath.Join(dir, "net-finder.log")
+	os.Symlink(target, link)
+	if w, err := openFile(FileConfig{Path: link}, newClock().now, 1<<20); err == nil {
+		w.Close()
+		t.Fatal("opened a symbolic link")
+	}
+	fi, _ := os.Stat(target)
+	b, _ := os.ReadFile(target)
+	if fi.Mode().Perm() != 0644 || string(b) != "not a log\n" {
+		t.Fatalf("link target changed: mode %v, %q", fi.Mode().Perm(), b)
+	}
+
+	_, err := openFile(FileConfig{Path: "/etc/net-finder-test.log"}, newClock().now, 1<<20)
+	if err == nil || !strings.Contains(err.Error(), "system files") {
+		t.Fatalf("open in /etc: %v, want the system folder refused", err)
+	}
+}

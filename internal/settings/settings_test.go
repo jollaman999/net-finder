@@ -331,6 +331,7 @@ func TestUpdateLog(t *testing.T) {
 	dir := t.TempDir()
 	st, _ := Load(dir)
 	running := st.Get()
+	logPath := filepath.Join(t.TempDir(), "nf.log")
 
 	var p Patch
 	p.Log = &LogPatch{Level: ptr("debug")}
@@ -349,14 +350,14 @@ func TestUpdateLog(t *testing.T) {
 		t.Fatalf("pending after a level change: %+v", pend)
 	}
 
-	p = Patch{Log: &LogPatch{File: &LogFilePatch{Enabled: ptr(true), MaxBackups: ptr(0), Path: ptr("/var/log/nf.log")}}}
+	p = Patch{Log: &LogPatch{File: &LogFilePatch{Enabled: ptr(true), MaxBackups: ptr(0), Path: ptr(logPath)}}}
 	got, changes, err = st.Update(p, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantChanges := []Change{
 		{"log.file.enabled", false, true, "restart"},
-		{"log.file.path", "", "/var/log/nf.log", "restart"},
+		{"log.file.path", "", logPath, "restart"},
 		{"log.file.maxBackups", 5, 0, "restart"},
 	}
 	if !reflect.DeepEqual(changes, wantChanges) {
@@ -364,7 +365,7 @@ func TestUpdateLog(t *testing.T) {
 	}
 	wantPending := []Pending{
 		{"log.file.enabled", false, true},
-		{"log.file.path", "", "/var/log/nf.log"},
+		{"log.file.path", "", logPath},
 		{"log.file.maxBackups", 5, 0},
 	}
 	if pend := PendingRestart(running, got, nil); !reflect.DeepEqual(pend, wantPending) {
@@ -417,5 +418,39 @@ func TestHTTPS(t *testing.T) {
 	again, err := Load(dir)
 	if err != nil || again.Get().HTTPS.Enabled {
 		t.Fatalf("reloaded %+v %v", again.Get().HTTPS, err)
+	}
+}
+
+func TestUpdateRefusesLogPathOfOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "authorized_keys")
+	os.WriteFile(other, []byte("ssh-ed25519 AAAA key\n"), 0644)
+	for _, p := range []string{"/etc/passwd", "/etc/net-finder.log", "/usr/lib/x.log", other} {
+		_, _, err := st.Update(Patch{Log: &LogPatch{File: &LogFilePatch{Path: ptr(p)}}}, nil, nil)
+		var fe *FieldError
+		if !errors.As(err, &fe) || fe.Field != "log.file.path" {
+			t.Errorf("path %s: %v, want a log.file.path FieldError", p, err)
+		}
+	}
+	if st.Get().Log.File.Path != "" {
+		t.Fatalf("a refused path was kept: %q", st.Get().Log.File.Path)
+	}
+	if _, err := os.Stat(filepath.Join(dir, FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused path was written to the file: %v", err)
+	}
+
+	// A new file elsewhere is fine, and so is going back to the default.
+	fresh := filepath.Join(t.TempDir(), "logs", "net-finder.log")
+	got, _, err := st.Update(Patch{Log: &LogPatch{File: &LogFilePatch{Path: ptr(fresh)}}}, nil, nil)
+	if err != nil || got.Log.File.Path != fresh {
+		t.Fatalf("new path: %q %v", got.Log.File.Path, err)
+	}
+	got, _, err = st.Update(Patch{Log: &LogPatch{File: &LogFilePatch{Path: ptr("")}}}, nil, nil)
+	if err != nil || got.Log.File.Path != "" {
+		t.Fatalf("back to the default: %q %v", got.Log.File.Path, err)
 	}
 }

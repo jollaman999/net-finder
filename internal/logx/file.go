@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -69,15 +70,16 @@ func openFile(cfg FileConfig, now func() time.Time, maxSize int64) (*FileWriter,
 }
 
 func (w *FileWriter) open() error {
+	if err := checkSystemDir(w.cfg.Path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(w.cfg.Path), 0700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(w.cfg.Path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+	// O_NOFOLLOW: a symbolic link put at the path is not followed to
+	// whatever it points at.
+	f, err := os.OpenFile(w.cfg.Path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return err
-	}
-	if err := f.Chmod(0600); err != nil {
-		f.Close()
 		return err
 	}
 	fi, err := f.Stat()
@@ -85,8 +87,110 @@ func (w *FileWriter) open() error {
 		f.Close()
 		return err
 	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return fmt.Errorf("%s is not a regular file", w.cfg.Path)
+	}
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
 	w.f, w.size = f, fi.Size()
 	return nil
+}
+
+// systemDirs hold the operating system's own files. The log file is never
+// written, created or rotated in them.
+var systemDirs = []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"}
+
+// checkSystemDir refuses a path in one of systemDirs, either as written or
+// once the symbolic links in its existing folders are followed.
+func checkSystemDir(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("%s is not an absolute path", path)
+	}
+	path = filepath.Clean(path)
+	paths := []string{path}
+	dir, rest := filepath.Dir(path), filepath.Base(path)
+	for {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			paths = append(paths, filepath.Join(real, rest))
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
+	}
+	for _, p := range paths {
+		for _, d := range systemDirs {
+			if p == d || strings.HasPrefix(p, d+"/") {
+				return fmt.Errorf("%s is in %s, which holds system files", path, d)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckPath says why path cannot be made the log file: it is in a system
+// folder (/etc, /usr, /proc and the like), or something other than a log
+// file this logger wrote is already there, or nothing is there yet and the
+// name does not end in .log. The file is opened as root and kept at mode
+// 0600, appended to, rotated and served by the log download, so it must not
+// be pointed at a file of the system or of another program, nor create one
+// another program would read (an authorized_keys, a crontab).
+func CheckPath(path string) error {
+	if err := checkSystemDir(path); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if filepath.Ext(path) != ".log" {
+			return fmt.Errorf("%s: a new log file's name must end in .log", path)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s exists and is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	head := make([]byte, logHeadLen)
+	n, _ := io.ReadFull(f, head)
+	if !isLogHead(head[:n]) {
+		return fmt.Errorf("%s exists and is not a net-finder log file; remove it or choose another path", path)
+	}
+	return nil
+}
+
+// logHeadLen is enough of a file to hold the time and the longest level
+// tag of its first line: "2006/01/02 15:04:05 [ERROR] ".
+const logHeadLen = len(TimeLayout) + len(" [ERROR] ")
+
+// isLogHead reports whether b starts the way every line this logger writes
+// does: the time, then the level in brackets.
+func isLogHead(b []byte) bool {
+	if len(b) < len(TimeLayout) {
+		return false
+	}
+	if _, err := time.Parse(TimeLayout, string(b[:len(TimeLayout)])); err != nil {
+		return false
+	}
+	rest := string(b[len(TimeLayout):])
+	for _, n := range levelNames {
+		if strings.HasPrefix(rest, " ["+strings.ToUpper(n)+"] ") {
+			return true
+		}
+	}
+	return false
 }
 
 // Path is the file being written.
