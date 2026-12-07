@@ -240,7 +240,13 @@ func StartWebServer(cfg Config) error {
 				writeJSON(w, map[string]interface{}{"status": "error", "message": "smtpFrom, smtpTo and smtpHost are required"})
 				return
 			}
-			alertMgr.AddConfig(cfg)
+			if err := alertMgr.AddConfig(cfg); err != nil {
+				logx.Errorf("Saving an alert rule: %v", err)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "could not save the alert rule"})
+				return
+			}
 			writeJSON(w, map[string]string{"status": "ok"})
 		case http.MethodPut:
 			var cfg models.AlertConfig

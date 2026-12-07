@@ -1,5 +1,6 @@
 // Package auth keeps the web UI's users, their roles, the sessions and the
-// login rate limit.
+// login rate limit. The users live in the SQLite database; the sessions are
+// kept in memory only.
 //
 // Until a user exists the server holds a random initial password in a file
 // only root can read. Logging in with it (the username left empty) opens a
@@ -21,28 +22,38 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
+
+	"net-finder/internal/db"
+	"net-finder/internal/logx"
 )
 
 const (
-	usersFile       = "users.json"
-	accountFile     = "account.json" // the single account of 4.x, moved into usersFile
+	usersFile       = "users.json"   // the users before the database, moved into it
+	accountFile     = "account.json" // the single account of 4.x, moved into it
 	initialPassFile = "initial-password"
 
-	hashKeyLen  = 32
-	saltLen     = 16
 	initPassLen = 32
 
 	sessionIdle = 12 * time.Hour
 	sessionMax  = 7 * 24 * time.Hour
 
 	minPassLen = 8
-	maxPassLen = 128
+	maxPassLen = 72 // bytes: bcrypt reads no further
 	maxUserLen = 64
 	maxUsers   = 100
+
+	// pbkdf2Prefix starts a hash moved from users.json or account.json:
+	// pbkdf2-sha256$<iterations>$<salt base64>$<hash base64>. Such a hash is
+	// replaced with a bcrypt one at the user's next login.
+	pbkdf2Prefix = "pbkdf2-sha256$"
 )
 
 // Roles. An admin may do everything; an operator may also run scans, switch
@@ -58,9 +69,9 @@ func ValidRole(r string) bool {
 	return r == RoleAdmin || r == RoleOperator || r == RoleViewer
 }
 
-// hashIter is the PBKDF2-SHA256 iteration count for new hashes (OWASP's
-// figure for SHA-256). A variable so tests can make it cheap.
-var hashIter = 600_000
+// hashCost is the bcrypt cost for new hashes. A variable so tests can make
+// it cheap.
+var hashCost = bcrypt.DefaultCost
 
 var (
 	ErrBadCredentials = errors.New("invalid username or password")
@@ -73,8 +84,25 @@ var (
 	ErrLastAdmin      = errors.New("there must be at least one administrator left")
 )
 
-// account is one user in users.json.
+// account is one row of the users table.
 type account struct {
+	ID           uint   `gorm:"primaryKey"`
+	Username     string `gorm:"uniqueIndex;not null"`
+	Role         string `gorm:"not null"`
+	PasswordHash string `gorm:"not null"`
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+
+	// prev is the account this one replaced when a login only moved its
+	// hash to bcrypt: the user and the password are the same.
+	prev *account
+}
+
+func (account) TableName() string { return "users" }
+
+// legacyAccount is one user in users.json, or the account in account.json
+// (which has no role).
+type legacyAccount struct {
 	Username string `json:"username"`
 	Role     string `json:"role"`
 	Salt     string `json:"salt"`
@@ -84,7 +112,7 @@ type account struct {
 
 // usersDoc is users.json.
 type usersDoc struct {
-	Users []*account `json:"users"`
+	Users []*legacyAccount `json:"users"`
 }
 
 // User is a user as the API hands it out.
@@ -110,8 +138,11 @@ type Session struct {
 // concurrent use.
 type Manager struct {
 	dir string
+	db  *gorm.DB
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// users mirrors the users table, oldest first. An entry is never
+	// changed in place: a change puts a new one in its place.
 	users    []*account
 	initPass string
 	sessions map[string]*Session
@@ -127,13 +158,16 @@ type Manager struct {
 	sleep     func(time.Duration)
 }
 
-// New loads the users from dir. A 4.x account.json is moved into users.json
-// as an administrator (account.json is left in place). With no user yet, or
-// after -reset-password, the initial password file is read or created and
-// its path returned, so the caller can tell the operator where it is.
-func New(dir string) (*Manager, string, error) {
+// New loads the users from the database. When the users table is empty the
+// users of users.json, or else the account of a 4.x account.json (as an
+// administrator), are moved into it; the files are left in place. With no
+// user yet, or after -reset-password, the initial password file in dir is
+// read or created and its path returned, so the caller can tell the
+// operator where it is.
+func New(store *db.Store, dir string) (*Manager, string, error) {
 	m := &Manager{
 		dir:       dir,
+		db:        store.DB,
 		sessions:  make(map[string]*Session),
 		limit:     newLimiter(),
 		hashSlots: make(chan struct{}, 2),
@@ -143,14 +177,20 @@ func New(dir string) (*Manager, string, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, "", err
 	}
-	users, err := loadUsers(dir)
+	if err := m.db.AutoMigrate(&account{}); err != nil {
+		return nil, "", fmt.Errorf("failed to prepare the users table: %w", err)
+	}
+	if err := importLegacy(m.db, dir); err != nil {
+		return nil, "", err
+	}
+	if err := m.db.Order("id").Find(&m.users).Error; err != nil {
+		return nil, "", fmt.Errorf("failed to read the users: %w", err)
+	}
+	dummy, err := bcrypt.GenerateFromPassword([]byte(rand.Text()), hashCost)
 	if err != nil {
 		return nil, "", err
 	}
-	m.users = users
-	salt := make([]byte, saltLen)
-	rand.Read(salt)
-	m.dummy = &account{Salt: base64.StdEncoding.EncodeToString(salt), Hash: base64.StdEncoding.EncodeToString(make([]byte, hashKeyLen)), Iter: hashIter}
+	m.dummy = &account{PasswordHash: string(dummy)}
 
 	// Keep the initial password across restarts, so the one in the file is
 	// always the one that works.
@@ -159,7 +199,7 @@ func New(dir string) (*Manager, string, error) {
 		m.initPass = strings.TrimSpace(string(b))
 		return m, p, nil
 	}
-	if len(users) > 0 {
+	if len(m.users) > 0 {
 		return m, "", nil
 	}
 	pass, err := writeInitialPassword(dir)
@@ -170,51 +210,74 @@ func New(dir string) (*Manager, string, error) {
 	return m, p, nil
 }
 
-// loadUsers reads users.json, or moves a 4.x account.json into it.
-func loadUsers(dir string) ([]*account, error) {
+// importLegacy moves the users of users.json, or the 4.x account.json, into
+// an empty users table. A damaged file stops the start: going on would let
+// the next setup fill the table, and the users in the file would never be
+// moved.
+func importLegacy(g *gorm.DB, dir string) error {
+	var n int64
+	if err := g.Model(&account{}).Count(&n).Error; err != nil {
+		return fmt.Errorf("failed to count the users: %w", err)
+	}
+	if n > 0 {
+		return nil
+	}
+	users, from, err := readLegacy(dir)
+	if err != nil || len(users) == 0 {
+		return err
+	}
+	if err := g.Create(&users).Error; err != nil {
+		return fmt.Errorf("failed to move the users of %s into the database: %w", from, err)
+	}
+	logx.Infof("Moved %d user(s) from %s into the database; the file is left in place", len(users), from)
+	return nil
+}
+
+// readLegacy reads users.json, or else account.json, and returns the users
+// in it and the file they came from.
+func readLegacy(dir string) ([]*account, string, error) {
 	up := filepath.Join(dir, usersFile)
 	b, err := os.ReadFile(up)
 	switch {
 	case err == nil:
 		var d usersDoc
 		if err := json.Unmarshal(b, &d); err != nil {
-			return nil, fmt.Errorf("%s is damaged: %v", up, err)
+			return nil, up, fmt.Errorf("%s is damaged (%v); run with -reset-password to set up an administrator", up, err)
 		}
+		seen := make(map[string]bool)
+		users := make([]*account, 0, len(d.Users))
 		for _, a := range d.Users {
-			if a == nil || a.Username == "" || a.Hash == "" || a.Iter <= 0 || !ValidRole(a.Role) {
-				return nil, fmt.Errorf("%s is damaged; run with -reset-password to set up an administrator", up)
+			if a == nil || a.Username == "" || a.Hash == "" || a.Iter <= 0 || !ValidRole(a.Role) || seen[a.Username] {
+				return nil, up, fmt.Errorf("%s is damaged; run with -reset-password to set up an administrator", up)
 			}
+			seen[a.Username] = true
+			users = append(users, a.toAccount(a.Role))
 		}
-		return d.Users, nil
+		return users, up, nil
 	case !errors.Is(err, os.ErrNotExist):
-		return nil, err
+		return nil, up, err
 	}
 	ap := filepath.Join(dir, accountFile)
 	b, err = os.ReadFile(ap)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, ap, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, ap, err
 	}
-	var a account
+	var a legacyAccount
 	if err := json.Unmarshal(b, &a); err != nil || a.Username == "" || a.Hash == "" || a.Iter <= 0 {
-		return nil, fmt.Errorf("%s is damaged; run with -reset-password to start over", ap)
+		return nil, ap, fmt.Errorf("%s is damaged; run with -reset-password to start over", ap)
 	}
-	a.Role = RoleAdmin
-	users := []*account{&a}
-	if err := saveUsers(dir, users); err != nil {
-		return nil, err
-	}
-	return users, nil
+	return []*account{a.toAccount(RoleAdmin)}, ap, nil
 }
 
-func saveUsers(dir string, users []*account) error {
-	b, err := json.MarshalIndent(usersDoc{Users: users}, "", "  ")
-	if err != nil {
-		return err
+func (a *legacyAccount) toAccount(role string) *account {
+	return &account{
+		Username:     a.Username,
+		Role:         role,
+		PasswordHash: fmt.Sprintf("%s%d$%s$%s", pbkdf2Prefix, a.Iter, a.Salt, a.Hash),
 	}
-	return writeFileAtomic(filepath.Join(dir, usersFile), b)
 }
 
 // ResetPassword writes a fresh initial password file and returns its path.
@@ -279,7 +342,8 @@ func (m *Manager) SetupPending() bool {
 // Login checks the credentials from ip and opens a session. With no user
 // yet the username is ignored and the password must be the initial one;
 // after -reset-password the initial password works with the username left
-// empty.
+// empty. A user whose hash was moved from the old files gets a bcrypt hash
+// on a successful login.
 func (m *Manager) Login(username, password, ip string) (*Session, error) {
 	now := m.now()
 	m.mu.Lock()
@@ -308,18 +372,20 @@ func (m *Manager) Login(username, password, ip string) (*Session, error) {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !ok {
 		m.limit.failed(try, m.now())
+		m.mu.Unlock()
 		return nil, ErrBadCredentials
 	}
 	m.limit.passed(try)
 	m.limit.succeed(ip)
 	// The user may have changed while the hash ran.
-	if !setup && m.userLocked(username) != acct {
+	if !setup && !sameUser(m.userLocked(username), acct) {
+		m.mu.Unlock()
 		return nil, ErrBadCredentials
 	}
 	if setup && m.initPass != initPass {
+		m.mu.Unlock()
 		return nil, ErrBadCredentials
 	}
 	s := m.newSessionLocked(now)
@@ -327,7 +393,44 @@ func (m *Manager) Login(username, password, ip string) (*Session, error) {
 	if !setup {
 		s.Username, s.Role = acct.Username, acct.Role
 	}
-	return s, nil
+	c := *s
+	m.mu.Unlock()
+
+	if !setup && strings.HasPrefix(acct.PasswordHash, pbkdf2Prefix) {
+		m.upgradeHash(acct, password)
+	}
+	return &c, nil
+}
+
+// upgradeHash replaces acct's PBKDF2 hash with a bcrypt one of password,
+// which was just found to be right, unless acct changed in the meantime. A
+// password longer than bcrypt takes keeps its PBKDF2 hash. A failure is
+// logged: the login itself has succeeded.
+func (m *Manager) upgradeHash(acct *account, password string) {
+	h, err := m.hash(password)
+	if errors.Is(err, bcrypt.ErrPasswordTooLong) {
+		return
+	}
+	if err != nil {
+		logx.Warnf("Moving the password of user %q to bcrypt failed: %v", acct.Username, err)
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.userLocked(acct.Username) != acct {
+		return
+	}
+	res := m.db.Model(&account{}).Where("id = ? AND password_hash = ?", acct.ID, acct.PasswordHash).Update("password_hash", h)
+	if res.Error != nil {
+		logx.Warnf("Moving the password of user %q to bcrypt failed: %v", acct.Username, res.Error)
+		return
+	}
+	if res.RowsAffected != 1 {
+		return
+	}
+	a := *acct
+	a.PasswordHash, a.prev = h, acct
+	m.replaceLocked(acct, &a)
 }
 
 func (m *Manager) userLocked(username string) *account {
@@ -337,6 +440,18 @@ func (m *Manager) userLocked(username string) *account {
 		}
 	}
 	return nil
+}
+
+// sameUser reports whether cur is still acct: the same entry, or one that
+// only moved acct's hash to bcrypt.
+func sameUser(cur, acct *account) bool {
+	return cur != nil && (cur == acct || cur.prev == acct)
+}
+
+func (m *Manager) replaceLocked(old, a *account) {
+	users := slices.Clone(m.users)
+	users[slices.Index(users, old)] = a
+	m.users = users
 }
 
 // slowDown makes an attempt past the global threshold wait, without holding
@@ -359,32 +474,41 @@ func (m *Manager) settle(try *attempt, ok bool) {
 }
 
 func (m *Manager) verify(a *account, password string) bool {
-	salt, err1 := base64.StdEncoding.DecodeString(a.Salt)
-	want, err2 := base64.StdEncoding.DecodeString(a.Hash)
-	if err1 != nil || err2 != nil {
+	m.hashSlots <- struct{}{}
+	defer func() { <-m.hashSlots }()
+	if rest, ok := strings.CutPrefix(a.PasswordHash, pbkdf2Prefix); ok {
+		return verifyPBKDF2(rest, password)
+	}
+	return bcrypt.CompareHashAndPassword([]byte(a.PasswordHash), []byte(password)) == nil
+}
+
+// verifyPBKDF2 checks password against "<iterations>$<salt>$<hash>".
+func verifyPBKDF2(h, password string) bool {
+	parts := strings.Split(h, "$")
+	if len(parts) != 3 {
 		return false
 	}
-	m.hashSlots <- struct{}{}
-	got, err := pbkdf2.Key(sha256.New, password, salt, a.Iter, len(want))
-	<-m.hashSlots
+	iter, err := strconv.Atoi(parts[0])
+	if err != nil || iter <= 0 {
+		return false
+	}
+	salt, err1 := base64.StdEncoding.DecodeString(parts[1])
+	want, err2 := base64.StdEncoding.DecodeString(parts[2])
+	if err1 != nil || err2 != nil || len(want) == 0 {
+		return false
+	}
+	got, err := pbkdf2.Key(sha256.New, password, salt, iter, len(want))
 	return err == nil && subtle.ConstantTimeCompare(got, want) == 1
 }
 
-func (m *Manager) hash(username, password string) (*account, error) {
-	salt := make([]byte, saltLen)
-	rand.Read(salt)
+func (m *Manager) hash(password string) (string, error) {
 	m.hashSlots <- struct{}{}
-	key, err := pbkdf2.Key(sha256.New, password, salt, hashIter, hashKeyLen)
+	h, err := bcrypt.GenerateFromPassword([]byte(password), hashCost)
 	<-m.hashSlots
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return &account{
-		Username: username,
-		Salt:     base64.StdEncoding.EncodeToString(salt),
-		Hash:     base64.StdEncoding.EncodeToString(key),
-		Iter:     hashIter,
-	}, nil
+	return string(h), nil
 }
 
 func (m *Manager) newSessionLocked(now time.Time) *Session {
@@ -438,25 +562,30 @@ func (m *Manager) Setup(token, username, password string) (*Session, error) {
 	}
 	m.mu.Unlock()
 
-	a, err := m.hash(username, password)
+	h, err := m.hash(password)
 	if err != nil {
 		return nil, err
 	}
-	a.Role = RoleAdmin
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.initPass == "" || m.sessions[token] == nil {
 		return nil, ErrNotSetup
 	}
-	users := slices.Clone(m.users)
-	if i := slices.IndexFunc(users, func(u *account) bool { return u.Username == username }); i >= 0 {
-		users[i] = a
-	} else {
-		users = append(users, a)
+	old := m.userLocked(username)
+	a := &account{Username: username, Role: RoleAdmin, PasswordHash: h}
+	if old != nil {
+		c := *old
+		c.Role, c.PasswordHash, c.prev = RoleAdmin, h, nil
+		a = &c
 	}
-	if err := m.saveLocked(users); err != nil {
+	if err := m.db.Save(a).Error; err != nil {
 		return nil, err
+	}
+	if old != nil {
+		m.replaceLocked(old, a)
+	} else {
+		m.users = append(slices.Clone(m.users), a)
 	}
 	if err := os.Remove(filepath.Join(m.dir, initialPassFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -477,27 +606,28 @@ func (m *Manager) ChangeAccount(token, current, username, password, ip string) (
 	if err != nil {
 		return nil, err
 	}
-	a, err := m.hash(username, password)
+	h, err := m.hash(password)
 	if err != nil {
 		return nil, err
 	}
-	a.Role = acct.Role
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.userLocked(acct.Username) != acct || m.sessions[token] == nil {
+	cur := m.userLocked(acct.Username)
+	if !sameUser(cur, acct) || m.sessions[token] == nil {
 		return nil, ErrBadCredentials
 	}
-	if username != acct.Username && m.userLocked(username) != nil {
+	if username != cur.Username && m.userLocked(username) != nil {
 		return nil, ErrUserExists
 	}
-	users := slices.Clone(m.users)
-	users[slices.Index(users, acct)] = a
-	if err := m.saveLocked(users); err != nil {
+	a := *cur
+	a.Username, a.PasswordHash, a.prev = username, h, nil
+	if err := m.db.Save(&a).Error; err != nil {
 		return nil, err
 	}
-	m.endSessionsLocked(acct.Username)
-	return m.openSessionLocked(a), nil
+	m.replaceLocked(cur, &a)
+	m.endSessionsLocked(cur.Username)
+	return m.openSessionLocked(&a), nil
 }
 
 // VerifyPassword checks the session user's current password, before a
@@ -567,11 +697,10 @@ func (m *Manager) AddUser(token, current, username, password, role, ip string) (
 	if _, err := m.checkCurrent(token, current, ip, true); err != nil {
 		return User{}, err
 	}
-	a, err := m.hash(username, password)
+	h, err := m.hash(password)
 	if err != nil {
 		return User{}, err
 	}
-	a.Role = role
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -581,9 +710,11 @@ func (m *Manager) AddUser(token, current, username, password, role, ip string) (
 	if len(m.users) >= maxUsers {
 		return User{}, fmt.Errorf("%w: at most %d users", ErrBadInput, maxUsers)
 	}
-	if err := m.saveLocked(append(slices.Clone(m.users), a)); err != nil {
+	a := &account{Username: username, Role: role, PasswordHash: h}
+	if err := m.db.Create(a).Error; err != nil {
 		return User{}, err
 	}
+	m.users = append(slices.Clone(m.users), a)
 	return User{Username: a.Username, Role: a.Role}, nil
 }
 
@@ -605,10 +736,10 @@ func (m *Manager) UpdateUser(token, current, username, role, password, ip string
 	if _, err := m.checkCurrent(token, current, ip, true); err != nil {
 		return User{}, err
 	}
-	var fresh *account
+	var fresh string
 	if password != "" {
 		var err error
-		if fresh, err = m.hash(username, password); err != nil {
+		if fresh, err = m.hash(password); err != nil {
 			return User{}, err
 		}
 	}
@@ -620,8 +751,9 @@ func (m *Manager) UpdateUser(token, current, username, role, password, ip string
 		return User{}, ErrNoUser
 	}
 	a := *old
-	if fresh != nil {
-		a.Salt, a.Hash, a.Iter = fresh.Salt, fresh.Hash, fresh.Iter
+	a.prev = nil
+	if fresh != "" {
+		a.PasswordHash = fresh
 	}
 	if role != "" {
 		a.Role = role
@@ -631,9 +763,10 @@ func (m *Manager) UpdateUser(token, current, username, role, password, ip string
 	if !hasAdmin(users) {
 		return User{}, ErrLastAdmin
 	}
-	if err := m.saveLocked(users); err != nil {
+	if err := m.db.Save(&a).Error; err != nil {
 		return User{}, err
 	}
+	m.users = users
 	m.endSessionsLocked(username)
 	return User{Username: a.Username, Role: a.Role}, nil
 }
@@ -654,23 +787,16 @@ func (m *Manager) DeleteUser(token, current, username, ip string) error {
 	if !hasAdmin(users) {
 		return ErrLastAdmin
 	}
-	if err := m.saveLocked(users); err != nil {
+	if err := m.db.Delete(&account{}, old.ID).Error; err != nil {
 		return err
 	}
+	m.users = users
 	m.endSessionsLocked(username)
 	return nil
 }
 
 func hasAdmin(users []*account) bool {
 	return slices.ContainsFunc(users, func(a *account) bool { return a.Role == RoleAdmin })
-}
-
-func (m *Manager) saveLocked(users []*account) error {
-	if err := saveUsers(m.dir, users); err != nil {
-		return err
-	}
-	m.users = users
-	return nil
 }
 
 // endSessionsLocked ends every session of username, so a token seen before
@@ -701,7 +827,7 @@ func checkCredentials(username, password string) error {
 		}
 	}
 	if n := utf8.RuneCountInString(password); n < minPassLen || len(password) > maxPassLen {
-		return fmt.Errorf("%w: password must be %d-%d characters", ErrBadInput, minPassLen, maxPassLen)
+		return fmt.Errorf("%w: password must be at least %d characters and at most %d bytes", ErrBadInput, minPassLen, maxPassLen)
 	}
 	return nil
 }

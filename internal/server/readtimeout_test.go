@@ -28,7 +28,8 @@ func TestWebServerTimeouts(t *testing.T) {
 // StartWebServer does, with readTimeout set to d, and returns the port.
 func serveWithReadTimeout(t *testing.T, d time.Duration, h http.Handler) int {
 	t.Helper()
-	certs := tlscert.New(t.TempDir())
+	certDir := t.TempDir()
+	certs := tlscert.New(testDB(t, certDir), certDir)
 	if _, err := certs.LoadOrCreate(time.Now()); err != nil {
 		t.Fatal(err)
 	}

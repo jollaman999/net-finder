@@ -15,6 +15,7 @@ import (
 
 	"net-finder/internal/alert"
 	"net-finder/internal/auth"
+	"net-finder/internal/db"
 	"net-finder/internal/hostname"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
@@ -41,6 +42,7 @@ func main() {
 	probeRate := flag.Int("probe-rate", d.ProbeRate, "max routed L3 liveness probes per sec")
 	portScanRate := flag.Int("portscan-rate", d.PortscanRate, "ceiling for the adaptive connect-scan rate in conns/sec (fallback service scan)")
 	synRate := flag.Int("syn-rate", d.SYNRate, "SYN-scan send rate in packets/sec (full 1-65535 sweep)")
+	httpsOn := flag.Bool("https", d.HTTPS.Enabled, "serve the web UI over HTTPS (-https=false serves plain HTTP, e.g. when the certificate cannot be used)")
 	resetPassword := flag.Bool("reset-password", false, "write a new initial password file to set up a web UI administrator (other users are kept) and exit")
 
 	flag.Usage = func() {
@@ -48,8 +50,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Usage:\n  sudo %s [options]\n\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nA flag given here wins over the same value in ~/.config/net-finder/%s,\n"+
-			"where the web UI saves its settings.\n", settings.FileName)
+		fmt.Fprintf(os.Stderr, "\nA flag given here wins over the same setting saved from the web UI\n"+
+			"(kept in ~/.config/net-finder/%s).\n", db.File)
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  sudo %s -i eth0 -s 192.168.1.0/24\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  sudo %s -p 9090\n", os.Args[0])
@@ -91,9 +93,18 @@ func main() {
 		return
 	}
 
-	// A flag given on the command line wins over settings.json, which wins
-	// over the defaults. The flags given are locked in the web UI.
-	store, err := settings.Load(configDir)
+	// Users, settings, alert rules and the HTTPS certificate are kept in one
+	// SQLite database in the config folder, the secrets in it sealed with
+	// the key file beside it. What 4.x kept in files is moved in once.
+	dbStore, err := db.Open(configDir)
+	if err != nil {
+		logx.Fatalf("Database: %v", err)
+	}
+	logx.Infof("Database: %s", dbStore.Path)
+
+	// A flag given on the command line wins over the stored settings, which
+	// win over the defaults. The flags given are locked in the web UI.
+	store, err := settings.Load(dbStore, configDir)
 	if err != nil {
 		logx.Fatalf("Settings: %v", err)
 	}
@@ -109,7 +120,7 @@ func main() {
 		ProbeRate:    *probeRate,
 		PortscanRate: *portScanRate,
 		SYNRate:      *synRate,
-	}}
+	}, HTTPS: settings.HTTPS{Enabled: *httpsOn}}
 	run, locked := settings.Resolve(store.Get(), fromFlags, given)
 	if lv, err := logx.ParseLevel(run.Log.Level); err == nil {
 		logx.SetLevel(lv)
@@ -136,7 +147,7 @@ func main() {
 		logx.Infof("Settings: %s", store.Path())
 	}
 
-	authMgr, initialPassPath, err := auth.New(configDir)
+	authMgr, initialPassPath, err := auth.New(dbStore, configDir)
 	if err != nil {
 		logx.Fatalf("Web UI account: %v", err)
 	}
@@ -144,11 +155,11 @@ func main() {
 		logx.Infof("No web UI account yet: log in with the password in %s (leave the username empty) to set one up", initialPassPath)
 	}
 
-	certs := tlscert.New(configDir)
+	certs := tlscert.New(dbStore, configDir)
 	if run.HTTPS.Enabled {
 		reason, err := certs.LoadOrCreate(time.Now())
 		if err != nil {
-			logx.Fatalf("HTTPS certificate in %s: %v (to serve plain HTTP instead, set \"https\": {\"enabled\": false} in %s)", certs.Dir(), err, store.Path())
+			logx.Fatalf("HTTPS certificate in %s: %v (to serve plain HTTP instead, start with -https=false)", certs.Dir(), err)
 		}
 		if n := certs.Notice(); n != "" {
 			logx.Infof("HTTPS certificate in %s: %s", certs.Dir(), n)
@@ -162,8 +173,7 @@ func main() {
 	} else {
 		// Say why a certificate that is there cannot be used; having none
 		// yet is normal while HTTPS is off.
-		_, statErr := os.Stat(filepath.Join(certs.Dir(), "cert.pem"))
-		if problem := certs.Load(time.Now()); problem != "" && statErr == nil {
+		if problem := certs.Load(time.Now()); problem != "" && !strings.HasPrefix(problem, "there is no certificate") {
 			logx.Infof("Stored HTTPS certificate in %s is not usable (%s); a new one is made when HTTPS is turned on", certs.Dir(), problem)
 		}
 		if n := certs.Notice(); n != "" {
@@ -326,7 +336,10 @@ func main() {
 	logx.Infof("Subnets: %s", strings.Join(subnetStrs, ", "))
 
 	// Initialize alert manager and scanner
-	alertMgr := alert.NewAlertManager()
+	alertMgr, err := alert.NewAlertManager(dbStore, configDir)
+	if err != nil {
+		logx.Fatalf("Alert rules: %v", err)
+	}
 	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets, subnetsV6, mode, alertMgr)
 
 	if run.AutoScan {
@@ -366,9 +379,9 @@ func main() {
 	}
 }
 
-// configDirPath is ~/.config/net-finder, where the alert rules, the web UI
-// account, settings.json and the HTTPS certificate are kept (the docker
-// image mounts ./config there).
+// configDirPath is ~/.config/net-finder, where the database (users,
+// settings, alert rules, HTTPS certificate) and its key file are kept (the
+// docker image mounts ./config there).
 func configDirPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

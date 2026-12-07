@@ -1,6 +1,10 @@
 package auth
 
 import (
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,14 +16,70 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"net-finder/internal/db"
 )
 
-func init() { hashIter = 1000 }
+func init() { hashCost = bcrypt.MinCost }
+
+// open starts a Manager on dir with a database of its own, as a fresh start
+// of the server does.
+func open(t *testing.T, dir string) (*Manager, string, error) {
+	t.Helper()
+	s, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return New(s, dir)
+}
+
+// storedHash is the password hash the users table holds for username.
+func storedHash(t *testing.T, m *Manager, username string) string {
+	t.Helper()
+	var a account
+	if err := m.db.Where("username = ?", username).First(&a).Error; err != nil {
+		t.Fatalf("user %q in the table: %v", username, err)
+	}
+	return a.PasswordHash
+}
+
+// legacyUser is a user as users.json and account.json held them: a
+// PBKDF2-SHA256 hash of password.
+func legacyUser(username, role, password string) legacyAccount {
+	salt := make([]byte, 16)
+	rand.Read(salt)
+	key, err := pbkdf2.Key(sha256.New, password, salt, 1000, 32)
+	if err != nil {
+		panic(err)
+	}
+	return legacyAccount{
+		Username: username,
+		Role:     role,
+		Salt:     base64.StdEncoding.EncodeToString(salt),
+		Hash:     base64.StdEncoding.EncodeToString(key),
+		Iter:     1000,
+	}
+}
+
+func writeJSON(t *testing.T, path string, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 func newTest(t *testing.T) (*Manager, string, *time.Time) {
 	t.Helper()
 	dir := t.TempDir()
-	m, p, err := New(dir)
+	m, p, err := open(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +117,7 @@ func TestInitialPasswordFile(t *testing.T) {
 		t.Error("setup should be pending")
 	}
 	// A restart keeps the same password.
-	m2, _, err := New(dir)
+	m2, _, err := open(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,9 +161,11 @@ func TestSetupFlow(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, initialPassFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("initial password file still there: %v", err)
 	}
-	st, err := os.Stat(filepath.Join(dir, usersFile))
-	if err != nil || st.Mode().Perm() != 0600 {
-		t.Fatalf("users file: %v %v", st, err)
+	if h := storedHash(t, m, "admin"); !strings.HasPrefix(h, "$2") {
+		t.Errorf("stored hash %q is not bcrypt", h)
+	}
+	if _, err := os.Stat(filepath.Join(dir, usersFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("users file written: %v", err)
 	}
 	if _, err := m.Login("", p, "192.0.2.3"); err == nil {
 		t.Error("initial password still works after setup")
@@ -113,7 +175,7 @@ func TestSetupFlow(t *testing.T) {
 	}
 
 	// The account survives a restart.
-	m2, pending, err := New(dir)
+	m2, pending, err := open(t, dir)
 	if err != nil || pending != "" {
 		t.Fatalf("reload: %q %v", pending, err)
 	}
@@ -430,7 +492,7 @@ func TestResetPassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m2, pending, err := New(dir)
+	m2, pending, err := open(t, dir)
 	if err != nil || pending != p || !m2.SetupPending() {
 		t.Fatalf("after reset: %q %v", pending, err)
 	}
@@ -459,36 +521,208 @@ func TestResetPassword(t *testing.T) {
 	}
 }
 
-// A 4.x account.json becomes the administrator of users.json.
-func TestAccountFileMovedToUsers(t *testing.T) {
-	m, _, _, dir := setUp(t)
-	_ = m
-	b, _ := os.ReadFile(filepath.Join(dir, usersFile))
-	var d usersDoc
-	json.Unmarshal(b, &d)
+// A 4.x account.json becomes the administrator in the users table, once;
+// the file is left as it was.
+func TestAccountFileMoved(t *testing.T) {
+	dir := t.TempDir()
+	a := legacyUser("admin", "", "correct horse")
 	// account.json as 4.x wrote it: no role.
-	old, _ := json.Marshal(struct {
+	old := writeJSON(t, filepath.Join(dir, accountFile), struct {
 		Username string `json:"username"`
 		Salt     string `json:"salt"`
 		Hash     string `json:"hash"`
 		Iter     int    `json:"iter"`
-	}{d.Users[0].Username, d.Users[0].Salt, d.Users[0].Hash, d.Users[0].Iter})
-	os.Remove(filepath.Join(dir, usersFile))
-	os.WriteFile(filepath.Join(dir, accountFile), old, 0600)
+	}{a.Username, a.Salt, a.Hash, a.Iter})
 
-	m2, pending, err := New(dir)
+	m, pending, err := open(t, dir)
 	if err != nil || pending != "" {
 		t.Fatalf("New with account.json: %q %v", pending, err)
 	}
-	s, err := m2.Login("admin", "correct horse", "192.0.2.1")
+	if got := m.Users(); !slices.Equal(got, []User{{"admin", RoleAdmin}}) {
+		t.Fatalf("users = %v, want admin as an administrator", got)
+	}
+	if h := storedHash(t, m, "admin"); !strings.HasPrefix(h, pbkdf2Prefix) {
+		t.Fatalf("moved hash %q", h)
+	}
+	s, err := m.Login("admin", "correct horse", "192.0.2.1")
 	if err != nil || s.Role != RoleAdmin {
 		t.Fatalf("moved account: %+v %v", s, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, usersFile)); err != nil {
-		t.Errorf("users.json not written: %v", err)
+	if b, err := os.ReadFile(filepath.Join(dir, accountFile)); err != nil || string(b) != string(old) {
+		t.Errorf("account.json changed: %q %v", b, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, accountFile)); err != nil {
-		t.Errorf("account.json removed: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, usersFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("users.json written: %v", err)
+	}
+
+	// Renamed in the database, the account is not moved again at the next
+	// start.
+	if _, err := m.ChangeAccount(s.Token, "correct horse", "root", "new password", "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	m2, _, err := open(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m2.Users(); !slices.Equal(got, []User{{"root", RoleAdmin}}) {
+		t.Fatalf("users after restart = %v, want root only", got)
+	}
+}
+
+// The users of users.json move into the table with their roles, once. A
+// login replaces the moved PBKDF2 hash with a bcrypt one.
+func TestUsersFileMoved(t *testing.T) {
+	dir := t.TempDir()
+	long := strings.Repeat("p", 100)
+	old := writeJSON(t, filepath.Join(dir, usersFile), usersDoc{Users: []*legacyAccount{
+		new(legacyUser("admin", RoleAdmin, "correct horse")),
+		new(legacyUser("op", RoleOperator, "op password")),
+		new(legacyUser("long", RoleViewer, long)),
+	}})
+	// Even with account.json beside it, users.json is the one moved.
+	writeJSON(t, filepath.Join(dir, accountFile), legacyUser("old", "", "old password"))
+
+	m, pending, err := open(t, dir)
+	if err != nil || pending != "" {
+		t.Fatalf("New with users.json: %q %v", pending, err)
+	}
+	want := []User{{"admin", RoleAdmin}, {"op", RoleOperator}, {"long", RoleViewer}}
+	if got := m.Users(); !slices.Equal(got, want) {
+		t.Fatalf("users = %v, want %v", got, want)
+	}
+	if _, err := m.Login("op", "wrong password", "192.0.2.1"); !errors.Is(err, ErrBadCredentials) {
+		t.Fatalf("wrong password for a moved user: %v", err)
+	}
+	if h := storedHash(t, m, "op"); !strings.HasPrefix(h, pbkdf2Prefix) {
+		t.Fatalf("a failed login replaced the hash: %q", h)
+	}
+
+	// Logins at once: each gets in, though one of them moves the hash
+	// while the others check the old one.
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Go(func() {
+			s, err := m.Login("op", "op password", fmt.Sprintf("192.0.2.%d", 10+i))
+			if err == nil && s.Role != RoleOperator {
+				err = fmt.Errorf("role %q", s.Role)
+			}
+			errs[i] = err
+		})
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("login %d of a moved user: %v", i, err)
+		}
+	}
+	h := storedHash(t, m, "op")
+	if !strings.HasPrefix(h, "$2") || bcrypt.CompareHashAndPassword([]byte(h), []byte("op password")) != nil {
+		t.Fatalf("hash after login is not bcrypt of the password: %q", h)
+	}
+	if h := storedHash(t, m, "admin"); !strings.HasPrefix(h, pbkdf2Prefix) {
+		t.Errorf("a user who did not log in got a new hash: %q", h)
+	}
+
+	// A password longer than bcrypt takes keeps working with PBKDF2.
+	if _, err := m.Login("long", long, "192.0.2.20"); err != nil {
+		t.Fatalf("long password: %v", err)
+	}
+	if h := storedHash(t, m, "long"); !strings.HasPrefix(h, pbkdf2Prefix) {
+		t.Errorf("long password got hash %q", h)
+	}
+
+	if b, err := os.ReadFile(filepath.Join(dir, usersFile)); err != nil || string(b) != string(old) {
+		t.Errorf("users.json changed: %q %v", b, err)
+	}
+
+	// The next start takes the users from the table and does not move the
+	// file again, even after a user is deleted.
+	admin, err := m.Login("admin", "correct horse", "192.0.2.21")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteUser(admin.Token, "correct horse", "long", "192.0.2.21"); err != nil {
+		t.Fatal(err)
+	}
+	m2, _, err := open(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m2.Users(); !slices.Equal(got, want[:2]) {
+		t.Fatalf("users after restart = %v, want %v", got, want[:2])
+	}
+	if _, err := m2.Login("op", "op password", "192.0.2.22"); err != nil {
+		t.Fatalf("login with the bcrypt hash after restart: %v", err)
+	}
+}
+
+// A login that checked the PBKDF2 hash still gets in when another login
+// moved that hash to bcrypt meanwhile; a password reset meanwhile keeps it
+// out.
+func TestLoginDuringHashUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	writeJSON(t, filepath.Join(dir, usersFile), usersDoc{Users: []*legacyAccount{
+		new(legacyUser("admin", RoleAdmin, "correct horse")),
+		new(legacyUser("op", RoleOperator, "op password")),
+	}})
+	m, _, err := open(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Past the global threshold every login waits in m.sleep, after it has
+	// looked up the user and before it checks the password.
+	for i := range globalFails {
+		m.Login("nobody", "bad password", fmt.Sprintf("198.51.100.%d", i+1))
+	}
+	var meanwhile func()
+	m.sleep = func(time.Duration) {
+		if f := meanwhile; f != nil {
+			meanwhile = nil
+			f()
+		}
+	}
+
+	meanwhile = func() {
+		if _, err := m.Login("op", "op password", "192.0.2.31"); err != nil {
+			t.Errorf("inner login: %v", err)
+		}
+		if h := storedHash(t, m, "op"); !strings.HasPrefix(h, "$2") {
+			t.Errorf("inner login left hash %q", h)
+		}
+	}
+	if _, err := m.Login("op", "op password", "192.0.2.30"); err != nil {
+		t.Fatalf("login across the hash upgrade: %v", err)
+	}
+
+	admin, err := m.Login("admin", "correct horse", "192.0.2.32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meanwhile = func() {
+		if _, err := m.UpdateUser(admin.Token, "correct horse", "op", "", "another password", "192.0.2.32"); err != nil {
+			t.Errorf("reset: %v", err)
+		}
+	}
+	if _, err := m.Login("op", "op password", "192.0.2.33"); !errors.Is(err, ErrBadCredentials) {
+		t.Fatalf("login across a password reset: %v", err)
+	}
+}
+
+// bcrypt takes at most 72 bytes: a longer new password is refused, not cut
+// short.
+func TestPasswordTooLong(t *testing.T) {
+	m, s, _, _ := setUp(t)
+	const ip = "192.0.2.1"
+	if _, err := m.AddUser(s.Token, "correct horse", "max", strings.Repeat("a", 72), RoleViewer, ip); err != nil {
+		t.Fatalf("72-byte password: %v", err)
+	}
+	if _, err := m.AddUser(s.Token, "correct horse", "over", strings.Repeat("a", 73), RoleViewer, ip); err == nil {
+		t.Fatal("73-byte password accepted")
+	}
+	want := []User{{"admin", RoleAdmin}, {"max", RoleViewer}}
+	if got := m.Users(); !slices.Equal(got, want) {
+		t.Fatalf("users = %v, want %v", got, want)
 	}
 }
 
@@ -566,16 +800,32 @@ func TestUserManagement(t *testing.T) {
 
 func TestDamagedUsersFile(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, usersFile), []byte(`{"users":[{"username":"a","role":"root","hash":"x","iter":1}]}`), 0600)
-	if _, _, err := New(dir); err == nil || !strings.Contains(err.Error(), "-reset-password") {
-		t.Fatalf("damaged users file: %v", err)
+	for _, doc := range []string{
+		`{"users":[{"username":"a","role":"root","hash":"x","iter":1}]}`,
+		`{"users":[{"username":"a","role":"admin","hash":"x","iter":1},{"username":"a","role":"viewer","hash":"y","iter":1}]}`,
+		`{"users":`,
+	} {
+		os.WriteFile(filepath.Join(dir, usersFile), []byte(doc), 0600)
+		if _, _, err := open(t, dir); err == nil || !strings.Contains(err.Error(), "-reset-password") {
+			t.Fatalf("damaged users file %s: %v", doc, err)
+		}
+	}
+	// Refused, the start did not fill the table: once the file is mended
+	// its users are moved.
+	writeJSON(t, filepath.Join(dir, usersFile), usersDoc{Users: []*legacyAccount{new(legacyUser("a", RoleAdmin, "a password"))}})
+	m, _, err := open(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Users(); !slices.Equal(got, []User{{"a", RoleAdmin}}) {
+		t.Fatalf("users after the repair = %v", got)
 	}
 }
 
 func TestDamagedAccountFile(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, accountFile), []byte("{"), 0600)
-	if _, _, err := New(dir); err == nil || !strings.Contains(err.Error(), "-reset-password") {
+	if _, _, err := open(t, dir); err == nil || !strings.Contains(err.Error(), "-reset-password") {
 		t.Fatalf("damaged account file: %v", err)
 	}
 }

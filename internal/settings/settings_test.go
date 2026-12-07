@@ -7,12 +7,49 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"net-finder/internal/db"
 )
 
 func ptr[T any](v T) *T { return &v }
 
+// openDB opens the database in dir and closes it when the test ends.
+func openDB(t *testing.T, dir string) *db.Store {
+	t.Helper()
+	d, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
+
+// load opens the database in dir and loads the settings from it.
+func load(t *testing.T, dir string) (*Store, *db.Store, error) {
+	t.Helper()
+	d := openDB(t, dir)
+	st, err := Load(d, dir)
+	return st, d, err
+}
+
+// stored returns the settings row, and whether there is one.
+func stored(t *testing.T, d *db.Store) (row, bool) {
+	t.Helper()
+	var rows []row
+	if err := d.DB.Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) > 1 {
+		t.Fatalf("%d settings rows, want at most 1", len(rows))
+	}
+	if len(rows) == 0 {
+		return row{}, false
+	}
+	return rows[0], true
+}
+
 func TestDefaultsWithoutFile(t *testing.T) {
-	st, err := Load(t.TempDir())
+	st, d, err := load(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,11 +58,21 @@ func TestDefaultsWithoutFile(t *testing.T) {
 	if got := st.Get().General; got != want {
 		t.Fatalf("defaults %+v, want %+v", got, want)
 	}
+	if r, ok := stored(t, d); ok {
+		t.Fatalf("defaults stored without a change: %+v", r)
+	}
+	if want := filepath.Join(filepath.Dir(d.Path), db.File) + "#settings"; st.Path() != want {
+		t.Fatalf("path %q, want %q", st.Path(), want)
+	}
 }
 
 func TestSaveAndReload(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "net-finder")
-	st, err := Load(dir)
+	d, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(d, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,18 +97,19 @@ func TestSaveAndReload(t *testing.T) {
 		t.Fatalf("changes %+v, want %+v", changes, wantChanges)
 	}
 
-	fi, err := os.Stat(filepath.Join(dir, FileName))
-	if err != nil {
-		t.Fatal(err)
+	r, ok := stored(t, d)
+	if !ok || r.ID != rowID || r.UpdatedAt.IsZero() || !strings.Contains(r.Data, `"port": 8080`) {
+		t.Fatalf("stored row %+v %v", r, ok)
 	}
-	if fi.Mode().Perm() != 0600 {
-		t.Errorf("mode %v, want 0600", fi.Mode().Perm())
-	}
-	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
-		t.Errorf("temporary file left behind: %v", ents)
+	if _, err := os.Stat(filepath.Join(dir, FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("settings.json written: %v", err)
 	}
 
-	again, err := Load(dir)
+	// The update survives closing and reopening the database.
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, _, err := load(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,16 +129,109 @@ func TestSaveAndReload(t *testing.T) {
 }
 
 func TestMissingFieldsKeepDefaults(t *testing.T) {
+	want := Defaults()
+	want.Port = 8443
+
+	// In an old settings.json.
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, FileName), []byte(`{"port": 8443, "future": {"x": 1}}`), 0600)
-	st, err := Load(dir)
+	st, _, err := load(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Get() != want {
+		t.Fatalf("file: got %+v, want %+v", st.Get(), want)
+	}
+
+	// In the database.
+	dir = t.TempDir()
+	d := openDB(t, dir)
+	if err := d.DB.AutoMigrate(&row{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DB.Create(&row{ID: rowID, Data: `{"port": 8443, "future": {"x": 1}}`}).Error; err != nil {
+		t.Fatal(err)
+	}
+	st, err = Load(d, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Get() != want {
+		t.Fatalf("database: got %+v, want %+v", st.Get(), want)
+	}
+}
+
+func TestImportFileOnce(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, FileName)
+	body := `{"port": 8443, "subnets": "192.0.2.0/24", "https": {"enabled": false}}`
+	os.WriteFile(p, []byte(body), 0600)
+
+	d, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(d, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Defaults()
-	want.Port = 8443
+	want.Port, want.Subnets, want.HTTPS.Enabled = 8443, "192.0.2.0/24", false
 	if st.Get() != want {
-		t.Fatalf("got %+v, want %+v", st.Get(), want)
+		t.Fatalf("imported %+v, want %+v", st.Get(), want)
+	}
+	if r, ok := stored(t, d); !ok || !strings.Contains(r.Data, `"port": 8443`) {
+		t.Fatalf("import not stored: %+v %v", r, ok)
+	}
+	var change Patch
+	change.Port = ptr(8080)
+	if _, _, err := st.Update(change, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+
+	// The file is still there, untouched, but the database now wins: the
+	// change is kept and the file is not imported over it.
+	again, d2, err := load(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Port = 8080
+	if again.Get() != want {
+		t.Fatalf("after reopen %+v, want %+v", again.Get(), want)
+	}
+	if r, _ := stored(t, d2); !strings.Contains(r.Data, `"port": 8080`) {
+		t.Fatalf("stored after reopen: %s", r.Data)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != body {
+		t.Fatalf("settings.json changed: %q %v", b, err)
+	}
+}
+
+func TestDamagedRow(t *testing.T) {
+	for name, data := range map[string]string{
+		"syntax":    `{"port": 80`,
+		"bad value": `{"synRate": 0}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d := openDB(t, dir)
+			if err := d.DB.AutoMigrate(&row{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.DB.Create(&row{ID: rowID, Data: data}).Error; err != nil {
+				t.Fatal(err)
+			}
+			// A settings.json beside it is not taken instead.
+			os.WriteFile(filepath.Join(dir, FileName), []byte(`{"port": 8443}`), 0600)
+			_, err := Load(d, dir)
+			if err == nil || !strings.Contains(err.Error(), d.Path+"#settings") {
+				t.Fatalf("err %v, want one naming %s#settings", err, d.Path)
+			}
+			if r, _ := stored(t, d); r.Data != data {
+				t.Fatalf("damaged row was rewritten: %q", r.Data)
+			}
+		})
 	}
 }
 
@@ -105,12 +246,15 @@ func TestDamagedFile(t *testing.T) {
 			dir := t.TempDir()
 			p := filepath.Join(dir, FileName)
 			os.WriteFile(p, []byte(body), 0600)
-			_, err := Load(dir)
+			_, d, err := load(t, dir)
 			if err == nil || !strings.Contains(err.Error(), p) {
 				t.Fatalf("err %v, want one naming %s", err, p)
 			}
 			if b, _ := os.ReadFile(p); string(b) != body {
 				t.Fatalf("damaged file was rewritten: %q", b)
+			}
+			if r, ok := stored(t, d); ok {
+				t.Fatalf("damaged file imported: %+v", r)
 			}
 		})
 	}
@@ -161,18 +305,20 @@ func TestValidateRejects(t *testing.T) {
 }
 
 func TestUpdateRefusesBadValueWithoutWriting(t *testing.T) {
-	dir := t.TempDir()
-	st, _ := Load(dir)
+	st, d, err := load(t, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	var p Patch
 	p.Port = ptr(8080)
 	p.ARPRate = ptr(0)
-	_, _, err := st.Update(p, nil, nil)
+	_, _, err = st.Update(p, nil, nil)
 	var fe *FieldError
 	if !errors.As(err, &fe) || fe.Field != "arpRate" {
 		t.Fatalf("err %v, want a FieldError on arpRate", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, FileName)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("file written after a refused update: %v", err)
+	if r, ok := stored(t, d); ok {
+		t.Fatalf("stored after a refused update: %+v", r)
 	}
 	if st.Get().Port != 9090 {
 		t.Fatalf("store changed after a refused update: %+v", st.Get())
@@ -180,14 +326,16 @@ func TestUpdateRefusesBadValueWithoutWriting(t *testing.T) {
 }
 
 func TestUpdateLockedField(t *testing.T) {
-	dir := t.TempDir()
-	st, _ := Load(dir)
+	st, _, err := load(t, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	locked := []string{"port"}
 
 	var p Patch
 	p.Port = ptr(8080)
 	p.SYNRate = ptr(100)
-	_, _, err := st.Update(p, locked, nil)
+	_, _, err = st.Update(p, locked, nil)
 	var fe *FieldError
 	if !errors.As(err, &fe) || fe.Field != "port" || !fe.Locked {
 		t.Fatalf("err %v, want a locked FieldError on port", err)
@@ -270,7 +418,7 @@ func TestLogDefaultsAndPartialFile(t *testing.T) {
 	}
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, FileName), []byte(`{"log": {"level": "debug", "file": {"enabled": true}}}`), 0600)
-	st, err := Load(dir)
+	st, _, err := load(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +477,14 @@ func TestValidateLog(t *testing.T) {
 
 func TestUpdateLog(t *testing.T) {
 	dir := t.TempDir()
-	st, _ := Load(dir)
+	d, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(d, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	running := st.Get()
 	logPath := filepath.Join(t.TempDir(), "nf.log")
 
@@ -374,10 +529,12 @@ func TestUpdateLog(t *testing.T) {
 	if got.Log.Level != "debug" || got.Log.File.MaxSizeMB != 100 || !got.Log.File.Compress {
 		t.Fatalf("fields the patch left out changed: %+v", got.Log)
 	}
-	again, err := Load(dir)
+	d.Close()
+	again, _, err := load(t, dir)
 	if err != nil || again.Get() != got {
 		t.Fatalf("reloaded %+v %v, want %+v", again.Get(), err, got)
 	}
+	st = again
 
 	p = Patch{Log: &LogPatch{File: &LogFilePatch{MaxSizeMB: ptr(0)}}}
 	var fe *FieldError
@@ -392,7 +549,11 @@ func TestHTTPS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(`{"port": 8080}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	st, err := Load(dir)
+	d, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(d, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,19 +572,18 @@ func TestHTTPS(t *testing.T) {
 	if want := []Pending{{"https.enabled", true, false}}; !reflect.DeepEqual(PendingRestart(running, got, nil), want) {
 		t.Fatalf("pending %+v", PendingRestart(running, got, nil))
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, FileName))
-	if !strings.Contains(string(b), `"https": {`) || !strings.Contains(string(b), `"enabled": false`) {
-		t.Fatalf("file:\n%s", b)
+	if r, _ := stored(t, d); !strings.Contains(r.Data, `"https": {`) || !strings.Contains(r.Data, `"enabled": false`) {
+		t.Fatalf("stored:\n%s", r.Data)
 	}
-	again, err := Load(dir)
+	d.Close()
+	again, _, err := load(t, dir)
 	if err != nil || again.Get().HTTPS.Enabled {
 		t.Fatalf("reloaded %+v %v", again.Get().HTTPS, err)
 	}
 }
 
 func TestUpdateRefusesLogPathOfOtherFiles(t *testing.T) {
-	dir := t.TempDir()
-	st, err := Load(dir)
+	st, d, err := load(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,8 +599,8 @@ func TestUpdateRefusesLogPathOfOtherFiles(t *testing.T) {
 	if st.Get().Log.File.Path != "" {
 		t.Fatalf("a refused path was kept: %q", st.Get().Log.File.Path)
 	}
-	if _, err := os.Stat(filepath.Join(dir, FileName)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("a refused path was written to the file: %v", err)
+	if r, ok := stored(t, d); ok {
+		t.Fatalf("a refused path was stored: %+v", r)
 	}
 
 	// A new file elsewhere is fine, and so is going back to the default.

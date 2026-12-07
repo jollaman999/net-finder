@@ -1,180 +1,48 @@
 package alert
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/smtp"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"net-finder/internal/db"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
 )
 
-// AlertManager manages alert configurations and dispatches alerts
+// AlertManager manages alert configurations and dispatches alerts. The rules
+// are kept in the alert_rules table; configs is the copy the senders read,
+// with the SMTP passwords opened.
 type AlertManager struct {
-	mu       sync.RWMutex
-	configs  []models.AlertConfig
-	filePath string
-	encKey   [32]byte
+	mu      sync.RWMutex
+	configs []models.AlertConfig
+	store   *db.Store
+	// lostPass holds the IDs of rules whose stored password does not open
+	// with the encryption key in use. Such a rule needs the password typed
+	// again before it is saved with SMTP authentication.
+	lostPass map[string]bool
 }
 
-// alertConfigDir returns ~/.config/net-finder, creating it if needed
-func alertConfigDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("failed to get home directory: %v", err)
+// NewAlertManager loads the alert rules from store. When the table is empty
+// and no import was done before, the rules in the old alerts.dat in dir are
+// copied in once; that file is never changed or removed.
+func NewAlertManager(store *db.Store, dir string) (*AlertManager, error) {
+	if err := store.DB.AutoMigrate(&ruleRow{}, &ruleImport{}); err != nil {
+		return nil, fmt.Errorf("failed to prepare the alert rule tables: %w", err)
 	}
-	dir := filepath.Join(home, ".config", "net-finder")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", fmt.Errorf("failed to create config directory: %v", err)
-	}
-	return dir, nil
-}
-
-// deriveKey generates a deterministic AES-256 key from machine-id + fixed salt
-func deriveKey() [32]byte {
-	machineID, err := os.ReadFile("/etc/machine-id")
-	if err != nil {
-		// fallback: hostname
-		h, _ := os.Hostname()
-		machineID = []byte(h)
-	}
-	return sha256.Sum256(append([]byte("net-finder-alerts:"), machineID...))
-}
-
-// NewAlertManager creates a new AlertManager and loads saved configs
-func NewAlertManager() *AlertManager {
-	dir, err := alertConfigDir()
-	if err != nil {
-		logx.Errorf("alert config path error: %v", err)
-		dir = "."
-	}
-	am := &AlertManager{
-		filePath: filepath.Join(dir, "alerts.dat"),
-		encKey:   deriveKey(),
-	}
-	am.load()
-	return am
-}
-
-func (am *AlertManager) encrypt(plaintext []byte) ([]byte, error) {
-	block, err := aes.NewCipher(am.encKey[:])
-	if err != nil {
+	am := &AlertManager{store: store, lostPass: map[string]bool{}}
+	if err := am.importLegacy(dir); err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
+	if err := am.load(); err != nil {
 		return nil, err
 	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, err
-	}
-	return gcm.Seal(nonce, nonce, plaintext, nil), nil
-}
-
-func (am *AlertManager) decrypt(ciphertext []byte) ([]byte, error) {
-	block, err := aes.NewCipher(am.encKey[:])
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonceSize := gcm.NonceSize()
-	if len(ciphertext) < nonceSize {
-		return nil, fmt.Errorf("ciphertext too short")
-	}
-	nonce, data := ciphertext[:nonceSize], ciphertext[nonceSize:]
-	return gcm.Open(nil, nonce, data, nil)
-}
-
-func (am *AlertManager) load() {
-	data, err := os.ReadFile(am.filePath)
-	if err != nil {
-		return // file doesn't exist yet
-	}
-	plaintext, err := am.decrypt(data)
-	if err != nil {
-		logx.Errorf("failed to decrypt alert config: %v", err)
-		return
-	}
-	var configs []models.AlertConfig
-	if err := json.Unmarshal(plaintext, &configs); err != nil {
-		logx.Errorf("failed to parse alert config: %v", err)
-		return
-	}
-	// Migrate old Subnets/Events fields to V4/V6
-	migrated := false
-	eventsV4Set := map[string]bool{
-		"hosts": true, "conflicts": true, "dhcp": true,
-		"hsrp_vrrp": true, "lldp_cdp": true, "arp_spoofing": true, "dns_spoofing": true,
-	}
-	eventsV6Set := map[string]bool{
-		"hosts": true, "conflicts": true, "dhcpv6": true,
-		"hsrp_vrrp": true, "lldp_cdp": true, "dns_spoofing": true, "ndp_spoofing": true,
-	}
-	for i := range configs {
-		if len(configs[i].Subnets) > 0 {
-			for _, s := range configs[i].Subnets {
-				ip := strings.Split(s, "/")[0]
-				if strings.Contains(ip, ":") {
-					configs[i].SubnetsV6 = append(configs[i].SubnetsV6, s)
-				} else {
-					configs[i].SubnetsV4 = append(configs[i].SubnetsV4, s)
-				}
-			}
-			configs[i].Subnets = nil
-			migrated = true
-		}
-		if len(configs[i].Events) > 0 {
-			for _, e := range configs[i].Events {
-				if eventsV4Set[e] {
-					configs[i].EventsV4 = append(configs[i].EventsV4, e)
-				}
-				if eventsV6Set[e] {
-					configs[i].EventsV6 = append(configs[i].EventsV6, e)
-				}
-			}
-			configs[i].Events = nil
-			migrated = true
-		}
-	}
-	am.configs = configs
-	if migrated {
-		am.save()
-		logx.Infof("alert config migration complete")
-	}
-	logx.Infof("loaded %d alert config(s): %s", len(configs), am.filePath)
-}
-
-func (am *AlertManager) save() {
-	plaintext, err := json.Marshal(am.configs)
-	if err != nil {
-		logx.Errorf("failed to serialize alert config: %v", err)
-		return
-	}
-	ciphertext, err := am.encrypt(plaintext)
-	if err != nil {
-		logx.Errorf("failed to encrypt alert config: %v", err)
-		return
-	}
-	if err := os.WriteFile(am.filePath, ciphertext, 0600); err != nil {
-		logx.Errorf("failed to save alert config file: %v", err)
-	}
+	return am, nil
 }
 
 // GetConfigs returns all alert configurations
@@ -186,15 +54,23 @@ func (am *AlertManager) GetConfigs() []models.AlertConfig {
 	return result
 }
 
-// AddConfig adds a new alert configuration and saves to file
-func (am *AlertManager) AddConfig(cfg models.AlertConfig) {
+// AddConfig adds a new alert configuration and saves it. On an error nothing
+// is added.
+func (am *AlertManager) AddConfig(cfg models.AlertConfig) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	if cfg.ID == "" {
 		cfg.ID = fmt.Sprintf("%d", time.Now().UnixNano())
 	}
+	row, err := am.sealRow(cfg)
+	if err != nil {
+		return err
+	}
+	if err := am.store.DB.Create(&row).Error; err != nil {
+		return fmt.Errorf("failed to save alert rule %s: %w", cfg.ID, err)
+	}
 	am.configs = append(am.configs, cfg)
-	am.save()
+	return nil
 }
 
 // ErrRuleNotFound is returned for an alert rule ID that is not stored.
@@ -206,19 +82,36 @@ var ErrRuleNotFound = errors.New("alert rule not found")
 // another server or for another account.
 var ErrPassNeeded = errors.New("the SMTP server, port or user changed, so the saved password is not used: enter the SMTP password again")
 
-// UpdateConfig updates an existing alert configuration by ID and saves to
-// file. It returns ErrRuleNotFound or ErrPassNeeded and changes nothing then.
+// errPassLost is ErrPassNeeded for a rule whose stored password does not
+// open with the encryption key in use.
+var errPassLost = fmt.Errorf("the saved SMTP password does not decrypt with the encryption key in use: %w", ErrPassNeeded)
+
+// UpdateConfig updates an existing alert configuration by ID and saves it.
+// It returns ErrRuleNotFound, ErrPassNeeded or a database error and changes
+// nothing then.
 func (am *AlertManager) UpdateConfig(cfg models.AlertConfig) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	for i, c := range am.configs {
 		if c.ID == cfg.ID {
-			next, err := withStoredPass(c, cfg)
+			next, err := am.withStoredPass(c, cfg)
 			if err != nil {
 				return err
 			}
+			row, err := am.sealRow(next)
+			if err != nil {
+				return err
+			}
+			res := am.store.DB.Model(&ruleRow{}).Where("id = ?", row.ID).
+				Updates(map[string]any{"data": row.Data, "smtp_pass": row.SmtpPass, "updated_at": time.Now().UTC()})
+			if res.Error != nil {
+				return fmt.Errorf("failed to save alert rule %s: %w", cfg.ID, res.Error)
+			}
+			if res.RowsAffected == 0 {
+				return ErrRuleNotFound
+			}
 			am.configs[i] = next
-			am.save()
+			delete(am.lostPass, cfg.ID)
 			return nil
 		}
 	}
@@ -236,10 +129,19 @@ func (am *AlertManager) FillStoredPass(cfg models.AlertConfig) (models.AlertConf
 	defer am.mu.RUnlock()
 	for _, c := range am.configs {
 		if c.ID == cfg.ID {
-			return withStoredPass(c, cfg)
+			return am.withStoredPass(c, cfg)
 		}
 	}
 	return cfg, nil
+}
+
+// withStoredPass is withStoredPass for a rule of this manager: a rule whose
+// stored password is lost needs a new one before it authenticates.
+func (am *AlertManager) withStoredPass(stored, cfg models.AlertConfig) (models.AlertConfig, error) {
+	if am.lostPass[stored.ID] && cfg.SmtpAuth && cfg.SmtpPass == "" {
+		return cfg, errPassLost
+	}
+	return withStoredPass(stored, cfg)
 }
 
 // withStoredPass fills cfg's empty SMTP password from stored. The API never
@@ -257,14 +159,19 @@ func withStoredPass(stored, cfg models.AlertConfig) (models.AlertConfig, error) 
 	return cfg, nil
 }
 
-// DeleteConfig removes an alert configuration by ID and saves to file
+// DeleteConfig removes an alert configuration by ID. It returns false when
+// the rule is not stored or could not be removed.
 func (am *AlertManager) DeleteConfig(id string) bool {
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	for i, c := range am.configs {
 		if c.ID == id {
+			if err := am.store.DB.Delete(&ruleRow{ID: id}).Error; err != nil {
+				logx.Errorf("failed to delete alert rule %s: %v", id, err)
+				return false
+			}
 			am.configs = append(am.configs[:i], am.configs[i+1:]...)
-			am.save()
+			delete(am.lostPass, id)
 			return true
 		}
 	}

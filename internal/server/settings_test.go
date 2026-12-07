@@ -21,11 +21,11 @@ import (
 func newSettingsServer(t *testing.T, running settings.Settings, locked []string) (*authClient, *settingsAPI, string) {
 	t.Helper()
 	dir := t.TempDir()
-	am, _, err := auth.New(dir)
+	am, _, err := auth.New(testDB(t, dir), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := settings.Load(dir)
+	st, err := settings.Load(testDB(t, dir), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestSettingsPutPartial(t *testing.T) {
 	if st["synRate"] != float64(5000) || st["port"] != float64(9090) || st["arpRate"] != float64(10) {
 		t.Fatalf("settings after PUT %v", st)
 	}
-	reloaded, err := settings.Load(dir)
+	reloaded, err := settings.Load(testDB(t, dir), dir)
 	if err != nil || reloaded.Get().SYNRate != 5000 || reloaded.Get().Interface != "eth0" {
 		t.Fatalf("file after PUT: %+v %v", reloaded.Get(), err)
 	}

@@ -41,15 +41,15 @@ type httpsServer struct {
 func newHTTPSServer(t *testing.T) *httpsServer {
 	t.Helper()
 	dir := t.TempDir()
-	am, _, err := auth.New(dir)
+	am, _, err := auth.New(testDB(t, dir), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := settings.Load(dir)
+	st, err := settings.Load(testDB(t, dir), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certs := tlscert.New(dir)
+	certs := tlscert.New(testDB(t, dir), dir)
 	if _, err := certs.LoadOrCreate(time.Now()); err != nil {
 		t.Fatal(err)
 	}

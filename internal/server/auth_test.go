@@ -23,7 +23,7 @@ type authClient struct {
 func newAuthServer(t *testing.T) (*authClient, string) {
 	t.Helper()
 	dir := t.TempDir()
-	am, _, err := auth.New(dir)
+	am, _, err := auth.New(testDB(t, dir), dir)
 	if err != nil {
 		t.Fatal(err)
 	}

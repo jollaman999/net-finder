@@ -1,7 +1,7 @@
-// Package settings keeps the options the web UI can change in settings.json,
-// next to the alert rules and the web UI account. A flag given on the
-// command line still wins over the file, so a deployment that runs on flags
-// keeps doing what its flags say.
+// Package settings keeps the options the web UI can change in the database,
+// next to the alert rules and the web UI accounts. A flag given on the
+// command line still wins over the stored value, so a deployment that runs
+// on flags keeps doing what its flags say.
 package settings
 
 import (
@@ -14,12 +14,18 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"net-finder/internal/db"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
 )
 
-// FileName is the settings file inside the config directory.
+// FileName is the settings file inside the config directory that older
+// versions kept the settings in. Load imports it once.
 const FileName = "settings.json"
 
 // General holds the options that used to come only from the command line.
@@ -236,7 +242,7 @@ var fields = []field{
 		func(s *Settings) any { return s.Log.File.Compress },
 		func(d, s *Settings) { d.Log.File.Compress = s.Log.File.Compress },
 		func(p *Patch, s *Settings) bool { return patchOne(logFilePatch(p).Compress, &s.Log.File.Compress) }},
-	{"https.enabled", "", AppliedRestart,
+	{"https.enabled", "https", AppliedRestart,
 		func(s *Settings) any { return s.HTTPS.Enabled },
 		func(d, s *Settings) { d.HTTPS.Enabled = s.HTTPS.Enabled },
 		func(p *Patch, s *Settings) bool { return p.HTTPS != nil && patchOne(p.HTTPS.Enabled, &s.HTTPS.Enabled) }},
@@ -377,40 +383,113 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// Store is the settings file and its current contents.
+// rowID is the id of the one row that holds the settings.
+const rowID = 1
+
+// row is the settings in the database: one row holding them as the JSON
+// settings.json used to hold.
+type row struct {
+	ID        uint   `gorm:"primaryKey"`
+	Data      string `gorm:"not null"`
+	UpdatedAt time.Time
+}
+
+func (row) TableName() string { return "settings" }
+
+// Store is the stored settings and their current contents.
 type Store struct {
+	db   *gorm.DB
 	path string
 	mu   sync.Mutex
 	cur  Settings
 }
 
-// Load reads dir/settings.json. A missing file gives the defaults, and a
-// field missing from the file keeps its default. A file that does not parse
-// or holds a bad value is an error naming the file, so it is never replaced
-// with defaults behind the operator's back.
-func Load(dir string) (*Store, error) {
-	st := &Store{path: filepath.Join(dir, FileName), cur: Defaults()}
-	b, err := os.ReadFile(st.path)
-	if errors.Is(err, os.ErrNotExist) {
+// Load reads the settings from the database. With no settings stored yet it
+// imports dir/settings.json when that file is there, and leaves the file as
+// it is. Nothing stored and no file gives the defaults. A field missing from
+// the stored JSON keeps its default. Stored settings or a settings.json that
+// do not parse or hold a bad value are an error naming where they are, so
+// they are never replaced with defaults behind the operator's back.
+func Load(store *db.Store, dir string) (*Store, error) {
+	if err := store.DB.AutoMigrate(&row{}); err != nil {
+		return nil, fmt.Errorf("failed to prepare the settings table: %w", err)
+	}
+	st := &Store{db: store.DB, path: store.Path + "#settings", cur: Defaults()}
+	var r row
+	err := st.db.Take(&r, rowID).Error
+	if err == nil {
+		s, err := parse([]byte(r.Data))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %v", st.path, err)
+		}
+		st.cur = s
 		return st, nil
 	}
-	if err != nil {
-		return nil, err
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("failed to read the settings from %s: %w", st.path, err)
 	}
+	return st, st.importFile(filepath.Join(dir, FileName))
+}
+
+// importFile stores the settings of an older version's settings.json, if
+// there is one.
+func (st *Store) importFile(path string) error {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s, err := parse(b)
+	if err != nil {
+		return fmt.Errorf("%s: %v", path, err)
+	}
+	if err := st.write(s, false); err != nil {
+		return err
+	}
+	st.cur = s
+	logx.Infof("Settings imported from %s into %s; the file is no longer read", path, st.path)
+	return nil
+}
+
+// parse reads settings JSON over the defaults and validates the result.
+func parse(b []byte) (Settings, error) {
 	s := Defaults()
 	if err := json.Unmarshal(b, &s); err != nil {
-		return nil, fmt.Errorf("%s is damaged: %v", st.path, err)
+		return s, fmt.Errorf("damaged: %v", err)
 	}
 	// Whether an interface exists is left to startup, which reports a
 	// missing one the same way as a missing -i interface.
 	if err := Validate(s, nil); err != nil {
-		return nil, fmt.Errorf("%s: %v", st.path, err)
+		return s, err
 	}
-	st.cur = s
-	return st, nil
+	return s, nil
 }
 
-// Path is where the file is kept.
+// write stores s in one transaction. With replace false an already stored
+// row is kept, so an import never overwrites settings saved meanwhile.
+func (st *Store) write(s Settings, replace bool) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	r := row{ID: rowID, Data: string(b) + "\n"}
+	onConflict := clause.OnConflict{DoNothing: true}
+	if replace {
+		onConflict = clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"data", "updated_at"})}
+	}
+	err = st.db.Transaction(func(tx *gorm.DB) error {
+		return tx.Clauses(onConflict).Create(&r).Error
+	})
+	if err != nil {
+		return fmt.Errorf("failed to save the settings in %s: %w", st.path, err)
+	}
+	return nil
+}
+
+// Path is where the settings are kept: the database file, with #settings
+// naming the table.
 func (st *Store) Path() string { return st.path }
 
 // Get returns the stored settings.
@@ -420,10 +499,10 @@ func (st *Store) Get() Settings {
 	return st.cur
 }
 
-// Update applies p, validates the result and writes the file. Setting a
-// locked field to a value other than the stored one is refused with a
-// FieldError, as is an invalid value; nothing is written then. Fields sent
-// with their current value are not reported as changes.
+// Update applies p, validates the result and stores it. Setting a locked
+// field to a value other than the stored one is refused with a FieldError,
+// as is an invalid value; nothing is written then. Fields sent with their
+// current value are not reported as changes.
 func (st *Store) Update(p Patch, locked []string, ifaceExists func(string) bool) (Settings, []Change, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -456,43 +535,9 @@ func (st *Store) Update(p Patch, locked []string, ifaceExists func(string) bool)
 	if len(changes) == 0 {
 		return st.cur, changes, nil
 	}
-	b, err := json.MarshalIndent(next, "", "  ")
-	if err != nil {
-		return st.cur, nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(st.path), 0700); err != nil {
-		return st.cur, nil, err
-	}
-	if err := writeFileAtomic(st.path, append(b, '\n')); err != nil {
+	if err := st.write(next, true); err != nil {
 		return st.cur, nil, err
 	}
 	st.cur = next
 	return next, changes, nil
-}
-
-// writeFileAtomic writes data to path with mode 0600 through a temporary
-// file and a rename, so a crash leaves either the old file or the new one.
-func writeFileAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err := f.Chmod(0600); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }

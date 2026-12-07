@@ -20,7 +20,7 @@ import (
 func newLogsServer(t *testing.T) *authClient {
 	t.Helper()
 	dir := t.TempDir()
-	am, _, err := auth.New(dir)
+	am, _, err := auth.New(testDB(t, dir), dir)
 	if err != nil {
 		t.Fatal(err)
 	}

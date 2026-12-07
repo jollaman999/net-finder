@@ -2,7 +2,6 @@ package alert
 
 import (
 	"errors"
-	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -11,9 +10,11 @@ import (
 
 func newTestManager(t *testing.T, rules ...models.AlertConfig) *AlertManager {
 	t.Helper()
-	am := &AlertManager{filePath: filepath.Join(t.TempDir(), "alerts.dat"), encKey: [32]byte{1}}
+	am := openManager(t, t.TempDir())
 	for _, r := range rules {
-		am.AddConfig(r)
+		if err := am.AddConfig(r); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return am
 }
