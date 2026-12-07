@@ -164,3 +164,32 @@ func mustMAC(t *testing.T, s string) net.HardwareAddr {
 	}
 	return m
 }
+
+// When an address goes to another device, the old device's name and services
+// are dropped from the host and from the caches, so the new device is named
+// and service-scanned instead of showing the old one's.
+func TestAdoptedHostForgetsOldDevice(t *testing.T) {
+	s := newBaselineScanner(t)
+	const newMAC = "02:00:00:00:01:60"
+	s.state.Hosts = []models.HostEntry{
+		{IP: "192.0.2.60", MAC: "02:00:00:00:00:60", Hostname: "old-pc", Note: "HTTP old (80)", IPVersion: 4},
+	}
+	s.hostnameMu.Lock()
+	s.hostnameMap["192.0.2.60"] = "old-pc"
+	s.hostnameMu.Unlock()
+
+	s.state.Mu.Lock()
+	s.adoptReprobedMACs(4, map[string]map[string]bool{"192.0.2.60": {newMAC: true}}, nil)
+	h := s.state.Hosts[0]
+	s.state.Mu.Unlock()
+
+	if h.MAC != newMAC || h.Hostname != "" || h.Note != "" || h.Vendor != "Unknown" {
+		t.Fatalf("host = %+v, want new MAC, no hostname, no note, vendor Unknown", h)
+	}
+	s.noteScanMu.RLock()
+	forgot := s.noteForget["192.0.2.60"]
+	s.noteScanMu.RUnlock()
+	if !forgot {
+		t.Errorf("192.0.2.60 not marked to be service-scanned again")
+	}
+}

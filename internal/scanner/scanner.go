@@ -3,6 +3,7 @@ package scanner
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sort"
@@ -98,6 +99,9 @@ type Scanner struct {
 	// noteScanGen; noteQueueSig is nil while no note scan takes them.
 	noteQueue    []models.HostEntry
 	noteQueueSig chan struct{}
+	// noteForget: addresses whose device changed or went away, to be
+	// service-scanned again when they are next queued.
+	noteForget map[string]bool
 
 	// Count of in-flight background scan tasks (passive-discovery sweeps and
 	// periodic host/conflict reverification) surfaced in the UI status.
@@ -193,6 +197,7 @@ func (s *Scanner) Start() {
 	s.noteScanGen = s.gen
 	s.noteQueue = nil
 	s.noteQueueSig = nil
+	s.noteForget = nil
 	s.noteScanMu.Unlock()
 	go s.run(s.gen, s.stopCh, s.bgStopCh)
 }
@@ -570,6 +575,16 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		s.runMu.Unlock()
 	}()
 	stopped := func() bool { return closed(stop) }
+
+	// A new scan names every host anew: the cache could hold the name of a
+	// device that has since left an address to another.
+	s.hostnameMu.Lock()
+	s.hostnameMap = make(map[string]string)
+	s.hostnameMiss = make(map[string]time.Time)
+	s.hostnameMu.Unlock()
+	s.hostMissMu.Lock()
+	s.hostMissCount = make(map[string]int)
+	s.hostMissMu.Unlock()
 
 	s.state.Mu.Lock()
 	s.emailedARPKeys = make(map[string]time.Time)
@@ -1218,6 +1233,10 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 		}
 		queued := s.noteQueue
 		s.noteQueue = nil
+		for ip := range s.noteForget {
+			delete(scanned, ip)
+		}
+		s.noteForget = nil
 		s.noteScanMu.Unlock()
 		if bgStopped() {
 			return
@@ -1225,6 +1244,31 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 		v4ips, v6ips = s.noteTargets(queued, scanned)
 		s.resolveNotes(gen, bg, v4ips, v6ips)
 	}
+}
+
+// forgetHosts drops what is known about the device at each of ips: its
+// cached hostname and the mark that its services were scanned. It is called
+// when an address is taken by another device or its host is removed, so the
+// device found there next is named and service-scanned anew instead of
+// showing the old one's. The caller holds s.state.Mu.
+func (s *Scanner) forgetHosts(ips []string) {
+	if len(ips) == 0 {
+		return
+	}
+	s.hostnameMu.Lock()
+	for _, ip := range ips {
+		delete(s.hostnameMap, ip)
+		delete(s.hostnameMiss, ip)
+	}
+	s.hostnameMu.Unlock()
+	s.noteScanMu.Lock()
+	if s.noteForget == nil {
+		s.noteForget = make(map[string]bool)
+	}
+	for _, ip := range ips {
+		s.noteForget[ip] = true
+	}
+	s.noteScanMu.Unlock()
 }
 
 // noteQueueDelay is how long the note scan waits after a host is queued
@@ -2418,6 +2462,7 @@ func (s *Scanner) reverifyIPv6() {
 			kept = append(kept, h)
 		}
 		s.state.Hosts = kept
+		s.forgetHosts(slices.Collect(maps.Keys(rm)))
 	}
 
 	s.adoptReprobedMACs(6, currentMACs, vendors)
@@ -2636,6 +2681,7 @@ func (s *Scanner) reverifyIPv4() {
 			keptHosts = append(keptHosts, h)
 		}
 		s.state.Hosts = keptHosts
+		s.forgetHosts(slices.Collect(maps.Keys(removeHost)))
 	}
 
 	// Apply conflict removals
@@ -2793,6 +2839,7 @@ func (s *Scanner) ndpBaseline() map[string][]string {
 // listed MAC, so a spoofed gateway goes on being reported.
 // version picks IPv4 (ARP) or IPv6 (NDP) hosts. The caller holds s.state.Mu.
 func (s *Scanner) adoptReprobedMACs(version int, currentMACs map[string]map[string]bool, vendors map[string]string) {
+	var adopted []models.HostEntry
 	for i := range s.state.Hosts {
 		h := &s.state.Hosts[i]
 		if h.IPVersion != version || h.MAC == "" || s.isSelf(h.IP) {
@@ -2816,10 +2863,23 @@ func (s *Scanner) adoptReprobedMACs(version int, currentMACs map[string]map[stri
 		h.MAC = mac
 		h.Vendor = vendors[mac]
 		if h.Vendor == "" {
-			h.Vendor = s.lookupVendor(mac)
+			h.Vendor = "Unknown"
 		}
 		h.IsBond, h.BondMACs, h.BondVendors = false, nil, nil
+		// The name and services were the old device's.
+		h.Hostname, h.Note = "", ""
+		adopted = append(adopted, *h)
 	}
+	if len(adopted) == 0 {
+		return
+	}
+	ips := make([]string, len(adopted))
+	for i, h := range adopted {
+		ips[i] = h.IP
+	}
+	s.forgetHosts(ips)
+	s.queueNoteScan(adopted)
+	go s.resolveHostnames()
 }
 
 // reclassifyLive classifies the conflicts again with only the IPv4 hosts that
