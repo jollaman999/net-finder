@@ -2335,6 +2335,7 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.HSRPEntries, entries, func(e models.HSRPEntry) string { return fmt.Sprintf("%d-%d-%s", e.Version, e.Group, e.SourceIP) })
 				s.state.HSRPEntries = deduplicateHSRP(append(s.state.HSRPEntries, entries...))
+				s.state.HSRPEntries, added = capEntries(s.state.HSRPEntries, added)
 				s.state.Mu.Unlock()
 				if len(added) > 0 {
 					protoMu.Lock()
@@ -2352,6 +2353,7 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.VRRPEntries, entries, func(e models.VRRPEntry) string { return fmt.Sprintf("%d-%s", e.RouterID, e.SourceIP) })
 				s.state.VRRPEntries = deduplicateVRRP(append(s.state.VRRPEntries, entries...))
+				s.state.VRRPEntries, added = capEntries(s.state.VRRPEntries, added)
 				s.state.Mu.Unlock()
 				if len(added) > 0 {
 					protoMu.Lock()
@@ -2369,6 +2371,7 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.LLDPNeighbors, entries, func(e models.LLDPNeighbor) string { return e.ChassisID + "-" + e.PortID })
 				s.state.LLDPNeighbors = deduplicateLLDP(append(s.state.LLDPNeighbors, entries...))
+				s.state.LLDPNeighbors, added = capEntries(s.state.LLDPNeighbors, added)
 				s.state.Mu.Unlock()
 				if len(added) > 0 {
 					protoMu.Lock()
@@ -2386,6 +2389,7 @@ func (s *Scanner) backgroundProtocolListeners(bg <-chan struct{}) {
 				// Only the entries not known before are mailed.
 				added := newEntries(s.state.CDPNeighbors, entries, func(e models.CDPNeighbor) string { return e.DeviceID + "-" + e.PortID })
 				s.state.CDPNeighbors = deduplicateCDP(append(s.state.CDPNeighbors, entries...))
+				s.state.CDPNeighbors, added = capEntries(s.state.CDPNeighbors, added)
 				s.state.Mu.Unlock()
 				if len(added) > 0 {
 					protoMu.Lock()
@@ -3294,6 +3298,23 @@ func (s *Scanner) backgroundNDPMonitor(bg <-chan struct{}) {
 			}
 		}
 	}
+}
+
+// maxProtoEntries bounds each of the HSRP, VRRP, LLDP and CDP lists. Their
+// keys come from the frames, so a device sending frames with a new device or
+// group ID each time grew a list, its API answer and its mails without end.
+// Past the bound, entries already known are still updated and new ones are
+// dropped (dedup keeps known entries first and appends new ones).
+const maxProtoEntries = 1024
+
+// capEntries cuts list to maxProtoEntries and drops from added the entries
+// that did not make it, which are the last of added.
+func capEntries[T any](list, added []T) ([]T, []T) {
+	if over := len(list) - maxProtoEntries; over > 0 {
+		list = list[:maxProtoEntries]
+		added = added[:max(0, len(added)-over)]
+	}
+	return list, added
 }
 
 // newEntries returns the entries whose key is not among known's, each once.

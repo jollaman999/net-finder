@@ -76,3 +76,33 @@ func TestPassiveHostsPerWindowBounded(t *testing.T) {
 		t.Fatalf("%d hosts after two windows, want %d", n, 2*maxNewHostsWindow)
 	}
 }
+
+// A device sending LLDP with a new chassis ID each time no longer grows the
+// neighbour list past maxProtoEntries; known neighbours still update.
+func TestProtoListsBounded(t *testing.T) {
+	var list []models.LLDPNeighbor
+	key := func(e models.LLDPNeighbor) string { return e.ChassisID + "-" + e.PortID }
+	for round := 0; round < 3; round++ {
+		var entries []models.LLDPNeighbor
+		for i := 0; i < 600; i++ {
+			entries = append(entries, models.LLDPNeighbor{ChassisID: senderMAC(round*600 + i), PortID: "1"})
+		}
+		added := newEntries(list, entries, key)
+		list = deduplicateLLDP(append(list, entries...))
+		list, added = capEntries(list, added)
+		want := min(600, max(0, maxProtoEntries-round*600))
+		if len(added) != want {
+			t.Fatalf("round %d: %d mailed as new, want %d", round, len(added), want)
+		}
+	}
+	if len(list) != maxProtoEntries {
+		t.Fatalf("list holds %d, want %d", len(list), maxProtoEntries)
+	}
+	first := list[0]
+	first.SysName = "renamed"
+	list = deduplicateLLDP(append(list, first))
+	list, _ = capEntries(list, nil)
+	if list[0].SysName != "renamed" {
+		t.Errorf("known neighbour not updated past the bound")
+	}
+}
