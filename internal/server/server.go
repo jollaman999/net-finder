@@ -309,12 +309,7 @@ func StartWebServer(cfg Config) error {
 	// Every API call but login needs a session (requireAuth). Cross-origin
 	// protection also turns away state-changing requests a browser sends
 	// from another site, the login form included.
-	server := &http.Server{
-		Addr:              fmt.Sprintf(":%d", port),
-		Handler:           logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	server := newHTTPServer(fmt.Sprintf(":%d", port), logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))))
 
 	if !cfg.Running.HTTPS.Enabled {
 		return server.ListenAndServe()
@@ -327,6 +322,22 @@ func StartWebServer(cfg Config) error {
 		return err
 	}
 	return serveHTTPS(ln, server, port, cfg.TLS)
+}
+
+// readTimeout bounds reading a whole request, body included, so a client
+// that sends its body a byte at a time cannot hold a connection open. It
+// does not bound writing the response. Tests shorten it.
+var readTimeout = 30 * time.Second
+
+// newHTTPServer is the web server for addr with its timeouts.
+func newHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 // passNeeded answers an alert rule that asks to keep the stored SMTP

@@ -40,6 +40,7 @@ func serveHTTPS(ln net.Listener, srv *http.Server, port int, certs *tlscert.Stor
 	redirect := &http.Server{
 		Handler:           redirectHandler(port, certs),
 		ReadHeaderTimeout: peekTimeout,
+		ReadTimeout:       readTimeout,
 		IdleTimeout:       time.Minute,
 		ErrorLog:          errLog,
 	}
