@@ -2,6 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
+	"net-finder/internal/crypto"
+	"net-finder/internal/db"
+	"net-finder/internal/logx"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -34,8 +38,10 @@ func newTransferServer(t *testing.T, locked []string) (*authClient, *settings.St
 	}
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
-	(&transferAPI{am: am, st: st, alerts: alerts, locked: locked, version: "test",
-		ifaceExists: func(n string) bool { return n == "eth0" }}).register(mux)
+	(&transferAPI{am: am, st: st, alerts: alerts, locked: locked, version: "test", running: st.Get(),
+		ifaceExists: func(n string) bool { return n == "eth0" },
+		setLevel:    func(lv logx.Level) { lastLevel = lv }}).register(mux)
+	lastStore = store
 	ts := httptest.NewServer(http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
@@ -130,5 +136,102 @@ func TestImportBodyLimit(t *testing.T) {
 		if got != want {
 			t.Errorf("%s: a 200 KB body read = %v, want %v", path, got, want)
 		}
+	}
+}
+
+var (
+	lastLevel logx.Level
+	lastStore *db.Store
+)
+
+// exportFile exports the current settings with the test passwords.
+func exportFile(t *testing.T, a *authClient) string {
+	t.Helper()
+	code, out := a.do("POST", "/api/export/settings", `{"password":"file pass","accountPassword":"correct horse"}`, true) // hook:allow test values
+	if code != 200 {
+		t.Fatalf("export: %d %v", code, out)
+	}
+	return out["file"].(string)
+}
+
+func importFile(a *authClient, file string) (int, map[string]any) {
+	return a.do("POST", "/api/import/settings", `{"password":"file pass","file":"`+file+`","accountPassword":"correct horse"}`, true) // hook:allow test values
+}
+
+func TestExportNeedsAFilePasswordOf8(t *testing.T) {
+	a, _, _ := newTransferServer(t, nil)
+	if code, out := a.do("POST", "/api/export/settings", `{"password":"short","accountPassword":"correct horse"}`, true); code != 400 {
+		t.Fatalf("7-character file password: %d %v", code, out)
+	}
+}
+
+// An imported log level is in effect at once, as a save on the Logs tab is.
+func TestImportAppliesLogLevel(t *testing.T) {
+	a, st, _ := newTransferServer(t, nil)
+	debug := "debug"
+	st.Update(settings.Patch{Log: &settings.LogPatch{Level: &debug}}, nil, nil)
+	file := exportFile(t, a)
+	info := "info"
+	st.Update(settings.Patch{Log: &settings.LogPatch{Level: &info}}, nil, nil)
+	lastLevel = logx.LevelInfo
+	if code, out := importFile(a, file); code != 200 || out["restartRequired"] != false {
+		t.Fatalf("import: %d %v", code, out)
+	}
+	if lastLevel != logx.LevelDebug {
+		t.Errorf("level in effect after import = %v, want debug", lastLevel)
+	}
+}
+
+// A file with a rule the API would refuse is refused whole.
+func TestImportRefusesIncompleteRule(t *testing.T) {
+	a, st, _ := newTransferServer(t, nil)
+	content, _ := json.Marshal(settingsContent{Settings: mustJSON(map[string]any{"arpRate": 33}),
+		Alerts: []models.AlertConfig{{ID: "bad", SmtpHost: "smtp.example.com", SmtpFrom: "a@example.com"}}})
+	plain, _ := json.Marshal(transferFile{Kind: transferKindSettings, FormatVersion: transferFormatVersion, Content: content})
+	file, err := crypto.EncryptWithPassword(string(plain), "file pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := st.Get().ARPRate
+	if code, out := importFile(a, file); code != 400 {
+		t.Fatalf("import of a rule without a recipient: %d %v", code, out)
+	}
+	if got := st.Get().ARPRate; got != before {
+		t.Errorf("arpRate changed by a refused import: %d, want %d", got, before)
+	}
+}
+
+// When the rules cannot be stored, the settings the import changed are put
+// back and nothing is imported.
+func TestImportFailureLeavesSettings(t *testing.T) {
+	a, st, alerts := newTransferServer(t, nil)
+	alerts.AddConfig(models.AlertConfig{ID: "r1", SmtpHost: "smtp.example.com", SmtpFrom: "a@example.com", SmtpTo: "b@example.com"})
+	rate := 21
+	st.Update(settings.Patch{GeneralPatch: settings.GeneralPatch{ARPRate: &rate}}, nil, func(string) bool { return true })
+	file := exportFile(t, a)
+	other := 55
+	st.Update(settings.Patch{GeneralPatch: settings.GeneralPatch{ARPRate: &other}}, nil, func(string) bool { return true })
+	lastStore.DB.Exec("DROP TABLE alert_rules")
+	if code, out := importFile(a, file); code != 500 {
+		t.Fatalf("import with the rules table gone: %d %v", code, out)
+	}
+	if got := st.Get().ARPRate; got != 55 {
+		t.Errorf("arpRate after a failed import = %d, want 55 kept", got)
+	}
+}
+
+// A rule whose password was lost before the export still asks for one after
+// the import.
+func TestImportKeepsLostPasswordMark(t *testing.T) {
+	_, _, alerts := newTransferServer(t, nil)
+	rule := models.AlertConfig{ID: "r1", SmtpHost: "smtp.example.com", SmtpFrom: "a@example.com", SmtpTo: "b@example.com", SmtpAuth: true, SmtpUser: "u"}
+	if err := alerts.ReplaceConfigs([]models.AlertConfig{rule}); err != nil {
+		t.Fatal(err)
+	}
+	if err := alerts.UpdateConfig(rule); !errors.Is(err, alert.ErrPassNeeded) {
+		t.Fatalf("saving without a password: %v, want ErrPassNeeded", err)
+	}
+	if err := alerts.DeleteConfig("nope"); !errors.Is(err, alert.ErrRuleNotFound) {
+		t.Fatalf("deleting a missing rule: %v", err)
 	}
 }

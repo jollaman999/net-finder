@@ -102,7 +102,7 @@ func TestRulesPersistAcrossReopen(t *testing.T) {
 	if err := am.UpdateConfig(edited); err != nil {
 		t.Fatal(err)
 	}
-	if !am.DeleteConfig("r3") {
+	if err := am.DeleteConfig("r3"); err != nil {
 		t.Fatal("delete r3 failed")
 	}
 	want := am.GetConfigs()
@@ -272,10 +272,10 @@ func TestReplaceConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	am.AddConfig(models.AlertConfig{ID: "old", SmtpHost: "mail.example.com"})
+	am.AddConfig(models.AlertConfig{ID: "old", SmtpHost: "mail.example.com", SmtpFrom: "a@example.com", SmtpTo: "b@example.com"})
 	err = am.ReplaceConfigs([]models.AlertConfig{
-		{ID: "a", SmtpHost: "smtp.example.com", SmtpAuth: true, SmtpUser: "u", SmtpPass: "imported secret"},
-		{ID: "a", SmtpHost: "smtp.example.org"},
+		{ID: "a", SmtpHost: "smtp.example.com", SmtpFrom: "a@example.com", SmtpTo: "b@example.com", SmtpAuth: true, SmtpUser: "u", SmtpPass: "imported secret"},
+		{ID: "a", SmtpHost: "smtp.example.org", SmtpFrom: "a@example.com", SmtpTo: "b@example.com"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,5 +292,23 @@ func TestReplaceConfigs(t *testing.T) {
 	}
 	if got := am2.GetConfigs(); len(got) != 2 || got[0].SmtpPass != "imported secret" {
 		t.Fatalf("after reopen: %+v", got)
+	}
+}
+
+func TestReplaceConfigsRefusesIncompleteRule(t *testing.T) {
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	am, err := NewAlertManager(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	am.AddConfig(models.AlertConfig{ID: "keep", SmtpHost: "smtp.example.com", SmtpFrom: "a@example.com", SmtpTo: "b@example.com"})
+	if err := am.ReplaceConfigs([]models.AlertConfig{{ID: "bad", SmtpHost: "smtp.example.com"}}); err == nil {
+		t.Fatal("a rule without sender and recipient was taken")
+	}
+	if got := am.GetConfigs(); len(got) != 1 || got[0].ID != "keep" {
+		t.Fatalf("rules after a refused replace: %+v", got)
 	}
 }

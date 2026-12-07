@@ -664,3 +664,23 @@ func TestUpdateSection(t *testing.T) {
 		t.Fatalf("reloaded %+v %v", again.Get().Update, err)
 	}
 }
+
+// An interface that went away since it was saved does not block a change of
+// another setting; naming a missing interface anew is still refused.
+func TestUnchangedMissingInterfaceIsNotChecked(t *testing.T) {
+	st, _, err := load(t, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := func(string) bool { return true }
+	none := func(string) bool { return false }
+	if _, _, err := st.Update(Patch{GeneralPatch: GeneralPatch{Interface: ptr("eth5")}}, nil, all); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.Update(Patch{GeneralPatch: GeneralPatch{ARPRate: ptr(30)}}, nil, none); err != nil {
+		t.Fatalf("changing arpRate with eth5 gone: %v", err)
+	}
+	if _, _, err := st.Update(Patch{GeneralPatch: GeneralPatch{Interface: ptr("eth6")}}, nil, none); err == nil {
+		t.Fatal("a missing interface named anew was accepted")
+	}
+}

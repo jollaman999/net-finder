@@ -574,7 +574,13 @@ func (st *Store) Update(p Patch, locked []string, ifaceExists func(string) bool)
 		}
 		changes = append(changes, Change{Name: f.name, From: from, To: to, Applied: f.applied})
 	}
-	if err := Validate(next, ifaceExists); err != nil {
+	// The interface is checked only when it changes: one that went away
+	// since it was saved must not block every other change.
+	check := ifaceExists
+	if ifaceExists != nil {
+		check = func(n string) bool { return n == st.cur.Interface || ifaceExists(n) }
+	}
+	if err := Validate(next, check); err != nil {
 		return st.cur, nil, err
 	}
 	// The log file is written as root, so a path set from the web UI may

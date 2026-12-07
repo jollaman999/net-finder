@@ -3,9 +3,12 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"net-finder/internal/alert"
 	"net-finder/internal/auth"
@@ -52,7 +55,15 @@ type transferAPI struct {
 	st      *settings.Store
 	alerts  *alert.AlertManager
 	locked  []string
+	running settings.Settings // values the process started with
 	version string
+	// setLevel puts an imported log level in effect at once, as a save on
+	// the Logs tab does.
+	setLevel func(logx.Level)
+	// mu makes an export or an import one step: two imports at once could
+	// otherwise leave the settings of one file and the rules of the other,
+	// and an export taken during an import half of each.
+	mu sync.Mutex
 	// ifaceExists says whether a network interface named in a file is on
 	// this machine; tests replace it.
 	ifaceExists func(string) bool
@@ -87,13 +98,15 @@ func (a *transferAPI) exportSettings(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if body.Password == "" {
-		jsonError(w, http.StatusBadRequest, "a password for the file is required")
+	if utf8.RuneCountInString(body.Password) < minFilePassword {
+		jsonError(w, http.StatusBadRequest, "the file password must be at least 8 characters")
 		return
 	}
 	if !a.checkAccount(w, r, body.AccountPassword) {
 		return
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	cur, err := json.Marshal(a.st.Get())
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
@@ -168,12 +181,22 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for i, rule := range c.Alerts {
+		if err := alert.CheckRule(rule); err != nil {
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("alert rule %d in the file: %v", i+1, err))
+			return
+		}
+	}
 	patch, skipped, err := a.patchFrom(c.Settings)
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, "the settings in the file are damaged")
 		return
 	}
-	_, changes, err := a.st.Update(patch, a.locked, a.ifaceExists)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	before := a.st.Get()
+	stored, changes, err := a.st.Update(patch, a.locked, a.ifaceExists)
 	if err != nil {
 		var fe *settings.FieldError
 		if errors.As(err, &fe) {
@@ -186,18 +209,37 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.alerts.ReplaceConfigs(c.Alerts); err != nil {
-		jsonError(w, http.StatusInternalServerError, err.Error())
+		// Put the settings back, so a failed import changes nothing.
+		if back, _, perr := a.patchFrom(mustJSON(before)); perr == nil {
+			if _, _, uerr := a.st.Update(back, a.locked, func(string) bool { return true }); uerr != nil {
+				logx.Errorf("Settings import: the rules failed (%v) and the settings could not be put back: %v", err, uerr)
+			}
+		}
+		logx.Errorf("Settings import: %v", err)
+		jsonError(w, http.StatusInternalServerError, "could not store the alert rules; nothing was imported")
 		return
 	}
-	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts))
-	restart := false
 	for _, ch := range changes {
-		if ch.Applied == settings.AppliedRestart {
-			restart = true
+		if ch.Name == "log.level" && a.setLevel != nil {
+			if lv, err := logx.ParseLevel(stored.Log.Level); err == nil {
+				a.setLevel(lv)
+			}
 		}
 	}
+	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts))
+	restart := len(settings.PendingRestart(a.running, stored, a.locked)) > 0
 	writeJSON(w, map[string]any{"status": "ok", "changes": changes, "skipped": skipped,
 		"alerts": len(c.Alerts), "restartRequired": restart, "exportedAt": f.ExportedAt, "exportedBy": f.ExportedBy})
+}
+
+// minFilePassword is the shortest password a settings file is sealed with:
+// the file holds the SMTP passwords, and scrypt makes a guess cost about a
+// twentieth of a second, which a short password does not survive.
+const minFilePassword = 8
+
+func mustJSON(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 // patchFrom turns the settings of a file into a patch that names every

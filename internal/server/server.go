@@ -51,7 +51,8 @@ func StartWebServer(cfg Config) error {
 	registerAuth(mux, am)
 	newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked).register(mux)
 	registerLogs(mux)
-	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, locked: cfg.Locked, version: version, ifaceExists: settings.InterfaceExists}).register(mux)
+	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, locked: cfg.Locked, running: cfg.Running, version: version,
+		ifaceExists: settings.InterfaceExists, setLevel: logx.SetLevel}).register(mux)
 	if cfg.Update != nil {
 		cfg.Update.register(mux, am)
 	}
@@ -274,8 +275,11 @@ func StartWebServer(cfg Config) error {
 				writeJSON(w, map[string]string{"status": "ok"})
 			case errors.Is(err, alert.ErrPassNeeded):
 				passNeeded(w)
-			default:
+			case errors.Is(err, alert.ErrRuleNotFound):
 				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				logx.Errorf("Saving an alert rule: %v", err)
+				http.Error(w, "could not save the alert rule", http.StatusInternalServerError)
 			}
 		case http.MethodDelete:
 			id := r.URL.Query().Get("id")
@@ -283,10 +287,14 @@ func StartWebServer(cfg Config) error {
 				http.Error(w, "id required", http.StatusBadRequest)
 				return
 			}
-			if alertMgr.DeleteConfig(id) {
+			switch err := alertMgr.DeleteConfig(id); {
+			case err == nil:
 				writeJSON(w, map[string]string{"status": "ok"})
-			} else {
+			case errors.Is(err, alert.ErrRuleNotFound):
 				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				logx.Errorf("Deleting an alert rule: %v", err)
+				http.Error(w, "could not delete the alert rule", http.StatusInternalServerError)
 			}
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)

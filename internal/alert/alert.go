@@ -169,12 +169,21 @@ func (am *AlertManager) ReplaceConfigs(cfgs []models.AlertConfig) error {
 	next := make([]models.AlertConfig, len(cfgs))
 	rows := make([]ruleRow, 0, len(cfgs))
 	seen := make(map[string]bool, len(cfgs))
+	lost := map[string]bool{}
 	for i, cfg := range cfgs {
+		if err := CheckRule(cfg); err != nil {
+			return fmt.Errorf("alert rule %d: %w", i+1, err)
+		}
 		if cfg.ID == "" || seen[cfg.ID] {
 			cfg.ID = fmt.Sprintf("%d-%d", time.Now().UnixNano(), i)
 		}
 		seen[cfg.ID] = true
 		migrateFields(&cfg)
+		// A rule exported while its password could not be opened comes back
+		// with authentication on and no password: it still needs one typed.
+		if cfg.SmtpAuth && cfg.SmtpPass == "" {
+			lost[cfg.ID] = true
+		}
 		row, err := am.sealRow(cfg)
 		if err != nil {
 			return err
@@ -195,27 +204,35 @@ func (am *AlertManager) ReplaceConfigs(cfgs []models.AlertConfig) error {
 		return fmt.Errorf("failed to replace the alert rules: %w", err)
 	}
 	am.configs = next
-	am.lostPass = map[string]bool{}
+	am.lostPass = lost
 	return nil
 }
 
-// DeleteConfig removes an alert configuration by ID. It returns false when
-// the rule is not stored or could not be removed.
-func (am *AlertManager) DeleteConfig(id string) bool {
+// DeleteConfig removes an alert configuration by ID. It returns
+// ErrRuleNotFound when the rule is not stored, or the database's error.
+func (am *AlertManager) DeleteConfig(id string) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	for i, c := range am.configs {
 		if c.ID == id {
 			if err := am.store.DB.Delete(&ruleRow{ID: id}).Error; err != nil {
-				logx.Errorf("failed to delete alert rule %s: %v", id, err)
-				return false
+				return fmt.Errorf("failed to delete alert rule %s: %w", id, err)
 			}
 			am.configs = append(am.configs[:i], am.configs[i+1:]...)
 			delete(am.lostPass, id)
-			return true
+			return nil
 		}
 	}
-	return false
+	return ErrRuleNotFound
+}
+
+// CheckRule says what a rule lacks to be stored: the SMTP server, the
+// sender and the recipient are required, as the API requires them.
+func CheckRule(cfg models.AlertConfig) error {
+	if cfg.SmtpHost == "" || cfg.SmtpTo == "" || cfg.SmtpFrom == "" {
+		return errors.New("smtpFrom, smtpTo and smtpHost are required")
+	}
+	return nil
 }
 
 // SendConflictAlerts groups conflicts by subnet and sends one email per subnet per config
