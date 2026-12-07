@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"net-finder/internal/alert"
@@ -31,8 +32,10 @@ type Scanner struct {
 	// learnedV4/learnedV6: subnets learned from passive ARP/NDP, guarded by
 	// subnetsMu/subnetsV6Mu, bounded by maxLearnedSubnets.
 	learnedV4, learnedV6 int
-	oui                  *oui.OUIDatabase
-	alertMgr             *alert.AlertManager
+	// ouiDB is replaced by each scan while a replaced scan may still be
+	// reading it: read it through ouiDB().
+	ouiPtr   atomic.Pointer[oui.OUIDatabase]
+	alertMgr *alert.AlertManager
 
 	// IPv6 fields
 	localIPv6     net.IP
@@ -625,7 +628,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			Vendors: make(map[string]string),
 		}
 	}
-	s.oui = ouiDB
+	s.ouiPtr.Store(ouiDB)
 	// Seed synthetic-identity MACs with real vendor OUIs so cross-subnet probes
 	// look like genuine devices rather than software-generated addresses.
 	if s.subnetIDs != nil {
@@ -842,8 +845,8 @@ func (s *Scanner) selfHost(v int) (models.HostEntry, bool) {
 		return models.HostEntry{}, false
 	}
 	vendor := "Unknown"
-	if s.oui != nil {
-		vendor = s.oui.Lookup(s.localMAC)
+	if db := s.ouiDB(); db != nil {
+		vendor = db.Lookup(s.localMAC)
 	}
 	return models.HostEntry{
 		IP:        ip.String(),
@@ -870,8 +873,8 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		// First MAC for host entry
 		mac := macs[0]
 		vendor := "Unknown"
-		if s.oui != nil {
-			vendor = s.oui.Lookup(mac)
+		if db := s.ouiDB(); db != nil {
+			vendor = db.Lookup(mac)
 		}
 
 		// Every IP goes into the host list
@@ -892,8 +895,8 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 			var vendorStrs []string
 			for _, m := range macs {
 				macStrs = append(macStrs, m.String())
-				if s.oui != nil {
-					vendorStrs = append(vendorStrs, s.oui.Lookup(m))
+				if db := s.ouiDB(); db != nil {
+					vendorStrs = append(vendorStrs, db.Lookup(m))
 				}
 			}
 
@@ -1008,8 +1011,8 @@ func (s *Scanner) processDHCPResults(gen uint64, servers []models.DHCPServerInfo
 		}
 		if srv.ServerMAC != nil {
 			entry.ServerMAC = srv.ServerMAC.String()
-			if s.oui != nil {
-				entry.Vendor = s.oui.Lookup(srv.ServerMAC)
+			if db := s.ouiDB(); db != nil {
+				entry.Vendor = db.Lookup(srv.ServerMAC)
 			}
 		}
 		if srv.OfferedIP != nil {
@@ -1565,6 +1568,9 @@ const (
 	maxNewHostsWindow   = 256 // per watch window (5 s)
 )
 
+// ouiDB returns the OUI database of the latest scan, or nil before one.
+func (s *Scanner) ouiDB() *oui.OUIDatabase { return s.ouiPtr.Load() }
+
 // ipv4PrefixLen is the prefix length passive ARP learning gives a new
 // subnet; a variable so tests can set it.
 var ipv4PrefixLen = netutil.InterfaceIPv4PrefixLen
@@ -1675,8 +1681,8 @@ func (s *Scanner) ingestObserved(gen uint64, observed map[string]string, baselin
 		}
 		known[ipStr] = true
 		vendor := "Unknown"
-		if mac, err := net.ParseMAC(macStr); err == nil && s.oui != nil {
-			vendor = s.oui.Lookup(mac)
+		if mac, err := net.ParseMAC(macStr); err == nil && s.ouiDB() != nil {
+			vendor = s.ouiDB().Lookup(mac)
 		}
 		newHosts = append(newHosts, models.HostEntry{
 			IP:        ipStr,
@@ -1822,8 +1828,8 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 		subnet := s.findSubnet(ip)
 		mac := macs[0]
 		vendor := "Unknown"
-		if s.oui != nil {
-			vendor = s.oui.Lookup(mac)
+		if db := s.ouiDB(); db != nil {
+			vendor = db.Lookup(mac)
 		}
 		host := models.HostEntry{
 			IP:        ipStr,
@@ -1837,8 +1843,8 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 			var macStrs, vendorStrs []string
 			for _, m := range macs {
 				macStrs = append(macStrs, m.String())
-				if s.oui != nil {
-					vendorStrs = append(vendorStrs, s.oui.Lookup(m))
+				if db := s.ouiDB(); db != nil {
+					vendorStrs = append(vendorStrs, db.Lookup(m))
 				}
 			}
 			if len(devGroups) == 1 {
@@ -1952,8 +1958,8 @@ func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, basel
 		}
 		known[ipStr] = true
 		vendor := "Unknown"
-		if mac, err := net.ParseMAC(macStr); err == nil && s.oui != nil {
-			vendor = s.oui.Lookup(mac)
+		if mac, err := net.ParseMAC(macStr); err == nil && s.ouiDB() != nil {
+			vendor = s.ouiDB().Lookup(mac)
 		}
 		newHosts = append(newHosts, models.HostEntry{
 			IP:        ipStr,
@@ -2033,8 +2039,8 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 			continue
 		}
 		vendor := "Unknown"
-		if s.oui != nil {
-			vendor = s.oui.Lookup(mac)
+		if db := s.ouiDB(); db != nil {
+			vendor = db.Lookup(mac)
 		}
 		host := models.HostEntry{
 			IP:        ipStr,
@@ -2048,8 +2054,8 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 				var macStrs, vendorStrs []string
 				for _, m := range macs {
 					macStrs = append(macStrs, m.String())
-					if s.oui != nil {
-						vendorStrs = append(vendorStrs, s.oui.Lookup(m))
+					if db := s.ouiDB(); db != nil {
+						vendorStrs = append(vendorStrs, db.Lookup(m))
 					}
 				}
 				host.IsBond = true
@@ -2312,9 +2318,9 @@ func (s *Scanner) vendorsFor(macs []string) map[string]string {
 }
 
 func (s *Scanner) lookupVendor(macStr string) string {
-	if s.oui != nil {
+	if db := s.ouiDB(); db != nil {
 		if hw, err := net.ParseMAC(macStr); err == nil {
-			return s.oui.Lookup(hw)
+			return db.Lookup(hw)
 		}
 	}
 	return "Unknown"
@@ -2734,7 +2740,7 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 		var curMAC, curVendor string
 		for m := range set {
 			curMAC = m
-			if s.oui != nil {
+			if db := s.ouiDB(); db != nil {
 				curVendor = vendors[m]
 			}
 			break
@@ -3174,8 +3180,8 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 		}
 
 		vendor := "Unknown"
-		if s.oui != nil {
-			vendor = s.oui.Lookup(mac)
+		if db := s.ouiDB(); db != nil {
+			vendor = db.Lookup(mac)
 		}
 
 		host := models.HostEntry{
@@ -3192,8 +3198,8 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 				var macStrs, vendorStrs []string
 				for _, m := range macs {
 					macStrs = append(macStrs, m.String())
-					if s.oui != nil {
-						vendorStrs = append(vendorStrs, s.oui.Lookup(m))
+					if db := s.ouiDB(); db != nil {
+						vendorStrs = append(vendorStrs, db.Lookup(m))
 					}
 				}
 				host.IsBond = true
@@ -3251,8 +3257,8 @@ func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6Server
 		}
 		if srv.ServerMAC != nil {
 			entry.ServerMAC = srv.ServerMAC.String()
-			if s.oui != nil {
-				entry.Vendor = s.oui.Lookup(srv.ServerMAC)
+			if db := s.ouiDB(); db != nil {
+				entry.Vendor = db.Lookup(srv.ServerMAC)
 			}
 		}
 		for _, dns := range srv.DNSServers {
