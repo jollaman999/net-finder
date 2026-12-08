@@ -1596,7 +1596,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
             <div class="form-group"><label class="form-label" for="userEditPass" data-i18n="auth_new_pass">New password</label><input class="form-input" id="userEditPass" type="password" autocomplete="new-password"><div class="field-hint" data-i18n="users_keep_hint">Leave empty to keep the password. A new one is 8 characters to 72 bytes.</div></div>
             <div class="form-group"><label class="form-label" for="userEditPass2" data-i18n="auth_confirm_pass">Confirm password</label><input class="form-input" id="userEditPass2" type="password" autocomplete="new-password"></div>
           </div>
-          <div class="form-group"><label class="form-label" for="userEditCur" data-i18n="auth_current_pass">Current password</label><input class="form-input" id="userEditCur" type="password" autocomplete="current-password"><div class="field-hint" data-i18n="users_cur_hint">Your own password, to confirm the change.</div></div>
+          <div class="form-group"><label class="form-label" for="userEditCur" data-i18n="users_admin_pass">Your password (admin)</label><input class="form-input" id="userEditCur" type="password" autocomplete="current-password"><div class="field-hint" data-i18n="users_cur_hint">The password of the admin logged in now (yours), not the new user's. It confirms the change.</div></div>
           <div class="settings-actions">
             <button class="btn btn-primary" type="submit" id="btnUserSave" data-i18n="btn_save">Save</button>
             <button class="btn btn-danger" type="button" id="btnUserDelete" onclick="deleteUserEdit()" data-i18n="users_delete_btn">Delete user</button>
@@ -1614,7 +1614,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
             <div class="form-group"><label class="form-label" for="userAddPass" data-i18n="auth_pass">Password</label><input class="form-input" id="userAddPass" type="password" autocomplete="new-password"><div class="field-hint" data-i18n="auth_pass_hint">8 characters to 72 bytes.</div></div>
             <div class="form-group"><label class="form-label" for="userAddPass2" data-i18n="auth_confirm_pass">Confirm password</label><input class="form-input" id="userAddPass2" type="password" autocomplete="new-password"></div>
           </div>
-          <div class="form-group"><label class="form-label" for="userAddCur" data-i18n="auth_current_pass">Current password</label><input class="form-input" id="userAddCur" type="password" autocomplete="current-password"><div class="field-hint" data-i18n="users_cur_hint">Your own password, to confirm the change.</div></div>
+          <div class="form-group"><label class="form-label" for="userAddCur" data-i18n="users_admin_pass">Your password (admin)</label><input class="form-input" id="userAddCur" type="password" autocomplete="current-password"><div class="field-hint" data-i18n="users_cur_hint">The password of the admin logged in now (yours), not the new user's. It confirms the change.</div></div>
           <div class="settings-actions"><button class="btn btn-primary" type="submit" id="btnUserAdd" data-i18n="users_add_btn">Add user</button></div>
           <div id="userAddMsg"></div>
         </form>
@@ -1996,7 +1996,10 @@ const i18n = {
     users_edit_title: 'Change a user',
     users_edit_desc: 'Changing the role or the password logs that user out of every session.',
     users_keep_hint: 'Leave empty to keep the password. A new one is 8 characters to 72 bytes.',
-    users_cur_hint: 'Your own password, to confirm the change.',
+    users_admin_pass: 'Your password (admin)',
+    users_cur_hint: "The password of the admin logged in now (yours), not the new user's. It confirms the change.",
+    users_need_admin_pass: 'Enter your own password, the one of the admin logged in now, to confirm.',
+    users_wrong_admin_pass: 'Your password (admin) is wrong.',
     users_delete_btn: 'Delete user',
     users_add_title: 'Add a user',
     users_add_btn: 'Add user',
@@ -2448,7 +2451,10 @@ const i18n = {
     users_edit_title: '사용자 변경',
     users_edit_desc: '역할이나 비밀번호를 바꾸면 그 사용자의 모든 세션이 로그아웃됩니다.',
     users_keep_hint: '비워 두면 비밀번호를 그대로 둡니다. 새 비밀번호는 8자 이상, 72바이트 이하입니다.',
-    users_cur_hint: '변경을 확인하려고 받는 내 비밀번호입니다.',
+    users_admin_pass: '내 비밀번호 (관리자)',
+    users_cur_hint: '새 사용자의 것이 아니라 지금 로그인한 관리자(나)의 비밀번호입니다. 변경을 확인하는 데 씁니다.',
+    users_need_admin_pass: '확인을 위해 지금 로그인한 관리자(나)의 비밀번호를 입력하세요.',
+    users_wrong_admin_pass: '내 비밀번호(관리자)가 틀렸습니다.',
     users_delete_btn: '사용자 삭제',
     users_add_title: '사용자 추가',
     users_add_btn: '사용자 추가',
@@ -2900,7 +2906,10 @@ const i18n = {
     users_edit_title: 'ユーザーの変更',
     users_edit_desc: 'ロールまたはパスワードを変更すると、そのユーザーのすべてのセッションがログアウトされます。',
     users_keep_hint: '空のままにするとパスワードは変わりません。新しいパスワードは 8 文字以上、72 バイト以下です。',
-    users_cur_hint: '変更を確認するための、自分のパスワードです。',
+    users_admin_pass: '自分のパスワード（管理者）',
+    users_cur_hint: '新しいユーザーのものではなく、いまログインしている管理者（自分）のパスワードです。変更の確認に使います。',
+    users_need_admin_pass: '確認のため、いまログインしている管理者（自分）のパスワードを入力してください。',
+    users_wrong_admin_pass: '自分のパスワード（管理者）が違います。',
     users_delete_btn: 'ユーザーを削除',
     users_add_title: 'ユーザーの追加',
     users_add_btn: 'ユーザーを追加',
@@ -3352,7 +3361,10 @@ const i18n = {
     users_edit_title: '修改用户',
     users_edit_desc: '更改角色或密码后，该用户的所有会话都会退出登录。',
     users_keep_hint: '留空则保留原密码。新密码需 8 个字符以上，72 字节以内。',
-    users_cur_hint: '输入你自己的密码以确认更改。',
+    users_admin_pass: '你的密码（管理员）',
+    users_cur_hint: '这是当前登录的管理员（你自己）的密码，不是新用户的密码，用于确认更改。',
+    users_need_admin_pass: '请输入当前登录的管理员（你自己）的密码以确认。',
+    users_wrong_admin_pass: '你的密码（管理员）不正确。',
     users_delete_btn: '删除用户',
     users_add_title: '添加用户',
     users_add_btn: '添加用户',
@@ -4010,7 +4022,7 @@ async function userRequest(method, body, msgId, btnId) {
   btn.disabled = true;
   try {
     const res = await apiJSON('/api/users', method, body);
-    if (res.status < 200 || res.status >= 300) { authMsg(msgId, false, authErrorText(res, 'auth_wrong_current')); return false; }
+    if (res.status < 200 || res.status >= 300) { authMsg(msgId, false, authErrorText(res, 'users_wrong_admin_pass')); return false; }
     return true;
   } catch (e) {
     authMsg(msgId, false, t('auth_error').replace('{0}', e.message));
@@ -4020,10 +4032,10 @@ async function userRequest(method, body, msgId, btnId) {
   }
 }
 
-function userCurrentPass(inputId, msgId) {
+function userCurrentPass(inputId, msgId, needKey) {
   const cur = document.getElementById(inputId);
   if (cur.value) return cur.value;
-  authMsg(msgId, false, t('https_cur_pass_required'));
+  authMsg(msgId, false, t(needKey || 'https_cur_pass_required'));
   cur.focus();
   return '';
 }
@@ -4034,7 +4046,7 @@ async function addUser() {
   const p1 = document.getElementById('userAddPass').value, p2 = document.getElementById('userAddPass2').value;
   if (!name.trim()) { authMsg('userAddMsg', false, t('users_need_name')); nameEl.focus(); return; }
   if (!checkNewPassword('userAddMsg', p1, p2)) return;
-  const current = userCurrentPass('userAddCur', 'userAddMsg');
+  const current = userCurrentPass('userAddCur', 'userAddMsg', 'users_need_admin_pass');
   if (!current) return;
   const role = document.getElementById('userAddRole').value;
   if (!await userRequest('POST', { current, username: name, password: p1, role }, 'userAddMsg', 'btnUserAdd')) return;
@@ -4055,7 +4067,7 @@ async function saveUserEdit() {
     body.password = p1;
   }
   if (!body.role && !body.password) { authMsg('userEditMsg', true, t('set_no_change')); return; }
-  body.current = userCurrentPass('userEditCur', 'userEditMsg');
+  body.current = userCurrentPass('userEditCur', 'userEditMsg', 'users_need_admin_pass');
   if (!body.current) return;
   if (!await userRequest('PUT', body, 'userEditMsg', 'btnUserSave')) return;
   await afterUserChange(u, t('users_saved').replace('{0}', u.username));
@@ -4064,7 +4076,7 @@ async function saveUserEdit() {
 async function deleteUserEdit() {
   const u = usersData.find(x => x.username === userEditing);
   if (!u) return;
-  const current = userCurrentPass('userEditCur', 'userEditMsg');
+  const current = userCurrentPass('userEditCur', 'userEditMsg', 'users_need_admin_pass');
   if (!current) return;
   if (!confirm(t('users_delete_confirm').replace('{0}', u.username))) return;
   if (!await userRequest('DELETE', { current, username: u.username }, 'userEditMsg', 'btnUserDelete')) return;
