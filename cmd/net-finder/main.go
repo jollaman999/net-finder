@@ -26,6 +26,7 @@ import (
 	"net-finder/internal/scanner"
 	"net-finder/internal/server"
 	"net-finder/internal/settings"
+	"net-finder/internal/sshtarget"
 	"net-finder/internal/tlscert"
 )
 
@@ -378,6 +379,10 @@ func main() {
 	if err != nil {
 		logx.Fatalf("Alert rules: %v", err)
 	}
+	sshTargets, err := sshtarget.New(dbStore)
+	if err != nil {
+		logx.Fatalf("SSH targets: %v", err)
+	}
 	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets, subnetsV6, mode, alertMgr)
 
 	if run.AutoScan {
@@ -413,6 +418,8 @@ func main() {
 		Locked:   locked,
 		TLS:      certs,
 		Update:   updates,
+
+		SSHTargets: sshTargets,
 	}); err != nil {
 		fatalf("Web server failed: %v", err)
 	}

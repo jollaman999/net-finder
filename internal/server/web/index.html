@@ -982,6 +982,13 @@ tr.subnet-header:hover { background: var(--control-hover); }
 .pem-input { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; min-height: 120px; resize: vertical; white-space: pre; }
 .pem-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
 .pem-row .field-hint { margin-top: 0; }
+.ssh-clear { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; margin-top: 4px; }
+.ssh-jump-add { display: flex; gap: 8px; align-items: center; }
+.ssh-jump-add .form-input { flex: 1; }
+.ssh-jump-row { display: flex; align-items: center; gap: 6px; font-size: 13px; padding: 3px 0; }
+.ssh-jump-row .ssh-jump-name { flex: 1; }
+.ssh-hk { padding: 8px 12px; margin: 0 0 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-control); background: var(--bg-raised); font-size: 13px; }
+.ssh-hk .settings-actions { margin-top: 6px; }
 .cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--bg-sunken); border: 1px solid var(--border-soft); border-radius: var(--radius-control); padding: 8px 12px; margin: 4px 0 10px; overflow-x: auto; white-space: pre; }
 @media (max-width: 768px) {
   .container { padding: 8px; }
@@ -1523,6 +1530,58 @@ tr.subnet-header:hover { background: var(--control-hover); }
       <div class="alert-list" id="alertList" style="margin-top:16px;padding:12px 0 0"></div>
     </div>
 
+    <!-- SSH collection -->
+    <div class="settings-panel" id="settings-ssh">
+      <div class="settings-section">
+        <h3 data-i18n="ssh_title">SSH targets</h3>
+        <p data-i18n="ssh_desc"></p>
+        <div class="alert-list" id="sshList" style="padding:4px 0 0;border-top:0"></div>
+        <div id="sshListMsg"></div>
+        <div class="settings-actions" style="margin-top:8px"><button class="btn" type="button" id="btnSSHNew" onclick="editSSHTarget(0)" data-i18n="ssh_add_btn">Add a target</button></div>
+      </div>
+      <div class="settings-section" id="sshEditBox" style="display:none">
+        <h3 id="sshEditTitle"></h3>
+        <div id="sshHostKeyBox"></div>
+        <!-- A form, so that Enter in a box saves the target the way it does on the other tabs. -->
+        <form id="sshForm" novalidate onsubmit="event.preventDefault(); saveSSHTarget()">
+          <div class="settings-grid">
+            <div class="form-group"><label class="form-label required" for="ssh-name" data-i18n="ssh_name">Name</label><input class="form-input" id="ssh-name" autocomplete="off"></div>
+            <div class="form-group"><label class="form-label required" for="ssh-address" data-i18n="ssh_address">Address</label><input class="form-input" id="ssh-address" placeholder="192.0.2.10" autocomplete="off"></div>
+            <div class="form-group"><label class="form-label" for="ssh-port" data-i18n="ssh_port">Port</label><input class="form-input" id="ssh-port" inputmode="numeric" placeholder="22"></div>
+            <div class="form-group"><label class="form-label required" for="ssh-user" data-i18n="ssh_user">Account</label><input class="form-input" id="ssh-user" autocomplete="off"></div>
+            <div class="form-group"><label class="form-label" for="ssh-kind" data-i18n="ssh_kind">Kind</label><select class="form-input" id="ssh-kind"><option value="auto" data-i18n="ssh_kind_auto">Detect automatically</option><option value="linux" data-i18n="ssh_kind_linux">Linux</option><option value="netdev" data-i18n="ssh_kind_netdev">Network device</option></select><div class="field-hint" data-i18n="ssh_kind_hint"></div></div>
+          </div>
+          <div class="form-group"><label class="form-label" for="ssh-description" data-i18n="ssh_description">Description</label><input class="form-input" id="ssh-description" autocomplete="off"></div>
+          <div class="form-group">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="ssh-enabled"> <span data-i18n="ssh_enabled">Collect from this target</span></label>
+          </div>
+          <div class="field-hint" data-i18n="ssh_auth_hint" style="margin:0 0 8px"></div>
+          <div class="settings-grid">
+            <div class="form-group"><label class="form-label" for="ssh-password" data-i18n="ssh_pass">Password</label><input class="form-input" id="ssh-password" type="password" autocomplete="new-password"><div class="field-hint" id="ssh-password-state"></div><label class="ssh-clear" id="ssh-password-clearbox"><input type="checkbox" id="ssh-password-clear"> <span data-i18n="ssh_secret_clear">Remove the stored one</span></label></div>
+            <div class="form-group"><label class="form-label" for="ssh-keyPassphrase" data-i18n="ssh_key_pass">Key passphrase</label><input class="form-input" id="ssh-keyPassphrase" type="password" autocomplete="new-password"><div class="field-hint" id="ssh-keyPassphrase-state"></div><label class="ssh-clear" id="ssh-keyPassphrase-clearbox"><input type="checkbox" id="ssh-keyPassphrase-clear"> <span data-i18n="ssh_secret_clear">Remove the stored one</span></label></div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="ssh-privateKey" data-i18n="ssh_key">Private key (PEM)</label>
+            <textarea class="form-input pem-input" id="ssh-privateKey" spellcheck="false" autocomplete="off"></textarea>
+            <div class="pem-row"><button type="button" class="btn" onclick="readPemFile('ssh-privateKey', 'sshEditMsg')" data-i18n="https_from_file">Load from file...</button><span class="field-hint" id="ssh-privateKey-state"></span></div>
+            <label class="ssh-clear" id="ssh-privateKey-clearbox"><input type="checkbox" id="ssh-privateKey-clear"> <span data-i18n="ssh_secret_clear">Remove the stored one</span></label>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="ssh-jumpAdd" data-i18n="ssh_jumps">Jump hosts</label>
+            <div id="ssh-jumps"></div>
+            <div class="ssh-jump-add"><select class="form-input" id="ssh-jumpAdd"></select><button type="button" class="btn" onclick="addSSHJump()" data-i18n="ssh_jump_add">Add</button></div>
+            <div class="field-hint" data-i18n="ssh_jumps_hint"></div>
+          </div>
+          <div class="settings-actions">
+            <button class="btn btn-primary" type="submit" id="btnSSHSave" data-i18n="btn_save">Save</button>
+            <button class="btn btn-danger" type="button" id="btnSSHDelete" onclick="deleteSSHTarget()" data-i18n="btn_delete">Delete</button>
+            <button class="btn" type="button" onclick="closeSSHEdit()" data-i18n="btn_cancel">Cancel</button>
+          </div>
+          <div id="sshEditMsg"></div>
+        </form>
+      </div>
+    </div>
+
     <!-- HTTPS -->
     <div class="settings-panel" id="settings-https">
       <div class="settings-section">
@@ -2002,6 +2061,62 @@ const i18n = {
     set_title: 'Settings',
     set_tab_general: 'General',
     set_tab_alerts: 'Alerts',
+    set_tab_ssh: 'SSH collection',
+    ssh_title: 'SSH targets',
+    ssh_desc: 'Net Finder logs in to these machines over SSH and collects the hosts they see on their own links. Passwords, private keys and passphrases are stored encrypted and are never shown again.',
+    ssh_none: 'No SSH targets yet.',
+    ssh_add_btn: 'Add a target',
+    ssh_add_title: 'Add an SSH target',
+    ssh_edit_title: 'Change SSH target {0}',
+    ssh_name: 'Name',
+    ssh_address: 'Address',
+    ssh_port: 'Port',
+    ssh_user: 'Account',
+    ssh_kind: 'Kind',
+    ssh_kind_auto: 'Detect automatically',
+    ssh_kind_linux: 'Linux',
+    ssh_kind_netdev: 'Network device',
+    ssh_kind_hint: 'Network device: Cisco IOS and compatible, Juniper, Huawei, H3C, Aruba, MikroTik.',
+    ssh_description: 'Description',
+    ssh_enabled: 'Collect from this target',
+    ssh_pass: 'Password',
+    ssh_key: 'Private key (PEM)',
+    ssh_key_pass: 'Key passphrase',
+    ssh_auth_hint: 'Enter a password, a private key, or both.',
+    ssh_secret_set: 'Stored. Leave empty to keep it; type a new one to replace it.',
+    ssh_secret_unset: 'Not stored.',
+    ssh_secret_clear: 'Remove the stored one',
+    ssh_jumps: 'Jump hosts',
+    ssh_jumps_hint: 'Connect through these registered targets, in this order. Their own jump hosts are not used.',
+    ssh_jumps_none: 'None: connect directly.',
+    ssh_jump_choose: 'Choose a target...',
+    ssh_jump_add: 'Add',
+    ssh_jump_up: 'Up',
+    ssh_jump_down: 'Down',
+    ssh_jump_remove: 'Remove',
+    ssh_via: 'via {0}',
+    ssh_on: 'On',
+    ssh_off: 'Off',
+    ssh_hk: 'Host key',
+    ssh_hk_state_trusted: 'Key trusted',
+    ssh_hk_state_none: 'No key yet',
+    ssh_hk_state_pending: 'Key waiting for approval',
+    ssh_hk_state_changed: 'Key changed',
+    ssh_hk_trusted: 'Trusted key: {0}',
+    ssh_hk_none: 'No key is trusted yet. The key the server presents on the first connection waits here for approval; nothing is collected before that.',
+    ssh_hk_pending: 'Key the server presented: {0}',
+    ssh_hk_changed: 'The server presented a key other than the trusted one. It may have been reinstalled, or something may be in between. Approve only after checking the fingerprint on the server itself.',
+    ssh_hk_approve: 'Approve',
+    ssh_hk_approve_confirm: 'Trust the host key {0} for {1}? Compare it with the fingerprint on the server itself (ssh-keygen -lf on its host key file).',
+    ssh_hk_approved: 'The host key of {0} is approved.',
+    ssh_hk_clear: 'Forget the key',
+    ssh_hk_clear_confirm: 'Forget the host key of {0}? It is not connected to again until a key is approved.',
+    ssh_hk_cleared: 'The host key of {0} is forgotten.',
+    ssh_added: 'SSH target {0} added.',
+    ssh_saved: 'SSH target {0} saved.',
+    ssh_deleted: 'SSH target {0} deleted.',
+    ssh_delete_confirm: 'Delete SSH target {0}?',
+    ssh_load_fail: 'Could not load the SSH targets: {0}',
     set_tab_account: 'Account',
     set_tab_service: 'Service',
     set_tab_logs: 'Logs',
@@ -2034,15 +2149,15 @@ const i18n = {
     users_relogin: 'Your account was changed. Log in again.',
     set_tab_backup: 'Backup',
     backup_export_title: 'Export settings',
-    backup_export_desc: 'Saves the values of the General, Logs, HTTPS and Update tabs and every email alert rule in one file. Users and the HTTPS certificate are not in it.',
-    backup_export_warn: 'The file holds the SMTP passwords of the alert rules in readable form inside. Only the file password protects them, so keep the file somewhere safe and the password apart from it.',
+    backup_export_desc: 'Saves the values of the General, Logs, HTTPS and Update tabs, every email alert rule and every SSH target in one file. Users and the HTTPS certificate are not in it.',
+    backup_export_warn: 'The file holds the SMTP passwords of the alert rules and the passwords, private keys and key passphrases of the SSH targets in readable form inside. Only the file password protects them, so keep the file somewhere safe and the password apart from it.',
     backup_file_pass: 'File password',
     backup_file_pass_hint: 'Encrypts the file. It is stored nowhere, so a file whose password is forgotten cannot be opened by anyone, Net Finder included.',
     backup_cur_hint: 'Your own account password, to confirm it is you.',
     backup_export_btn: 'Export',
-    backup_exported: 'Saved as {0}. Alert rules in the file: {1}.',
+    backup_exported: 'Saved as {0}. Alert rules in the file: {1}. SSH targets: {2}.',
     backup_import_title: 'Import settings',
-    backup_import_desc: 'The settings in the file replace the ones here, and its alert rules replace every alert rule here. Users and the HTTPS certificate stay as they are. A value set on the command line, or an interface this machine does not have, is skipped.',
+    backup_import_desc: 'The settings in the file replace the ones here, its alert rules replace every alert rule here, and its SSH targets every SSH target here (a file exported before there were SSH targets leaves them as they are). Users and the HTTPS certificate stay as they are. A value set on the command line, or an interface this machine does not have, is skipped.',
     backup_file: 'Settings file',
     backup_drop: 'Drag a settings file (.nfsettings) here, or click to choose one',
     backup_chosen: 'Chosen: {0}',
@@ -2051,11 +2166,12 @@ const i18n = {
     backup_import_btn: 'Import',
     backup_need_file: 'Choose a settings file.',
     backup_need_file_pass: 'Enter the file password.',
-    backup_import_confirm: 'Import this file? Its settings replace the ones here, and its alert rules replace every alert rule here.',
+    backup_import_confirm: 'Import this file? Its settings replace the ones here, and its alert rules and SSH targets replace every alert rule and SSH target here.',
     backup_imported: 'Imported.',
     backup_result_title: 'What the import did',
     backup_result_from: 'File from {0}, exported {1}.',
     backup_result_alerts: 'Alert rules imported: {0}. They replaced the alert rules that were here.',
+    backup_result_ssh: 'SSH targets imported: {0}. They replaced the SSH targets that were here.',
     backup_result_changed: 'Settings changed: {0}',
     backup_result_no_change: 'No setting changed: the file holds the values that are here already.',
     backup_result_skipped: 'Skipped settings:',
@@ -2465,6 +2581,62 @@ const i18n = {
     set_title: '설정',
     set_tab_general: '일반',
     set_tab_alerts: '알림',
+    set_tab_ssh: 'SSH 수집',
+    ssh_title: 'SSH 대상',
+    ssh_desc: 'Net Finder 가 이 장비들에 SSH 로 접속해, 그 장비가 자기 링크에서 보는 호스트를 모읍니다. 비밀번호·개인키·키 암호는 암호화해 저장하며 다시 보여주지 않습니다.',
+    ssh_none: '등록된 SSH 대상이 없습니다.',
+    ssh_add_btn: '대상 추가',
+    ssh_add_title: 'SSH 대상 추가',
+    ssh_edit_title: 'SSH 대상 {0} 수정',
+    ssh_name: '이름',
+    ssh_address: '주소',
+    ssh_port: '포트',
+    ssh_user: '계정',
+    ssh_kind: '종류',
+    ssh_kind_auto: '자동 판별',
+    ssh_kind_linux: 'Linux',
+    ssh_kind_netdev: '네트워크 장비',
+    ssh_kind_hint: '네트워크 장비: Cisco IOS 및 호환 기종, Juniper, Huawei, H3C, Aruba, MikroTik.',
+    ssh_description: '설명',
+    ssh_enabled: '이 대상에서 수집',
+    ssh_pass: '비밀번호',
+    ssh_key: '개인키 (PEM)',
+    ssh_key_pass: '키 암호',
+    ssh_auth_hint: '비밀번호와 개인키 중 하나 이상을 넣으세요.',
+    ssh_secret_set: '저장되어 있습니다. 비워 두면 그대로 두고, 새로 넣으면 바꿉니다.',
+    ssh_secret_unset: '저장된 값이 없습니다.',
+    ssh_secret_clear: '저장된 값 지우기',
+    ssh_jumps: '경유 호스트',
+    ssh_jumps_hint: '등록된 다른 대상을 이 순서대로 거쳐 접속합니다. 경유 대상 자신의 경유 호스트는 쓰지 않습니다.',
+    ssh_jumps_none: '없음: 바로 접속합니다.',
+    ssh_jump_choose: '대상 고르기...',
+    ssh_jump_add: '추가',
+    ssh_jump_up: '위로',
+    ssh_jump_down: '아래로',
+    ssh_jump_remove: '빼기',
+    ssh_via: '{0} 경유',
+    ssh_on: '켬',
+    ssh_off: '끔',
+    ssh_hk: '호스트 키',
+    ssh_hk_state_trusted: '키 승인됨',
+    ssh_hk_state_none: '키 없음',
+    ssh_hk_state_pending: '키 승인 대기',
+    ssh_hk_state_changed: '키 바뀜',
+    ssh_hk_trusted: '승인된 키: {0}',
+    ssh_hk_none: '아직 승인된 키가 없습니다. 처음 접속할 때 서버가 내는 키가 여기서 승인을 기다리며, 그 전에는 수집하지 않습니다.',
+    ssh_hk_pending: '서버가 낸 키: {0}',
+    ssh_hk_changed: '서버가 승인된 키와 다른 키를 냈습니다. 다시 설치됐거나 중간에 무언가 끼어 있을 수 있습니다. 서버에서 직접 지문을 확인한 뒤에만 승인하세요.',
+    ssh_hk_approve: '승인',
+    ssh_hk_approve_confirm: '{1} 의 호스트 키 {0} 을(를) 신뢰할까요? 서버에서 직접 본 지문(호스트 키 파일에 ssh-keygen -lf)과 비교하세요.',
+    ssh_hk_approved: '{0} 의 호스트 키를 승인했습니다.',
+    ssh_hk_clear: '키 잊기',
+    ssh_hk_clear_confirm: '{0} 의 호스트 키를 잊을까요? 키를 다시 승인할 때까지 접속하지 않습니다.',
+    ssh_hk_cleared: '{0} 의 호스트 키를 잊었습니다.',
+    ssh_added: '{0} SSH 대상을 추가했습니다.',
+    ssh_saved: '{0} SSH 대상을 저장했습니다.',
+    ssh_deleted: '{0} SSH 대상을 삭제했습니다.',
+    ssh_delete_confirm: '{0} SSH 대상을 삭제할까요?',
+    ssh_load_fail: 'SSH 대상을 불러오지 못했습니다: {0}',
     set_tab_account: '계정',
     set_tab_service: '서비스',
     set_tab_logs: '로그',
@@ -2497,15 +2669,15 @@ const i18n = {
     users_relogin: '계정이 바뀌었습니다. 다시 로그인하세요.',
     set_tab_backup: '백업',
     backup_export_title: '설정 내보내기',
-    backup_export_desc: '일반·로그·HTTPS·업데이트 탭의 값과 메일 알림 규칙 전부를 파일 하나로 저장합니다. 사용자와 HTTPS 인증서는 들어가지 않습니다.',
-    backup_export_warn: '파일 안에는 알림 규칙의 SMTP 비밀번호가 읽을 수 있는 형태로 들어 있습니다. 이를 지키는 것은 파일 비밀번호뿐이니, 파일은 안전한 곳에 두고 비밀번호는 따로 보관하세요.',
+    backup_export_desc: '일반·로그·HTTPS·업데이트 탭의 값, 메일 알림 규칙 전부, SSH 대상 전부를 파일 하나로 저장합니다. 사용자와 HTTPS 인증서는 들어가지 않습니다.',
+    backup_export_warn: '파일 안에는 알림 규칙의 SMTP 비밀번호와 SSH 대상의 비밀번호·개인키·키 암호가 읽을 수 있는 형태로 들어 있습니다. 이를 지키는 것은 파일 비밀번호뿐이니, 파일은 안전한 곳에 두고 비밀번호는 따로 보관하세요.',
     backup_file_pass: '파일 비밀번호',
     backup_file_pass_hint: '파일을 암호화합니다. 어디에도 저장되지 않으므로, 비밀번호를 잊으면 Net Finder 를 포함해 누구도 그 파일을 열 수 없습니다.',
     backup_cur_hint: '본인인지 확인하려고 받는 내 계정 비밀번호입니다.',
     backup_export_btn: '내보내기',
-    backup_exported: '{0} 로 저장했습니다. 파일에 든 알림 규칙: {1}개.',
+    backup_exported: '{0} 로 저장했습니다. 파일에 든 알림 규칙: {1}개, SSH 대상: {2}개.',
     backup_import_title: '설정 가져오기',
-    backup_import_desc: '파일의 설정이 지금 설정을 대신하고, 파일의 알림 규칙이 지금 알림 규칙 전부를 대신합니다. 사용자와 HTTPS 인증서는 그대로입니다. 명령줄로 준 값과 이 장비에 없는 인터페이스는 건너뜁니다.',
+    backup_import_desc: '파일의 설정이 지금 설정을 대신하고, 파일의 알림 규칙이 지금 알림 규칙 전부를, 파일의 SSH 대상이 지금 SSH 대상 전부를 대신합니다(SSH 대상이 생기기 전에 내보낸 파일은 SSH 대상을 그대로 둡니다). 사용자와 HTTPS 인증서는 그대로입니다. 명령줄로 준 값과 이 장비에 없는 인터페이스는 건너뜁니다.',
     backup_file: '설정 파일',
     backup_drop: '설정 파일(.nfsettings)을 여기로 끌어 놓거나, 눌러서 고르세요',
     backup_chosen: '고른 파일: {0}',
@@ -2514,11 +2686,12 @@ const i18n = {
     backup_import_btn: '가져오기',
     backup_need_file: '설정 파일을 고르세요.',
     backup_need_file_pass: '파일 비밀번호를 입력하세요.',
-    backup_import_confirm: '이 파일을 가져올까요? 파일의 설정이 지금 설정을 대신하고, 파일의 알림 규칙이 지금 알림 규칙 전부를 대신합니다.',
+    backup_import_confirm: '이 파일을 가져올까요? 파일의 설정이 지금 설정을 대신하고, 파일의 알림 규칙과 SSH 대상이 지금 알림 규칙과 SSH 대상 전부를 대신합니다.',
     backup_imported: '가져왔습니다.',
     backup_result_title: '가져오기 결과',
     backup_result_from: '{0} 에서 {1} 에 내보낸 파일입니다.',
     backup_result_alerts: '가져온 알림 규칙: {0}개. 있던 알림 규칙을 대신했습니다.',
+    backup_result_ssh: '가져온 SSH 대상: {0}개. 있던 SSH 대상을 대신했습니다.',
     backup_result_changed: '바뀐 설정: {0}개',
     backup_result_no_change: '바뀐 설정이 없습니다. 파일의 값이 지금 값과 같습니다.',
     backup_result_skipped: '건너뛴 설정:',
@@ -2928,6 +3101,62 @@ const i18n = {
     set_title: '設定',
     set_tab_general: '一般',
     set_tab_alerts: 'アラート',
+    set_tab_ssh: 'SSH 収集',
+    ssh_title: 'SSH 接続先',
+    ssh_desc: 'Net Finder はこれらのマシンに SSH でログインし、そのマシンが自分のリンク上で見ているホストを収集します。パスワード・秘密鍵・パスフレーズは暗号化して保存し、再表示しません。',
+    ssh_none: 'SSH 接続先はまだありません。',
+    ssh_add_btn: '接続先を追加',
+    ssh_add_title: 'SSH 接続先を追加',
+    ssh_edit_title: 'SSH 接続先 {0} を変更',
+    ssh_name: '名前',
+    ssh_address: 'アドレス',
+    ssh_port: 'ポート',
+    ssh_user: 'アカウント',
+    ssh_kind: '種類',
+    ssh_kind_auto: '自動判別',
+    ssh_kind_linux: 'Linux',
+    ssh_kind_netdev: 'ネットワーク機器',
+    ssh_kind_hint: 'ネットワーク機器: Cisco IOS と互換機種、Juniper、Huawei、H3C、Aruba、MikroTik。',
+    ssh_description: '説明',
+    ssh_enabled: 'この接続先から収集する',
+    ssh_pass: 'パスワード',
+    ssh_key: '秘密鍵 (PEM)',
+    ssh_key_pass: '鍵のパスフレーズ',
+    ssh_auth_hint: 'パスワードと秘密鍵の少なくとも一方を入力してください。',
+    ssh_secret_set: '保存済みです。空のままなら変更せず、新しく入力すると置き換えます。',
+    ssh_secret_unset: '保存されていません。',
+    ssh_secret_clear: '保存済みの値を削除',
+    ssh_jumps: '踏み台ホスト',
+    ssh_jumps_hint: '登録済みの他の接続先をこの順に経由して接続します。踏み台自身の踏み台は使いません。',
+    ssh_jumps_none: 'なし: 直接接続します。',
+    ssh_jump_choose: '接続先を選択...',
+    ssh_jump_add: '追加',
+    ssh_jump_up: '上へ',
+    ssh_jump_down: '下へ',
+    ssh_jump_remove: '外す',
+    ssh_via: '{0} 経由',
+    ssh_on: 'オン',
+    ssh_off: 'オフ',
+    ssh_hk: 'ホスト鍵',
+    ssh_hk_state_trusted: '鍵承認済み',
+    ssh_hk_state_none: '鍵なし',
+    ssh_hk_state_pending: '鍵の承認待ち',
+    ssh_hk_state_changed: '鍵が変わりました',
+    ssh_hk_trusted: '承認済みの鍵: {0}',
+    ssh_hk_none: 'まだ承認済みの鍵はありません。最初の接続でサーバーが提示した鍵がここで承認を待ちます。それまでは収集しません。',
+    ssh_hk_pending: 'サーバーが提示した鍵: {0}',
+    ssh_hk_changed: 'サーバーが承認済みの鍵と異なる鍵を提示しました。再インストールされたか、間に何かが入っている可能性があります。サーバー上で指紋を確認してから承認してください。',
+    ssh_hk_approve: '承認',
+    ssh_hk_approve_confirm: '{1} のホスト鍵 {0} を信頼しますか? サーバー上で確認した指紋 (ホスト鍵ファイルに ssh-keygen -lf) と比べてください。',
+    ssh_hk_approved: '{0} のホスト鍵を承認しました。',
+    ssh_hk_clear: '鍵を忘れる',
+    ssh_hk_clear_confirm: '{0} のホスト鍵を忘れますか? 鍵を承認するまで接続しません。',
+    ssh_hk_cleared: '{0} のホスト鍵を忘れました。',
+    ssh_added: 'SSH 接続先 {0} を追加しました。',
+    ssh_saved: 'SSH 接続先 {0} を保存しました。',
+    ssh_deleted: 'SSH 接続先 {0} を削除しました。',
+    ssh_delete_confirm: 'SSH 接続先 {0} を削除しますか?',
+    ssh_load_fail: 'SSH 接続先を読み込めませんでした: {0}',
     set_tab_account: 'アカウント',
     set_tab_service: 'サービス',
     set_tab_logs: 'ログ',
@@ -2960,15 +3189,15 @@ const i18n = {
     users_relogin: 'アカウントが変更されました。もう一度ログインしてください。',
     set_tab_backup: 'バックアップ',
     backup_export_title: '設定のエクスポート',
-    backup_export_desc: '一般・ログ・HTTPS・アップデート タブの値とすべてのメールアラートルールを 1 つのファイルに保存します。ユーザーと HTTPS 証明書は含まれません。',
-    backup_export_warn: 'ファイルの中にはアラートルールの SMTP パスワードが読める形で入っています。それを守るのはファイルのパスワードだけなので、ファイルは安全な場所に置き、パスワードは別に保管してください。',
+    backup_export_desc: '一般・ログ・HTTPS・アップデート タブの値、すべてのメールアラートルール、すべての SSH 接続先を 1 つのファイルに保存します。ユーザーと HTTPS 証明書は含まれません。',
+    backup_export_warn: 'ファイルの中にはアラートルールの SMTP パスワードと、SSH 接続先のパスワード・秘密鍵・パスフレーズが読める形で入っています。それを守るのはファイルのパスワードだけなので、ファイルは安全な場所に置き、パスワードは別に保管してください。',
     backup_file_pass: 'ファイルのパスワード',
     backup_file_pass_hint: 'ファイルを暗号化します。どこにも保存されないため、パスワードを忘れると Net Finder を含め誰もそのファイルを開けません。',
     backup_cur_hint: '本人確認のための、自分のアカウントのパスワードです。',
     backup_export_btn: 'エクスポート',
-    backup_exported: '{0} として保存しました。ファイル内のアラートルール: {1} 件。',
+    backup_exported: '{0} として保存しました。ファイル内のアラートルール: {1} 件、SSH 接続先: {2} 件。',
     backup_import_title: '設定のインポート',
-    backup_import_desc: 'ファイルの設定が現在の設定を置き換え、ファイルのアラートルールが現在のアラートルールをすべて置き換えます。ユーザーと HTTPS 証明書はそのままです。コマンドラインで指定した値と、このマシンにないインターフェースはスキップします。',
+    backup_import_desc: 'ファイルの設定が現在の設定を置き換え、ファイルのアラートルールが現在のアラートルールを、ファイルの SSH 接続先が現在の SSH 接続先をすべて置き換えます (SSH 接続先ができる前にエクスポートしたファイルでは SSH 接続先はそのままです)。ユーザーと HTTPS 証明書はそのままです。コマンドラインで指定した値と、このマシンにないインターフェースはスキップします。',
     backup_file: '設定ファイル',
     backup_drop: '設定ファイル (.nfsettings) をここにドラッグするか、クリックして選択してください',
     backup_chosen: '選択したファイル: {0}',
@@ -2977,11 +3206,12 @@ const i18n = {
     backup_import_btn: 'インポート',
     backup_need_file: '設定ファイルを選択してください。',
     backup_need_file_pass: 'ファイルのパスワードを入力してください。',
-    backup_import_confirm: 'このファイルをインポートしますか? ファイルの設定が現在の設定を置き換え、ファイルのアラートルールが現在のアラートルールをすべて置き換えます。',
+    backup_import_confirm: 'このファイルをインポートしますか? ファイルの設定が現在の設定を置き換え、ファイルのアラートルールと SSH 接続先が現在のものをすべて置き換えます。',
     backup_imported: 'インポートしました。',
     backup_result_title: 'インポートの結果',
     backup_result_from: '{0} が {1} にエクスポートしたファイルです。',
     backup_result_alerts: 'インポートしたアラートルール: {0} 件。既存のアラートルールを置き換えました。',
+    backup_result_ssh: 'インポートした SSH 接続先: {0} 件。既存の SSH 接続先を置き換えました。',
     backup_result_changed: '変更された設定: {0} 件',
     backup_result_no_change: '変更された設定はありません。ファイルの値は現在の値と同じです。',
     backup_result_skipped: 'スキップした設定:',
@@ -3391,6 +3621,62 @@ const i18n = {
     set_title: '设置',
     set_tab_general: '常规',
     set_tab_alerts: '告警',
+    set_tab_ssh: 'SSH 采集',
+    ssh_title: 'SSH 目标',
+    ssh_desc: 'Net Finder 通过 SSH 登录这些机器，采集它们在自己链路上看到的主机。密码、私钥和密钥口令加密保存，不会再次显示。',
+    ssh_none: '还没有 SSH 目标。',
+    ssh_add_btn: '添加目标',
+    ssh_add_title: '添加 SSH 目标',
+    ssh_edit_title: '修改 SSH 目标 {0}',
+    ssh_name: '名称',
+    ssh_address: '地址',
+    ssh_port: '端口',
+    ssh_user: '账户',
+    ssh_kind: '类型',
+    ssh_kind_auto: '自动识别',
+    ssh_kind_linux: 'Linux',
+    ssh_kind_netdev: '网络设备',
+    ssh_kind_hint: '网络设备：Cisco IOS 及兼容型号、Juniper、Huawei、H3C、Aruba、MikroTik。',
+    ssh_description: '说明',
+    ssh_enabled: '从此目标采集',
+    ssh_pass: '密码',
+    ssh_key: '私钥 (PEM)',
+    ssh_key_pass: '密钥口令',
+    ssh_auth_hint: '请至少输入密码或私钥之一。',
+    ssh_secret_set: '已保存。留空则保持不变，输入新值则替换。',
+    ssh_secret_unset: '未保存。',
+    ssh_secret_clear: '删除已保存的值',
+    ssh_jumps: '跳板主机',
+    ssh_jumps_hint: '按此顺序经由已登记的其他目标连接。不使用跳板目标自身的跳板主机。',
+    ssh_jumps_none: '无：直接连接。',
+    ssh_jump_choose: '选择目标...',
+    ssh_jump_add: '添加',
+    ssh_jump_up: '上移',
+    ssh_jump_down: '下移',
+    ssh_jump_remove: '移除',
+    ssh_via: '经由 {0}',
+    ssh_on: '开',
+    ssh_off: '关',
+    ssh_hk: '主机密钥',
+    ssh_hk_state_trusted: '密钥已批准',
+    ssh_hk_state_none: '无密钥',
+    ssh_hk_state_pending: '密钥待批准',
+    ssh_hk_state_changed: '密钥已变化',
+    ssh_hk_trusted: '已批准的密钥：{0}',
+    ssh_hk_none: '尚无已批准的密钥。首次连接时服务器提供的密钥会在这里等待批准，在此之前不会采集。',
+    ssh_hk_pending: '服务器提供的密钥：{0}',
+    ssh_hk_changed: '服务器提供的密钥与已批准的不同。可能已重装，也可能中间有其他东西。请先在服务器上核对指纹再批准。',
+    ssh_hk_approve: '批准',
+    ssh_hk_approve_confirm: '信任 {1} 的主机密钥 {0} 吗？请与在服务器上看到的指纹（对主机密钥文件执行 ssh-keygen -lf）比较。',
+    ssh_hk_approved: '已批准 {0} 的主机密钥。',
+    ssh_hk_clear: '忘记密钥',
+    ssh_hk_clear_confirm: '忘记 {0} 的主机密钥吗？在重新批准密钥之前不会连接。',
+    ssh_hk_cleared: '已忘记 {0} 的主机密钥。',
+    ssh_added: '已添加 SSH 目标 {0}。',
+    ssh_saved: '已保存 SSH 目标 {0}。',
+    ssh_deleted: '已删除 SSH 目标 {0}。',
+    ssh_delete_confirm: '删除 SSH 目标 {0}？',
+    ssh_load_fail: '无法加载 SSH 目标：{0}',
     set_tab_account: '账户',
     set_tab_service: '服务',
     set_tab_logs: '日志',
@@ -3423,15 +3709,15 @@ const i18n = {
     users_relogin: '你的账户已更改，请重新登录。',
     set_tab_backup: '备份',
     backup_export_title: '导出设置',
-    backup_export_desc: '将常规、日志、HTTPS、更新标签页的值和所有邮件告警规则保存到一个文件中。用户和 HTTPS 证书不包含在内。',
-    backup_export_warn: '文件内以可读形式包含告警规则的 SMTP 密码。保护它们的只有文件密码，请将文件存放在安全的地方，并与密码分开保管。',
+    backup_export_desc: '将常规、日志、HTTPS、更新标签页的值、所有邮件告警规则和所有 SSH 目标保存到一个文件中。用户和 HTTPS 证书不包含在内。',
+    backup_export_warn: '文件内以可读形式包含告警规则的 SMTP 密码以及 SSH 目标的密码、私钥和密钥口令。保护它们的只有文件密码，请将文件存放在安全的地方，并与密码分开保管。',
     backup_file_pass: '文件密码',
     backup_file_pass_hint: '用于加密文件。它不会保存在任何地方，忘记密码后包括 Net Finder 在内谁都无法打开该文件。',
     backup_cur_hint: '输入你自己的账户密码以确认身份。',
     backup_export_btn: '导出',
-    backup_exported: '已保存为 {0}。文件中的告警规则：{1} 条。',
+    backup_exported: '已保存为 {0}。文件中的告警规则：{1} 条，SSH 目标：{2} 个。',
     backup_import_title: '导入设置',
-    backup_import_desc: '文件中的设置会替换当前设置，文件中的告警规则会替换当前所有告警规则。用户和 HTTPS 证书保持不变。通过命令行指定的值以及本机没有的网络接口会被跳过。',
+    backup_import_desc: '文件中的设置会替换当前设置，文件中的告警规则会替换当前所有告警规则，文件中的 SSH 目标会替换当前所有 SSH 目标（在有 SSH 目标之前导出的文件不会改动 SSH 目标）。用户和 HTTPS 证书保持不变。通过命令行指定的值以及本机没有的网络接口会被跳过。',
     backup_file: '设置文件',
     backup_drop: '将设置文件 (.nfsettings) 拖到这里，或点击选择',
     backup_chosen: '已选择：{0}',
@@ -3440,11 +3726,12 @@ const i18n = {
     backup_import_btn: '导入',
     backup_need_file: '请选择设置文件。',
     backup_need_file_pass: '请输入文件密码。',
-    backup_import_confirm: '导入此文件吗? 文件中的设置会替换当前设置，文件中的告警规则会替换当前所有告警规则。',
+    backup_import_confirm: '导入此文件吗? 文件中的设置会替换当前设置，文件中的告警规则和 SSH 目标会替换当前所有告警规则和 SSH 目标。',
     backup_imported: '已导入。',
     backup_result_title: '导入结果',
     backup_result_from: '由 {0} 于 {1} 导出的文件。',
     backup_result_alerts: '已导入告警规则：{0} 条，已替换原有的告警规则。',
+    backup_result_ssh: '已导入 SSH 目标：{0} 个，已替换原有的 SSH 目标。',
     backup_result_changed: '已更改的设置：{0} 项',
     backup_result_no_change: '没有设置被更改，文件中的值与当前值相同。',
     backup_result_skipped: '已跳过的设置：',
@@ -3715,6 +4002,7 @@ function applyLanguage() {
   if (settingsTabOpen === 'logs') renderLogs();
   if (settingsTabOpen === 'https') { renderCertificate(); renderHTTPSRunning(); }
   if (settingsTabOpen === 'users') renderUsers();
+  if (settingsTabOpen === 'ssh') renderSSHTab();
   if (settingsTabOpen === 'backup') renderBackupResult();
   if (settingsTabOpen === 'update') renderUpdate();
   if (compareResult) renderCompare();
@@ -4167,6 +4455,287 @@ async function afterUserChange(u, text) {
   await loadUsers();
 }
 
+// -- SSH collection tab --
+// The targets come from /api/ssh-targets without their secrets: each says
+// only whether a password, a key and a passphrase are stored. The form sends
+// a secret only when one is typed; left empty it keeps the stored one, and
+// its Remove box clears it. sshEditing is the id of the target in the form,
+// 0 for a new one and null when the form is closed.
+let sshTargets = [];
+let sshEditing = null;
+let sshJumps = [];
+const sshSecrets = [['password', 'passwordSet'], ['privateKey', 'keySet'], ['keyPassphrase', 'passphraseSet']];
+const sshFieldNames = ['name', 'address', 'port', 'user', 'kind', 'description', 'password', 'privateKey', 'keyPassphrase', 'jumps'];
+
+// sshFieldLabel is the i18n key of the label of a field the API names.
+function sshFieldLabel(field) {
+  if (field === 'privateKey') return 'ssh_key';
+  if (field === 'keyPassphrase') return 'ssh_key_pass';
+  if (field === 'password') return 'ssh_pass';
+  return 'ssh_' + field;
+}
+
+async function openSSHSettings() {
+  authMsg('sshListMsg', true, '');
+  closeSSHEdit();
+  await loadSSHTargets();
+}
+
+async function loadSSHTargets() {
+  try {
+    const r = await api('/api/ssh-targets');
+    let d = null;
+    try { d = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error((d && d.error) || String(r.status));
+    sshTargets = Array.isArray(d) ? d : [];
+  } catch (e) {
+    sshTargets = [];
+    authMsg('sshListMsg', false, t('ssh_load_fail').replace('{0}', e.message));
+  }
+  renderSSHTab();
+}
+
+function sshTargetName(id) {
+  const tg = sshTargets.find(x => x.id === id);
+  return tg ? tg.name : '#' + id;
+}
+
+function sshAddr(tg) {
+  const host = tg.address.indexOf(':') >= 0 ? '[' + tg.address + ']' : tg.address;
+  return tg.user + '@' + host + ':' + tg.port;
+}
+
+// sshHostKeyState names where the host key of tg stands: trusted, none yet,
+// waiting for a first approval, or changed (another key than the trusted one).
+function sshHostKeyState(tg) {
+  if (tg.pendingHostKeyFingerprint) return tg.hostKeyFingerprint ? 'changed' : 'pending';
+  return tg.hostKeyFingerprint ? 'trusted' : 'none';
+}
+
+function renderSSHTab() {
+  renderSSHList();
+  if (sshEditing === null) return;
+  renderSSHEditTitle();
+  renderSSHHostKey();
+  renderSSHJumps();
+}
+
+function renderSSHEditTitle() {
+  const tg = sshEditing ? sshTargets.find(x => x.id === sshEditing) : null;
+  document.getElementById('sshEditTitle').textContent = tg ? t('ssh_edit_title').replace('{0}', tg.name) : t('ssh_add_title');
+}
+
+function renderSSHList() {
+  const muted = 'font-size:12px;color:var(--text-muted)';
+  const stateColor = { trusted: 'var(--ok)', none: 'var(--text-muted)', pending: 'var(--warn)', changed: 'var(--danger)' };
+  const box = document.getElementById('sshList');
+  if (!sshTargets.length) { box.innerHTML = '<div class="field-hint">' + esc(t('ssh_none')) + '</div>'; return; }
+  box.innerHTML = sshTargets.map(tg => {
+    const st = sshHostKeyState(tg);
+    const via = tg.jumps.length ? ' ' + t('ssh_via').replace('{0}', tg.jumps.map(sshTargetName).join(' > ')) : '';
+    let line2 = esc(sshAddr(tg) + via) + ' &middot; ' + esc(t('ssh_kind_' + tg.kind)) + ' &middot; ' + esc(t(tg.enabled ? 'ssh_on' : 'ssh_off'))
+      + ' &middot; <span style="color:' + stateColor[st] + '">' + esc(t('ssh_hk_state_' + st)) + '</span>';
+    if (tg.pendingHostKeyFingerprint) line2 += '<br><span class="cert-fp">' + esc(tg.pendingHostKeyFingerprint) + '</span>';
+    return '<div class="alert-list-item" data-ssh-id="' + tg.id + '"><div class="alert-info"><strong>' + esc(tg.name) + '</strong>'
+      + (tg.description ? ' <span style="' + muted + '">' + esc(tg.description) + '</span>' : '')
+      + '<br><span style="' + muted + '">' + line2 + '</span></div>'
+      + '<div style="display:flex;gap:4px">'
+      + (tg.pendingHostKeyFingerprint ? '<button class="btn-sm btn-warning" onclick="approveSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_approve')) + '</button>' : '')
+      + '<button class="btn-sm btn-primary" onclick="editSSHTarget(' + tg.id + ')">' + esc(t('btn_edit')) + '</button></div></div>';
+  }).join('');
+}
+
+function editSSHTarget(id) {
+  const tg = id ? sshTargets.find(x => x.id === id) : null;
+  if (id && !tg) return;
+  sshEditing = id;
+  const v = (name, val) => { document.getElementById('ssh-' + name).value = val; };
+  v('name', tg ? tg.name : '');
+  v('address', tg ? tg.address : '');
+  v('port', tg ? String(tg.port) : '');
+  v('user', tg ? tg.user : '');
+  v('kind', tg ? tg.kind : 'auto');
+  v('description', tg ? tg.description : '');
+  document.getElementById('ssh-enabled').checked = tg ? tg.enabled : true;
+  for (const [name, flag] of sshSecrets) {
+    v(name, '');
+    const set = !!(tg && tg[flag]);
+    const state = document.getElementById('ssh-' + name + '-state');
+    state.textContent = tg ? t(set ? 'ssh_secret_set' : 'ssh_secret_unset') : '';
+    if (tg) state.dataset.i18n = set ? 'ssh_secret_set' : 'ssh_secret_unset'; else delete state.dataset.i18n;
+    document.getElementById('ssh-' + name + '-clear').checked = false;
+    document.getElementById('ssh-' + name + '-clearbox').style.display = set ? '' : 'none';
+  }
+  sshJumps = tg ? tg.jumps.slice() : [];
+  renderSSHEditTitle();
+  document.getElementById('btnSSHDelete').style.display = tg ? '' : 'none';
+  markSSHField('');
+  authMsg('sshEditMsg', true, '');
+  document.getElementById('sshEditBox').style.display = '';
+  renderSSHHostKey();
+  renderSSHJumps();
+  document.getElementById('ssh-name').focus();
+}
+
+function closeSSHEdit() {
+  sshEditing = null;
+  sshJumps = [];
+  for (const [name] of sshSecrets) document.getElementById('ssh-' + name).value = '';
+  authMsg('sshEditMsg', true, '');
+  document.getElementById('sshEditBox').style.display = 'none';
+}
+
+// renderSSHHostKey shows, for the target in the form, the trusted key and
+// the one waiting, with Approve for a waiting key and Forget for any.
+function renderSSHHostKey() {
+  const box = document.getElementById('sshHostKeyBox');
+  const tg = sshEditing ? sshTargets.find(x => x.id === sshEditing) : null;
+  if (!tg) { box.innerHTML = ''; return; }
+  const st = sshHostKeyState(tg);
+  const fp = s => '<span class="cert-fp">' + esc(s) + '</span>';
+  let html = '<div class="ssh-hk" id="sshHostKey"><div class="form-label">' + esc(t('ssh_hk')) + '</div>';
+  if (tg.hostKeyFingerprint) html += '<div>' + esc(t('ssh_hk_trusted')).replace('{0}', fp(tg.hostKeyFingerprint)) + '</div>';
+  if (st === 'none') html += '<div class="field-hint">' + esc(t('ssh_hk_none')) + '</div>';
+  if (st === 'changed') html += '<div class="alert-msg alert-msg-err">' + esc(t('ssh_hk_changed')) + '</div>';
+  if (tg.pendingHostKeyFingerprint) html += '<div style="margin-top:4px">' + esc(t('ssh_hk_pending')).replace('{0}', fp(tg.pendingHostKeyFingerprint)) + '</div>';
+  const buttons = (tg.pendingHostKeyFingerprint ? '<button class="btn btn-warning" type="button" id="btnSSHApprove" onclick="approveSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_approve')) + '</button>' : '')
+    + (st !== 'none' ? '<button class="btn" type="button" onclick="clearSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_clear')) + '</button>' : '');
+  if (buttons) html += '<div class="settings-actions">' + buttons + '</div>';
+  box.innerHTML = html + '<div id="sshHostKeyMsg"></div></div>';
+}
+
+function renderSSHJumps() {
+  const list = document.getElementById('ssh-jumps');
+  list.innerHTML = sshJumps.length ? sshJumps.map((id, i) =>
+    '<div class="ssh-jump-row"><span class="ssh-jump-name">' + (i + 1) + '. ' + esc(sshTargetName(id)) + '</span>'
+    + '<button type="button" class="btn-sm" onclick="moveSSHJump(' + i + ', -1)"' + (i === 0 ? ' disabled' : '') + '>' + esc(t('ssh_jump_up')) + '</button>'
+    + '<button type="button" class="btn-sm" onclick="moveSSHJump(' + i + ', 1)"' + (i === sshJumps.length - 1 ? ' disabled' : '') + '>' + esc(t('ssh_jump_down')) + '</button>'
+    + '<button type="button" class="btn-sm" onclick="removeSSHJump(' + i + ')">' + esc(t('ssh_jump_remove')) + '</button></div>').join('')
+    : '<div class="field-hint" style="margin:0 0 6px">' + esc(t('ssh_jumps_none')) + '</div>';
+  const choices = sshTargets.filter(x => x.id !== sshEditing && !sshJumps.includes(x.id));
+  document.getElementById('ssh-jumpAdd').innerHTML = '<option value="">' + esc(t('ssh_jump_choose')) + '</option>'
+    + choices.map(x => '<option value="' + x.id + '">' + esc(x.name + ' (' + sshAddr(x) + ')') + '</option>').join('');
+}
+
+function addSSHJump() {
+  const id = parseInt(document.getElementById('ssh-jumpAdd').value, 10);
+  if (!id || sshJumps.includes(id)) return;
+  sshJumps.push(id);
+  renderSSHJumps();
+}
+
+function moveSSHJump(i, by) {
+  const j = i + by;
+  if (j < 0 || j >= sshJumps.length) return;
+  [sshJumps[i], sshJumps[j]] = [sshJumps[j], sshJumps[i]];
+  renderSSHJumps();
+}
+
+function removeSSHJump(i) {
+  sshJumps.splice(i, 1);
+  renderSSHJumps();
+}
+
+function markSSHField(field) {
+  document.querySelectorAll('#sshForm .form-input').forEach(el => el.classList.remove('field-error'));
+  const el = field && document.getElementById(field === 'jumps' ? 'ssh-jumpAdd' : 'ssh-' + field);
+  if (el) { el.classList.add('field-error'); el.focus(); }
+}
+
+function sshErrorText(res) {
+  const field = res.data.field || '';
+  const detail = res.data.error || String(res.status);
+  if (sshFieldNames.includes(field)) return t('set_err_field').replace('{0}', t(sshFieldLabel(field))).replace('{1}', detail);
+  return t('auth_error').replace('{0}', detail);
+}
+
+async function saveSSHTarget() {
+  if (sshEditing === null) return;
+  const val = name => document.getElementById('ssh-' + name).value;
+  const port = val('port').trim();
+  if (port && !/^\d+$/.test(port)) {
+    markSSHField('port');
+    authMsg('sshEditMsg', false, t('set_err_field').replace('{0}', t('ssh_port')).replace('{1}', t('set_err_int')));
+    return;
+  }
+  const body = { name: val('name'), address: val('address'), port: port ? parseInt(port, 10) : 0, user: val('user'),
+    kind: val('kind'), description: val('description'), enabled: document.getElementById('ssh-enabled').checked, jumps: sshJumps.slice() };
+  for (const [name] of sshSecrets) {
+    const v = val(name);
+    if (v) body[name] = v;
+    else if (document.getElementById('ssh-' + name + '-clear').checked) body['clear' + name[0].toUpperCase() + name.slice(1)] = true;
+  }
+  const editing = sshEditing;
+  const btn = document.getElementById('btnSSHSave');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON(editing ? '/api/ssh-targets/' + editing : '/api/ssh-targets', editing ? 'PUT' : 'POST', body);
+    if (res.status !== 200) {
+      markSSHField(res.data.field || '');
+      authMsg('sshEditMsg', false, sshErrorText(res));
+      return;
+    }
+    closeSSHEdit();
+    await loadSSHTargets();
+    authMsg('sshListMsg', true, t(editing ? 'ssh_saved' : 'ssh_added').replace('{0}', res.data.name));
+  } catch (e) {
+    authMsg('sshEditMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteSSHTarget() {
+  const tg = sshTargets.find(x => x.id === sshEditing);
+  if (!tg) return;
+  if (!confirm(t('ssh_delete_confirm').replace('{0}', tg.name))) return;
+  const btn = document.getElementById('btnSSHDelete');
+  btn.disabled = true;
+  try {
+    const res = await apiJSON('/api/ssh-targets/' + tg.id, 'DELETE');
+    if (res.status !== 200) { authMsg('sshEditMsg', false, sshErrorText(res)); return; }
+    closeSSHEdit();
+    await loadSSHTargets();
+    authMsg('sshListMsg', true, t('ssh_deleted').replace('{0}', tg.name));
+  } catch (e) {
+    authMsg('sshEditMsg', false, t('auth_error').replace('{0}', e.message));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// sshHostKeyRequest sends an approval or a forget and shows the outcome
+// where it was asked from: the form when the target is open in it, else the
+// list.
+async function sshHostKeyRequest(id, method, body, okKey) {
+  const tg = sshTargets.find(x => x.id === id);
+  const msgId = sshEditing === id ? 'sshHostKeyMsg' : 'sshListMsg';
+  try {
+    const res = await apiJSON('/api/ssh-targets/' + id + '/host-key', method, body);
+    if (res.status !== 200) { authMsg(msgId, false, sshErrorText(res)); return; }
+    const i = sshTargets.findIndex(x => x.id === id);
+    if (i >= 0) sshTargets[i] = res.data;
+    renderSSHTab();
+    authMsg(sshEditing === id ? 'sshHostKeyMsg' : 'sshListMsg', true, t(okKey).replace('{0}', tg ? tg.name : id));
+  } catch (e) {
+    authMsg(msgId, false, t('auth_error').replace('{0}', e.message));
+  }
+}
+
+function approveSSHHostKey(id) {
+  const tg = sshTargets.find(x => x.id === id);
+  if (!tg || !tg.pendingHostKeyFingerprint) return;
+  if (!confirm(t('ssh_hk_approve_confirm').replace('{0}', tg.pendingHostKeyFingerprint).replace('{1}', tg.name))) return;
+  sshHostKeyRequest(id, 'POST', { fingerprint: tg.pendingHostKeyFingerprint }, 'ssh_hk_approved');
+}
+
+function clearSSHHostKey(id) {
+  const tg = sshTargets.find(x => x.id === id);
+  if (!tg) return;
+  if (!confirm(t('ssh_hk_clear_confirm').replace('{0}', tg.name))) return;
+  sshHostKeyRequest(id, 'DELETE', undefined, 'ssh_hk_cleared');
+}
+
 // -- Backup tab --
 // The export hands the sealed file the server answers to the browser to save;
 // the import reads a chosen file as text and sends it back with its password.
@@ -4223,7 +4792,7 @@ async function exportSettingsFile() {
     const name = backupFileName(res.data.exportedAt);
     downloadText(name, 'application/octet-stream', res.data.file);
     ['bkExpPass', 'bkExpPass2', 'bkExpCur'].forEach(id => { document.getElementById(id).value = ''; });
-    authMsg('backupExportMsg', true, t('backup_exported').replace('{0}', name).replace('{1}', res.data.alerts || 0));
+    authMsg('backupExportMsg', true, t('backup_exported').replace('{0}', name).replace('{1}', res.data.alerts || 0).replace('{2}', res.data.sshTargets || 0));
   } catch (e) {
     authMsg('backupExportMsg', false, t('auth_error').replace('{0}', e.message));
   } finally {
@@ -4294,7 +4863,8 @@ function renderBackupResult() {
   const locked = (settingsState && settingsState.locked) || [];
   let html = '<div class="cmp-section" style="margin-top:16px"><h4>' + esc(t('backup_result_title')) + '</h4>'
     + '<p class="field-hint">' + esc(t('backup_result_from').replace('{0}', r.exportedBy || '?').replace('{1}', r.exportedAt ? fmtCertTime(r.exportedAt) : '?')) + '</p>'
-    + '<p>' + esc(t('backup_result_alerts').replace('{0}', r.alerts || 0)) + '</p>';
+    + '<p>' + esc(t('backup_result_alerts').replace('{0}', r.alerts || 0)) + '</p>'
+    + (r.sshTargets !== undefined ? '<p>' + esc(t('backup_result_ssh').replace('{0}', r.sshTargets)) + '</p>' : '');
   if (changes.length) {
     html += '<p>' + esc(t('backup_result_changed').replace('{0}', changes.length)) + '</p>'
       + cmpTable([t('set_col_name'), t('backup_col_before'), t('backup_col_after'), t('backup_col_applied')],
@@ -4810,6 +5380,7 @@ const settingsTabs = [
   { id: 'general', label: 'set_tab_general', role: 'admin', open: loadGeneralSettings },
   { id: 'logs', label: 'set_tab_logs', role: 'admin', open: openLogSettings },
   { id: 'alerts', label: 'set_tab_alerts', role: 'operator', open: openAlertSettings },
+  { id: 'ssh', label: 'set_tab_ssh', role: 'admin', open: openSSHSettings },
   { id: 'https', label: 'set_tab_https', role: 'admin', open: openHTTPSSettings },
   { id: 'account', label: 'set_tab_account', role: 'viewer', open: openAccountSettings },
   { id: 'users', label: 'set_tab_users', role: 'admin', open: openUserSettings },
@@ -5344,13 +5915,13 @@ async function installCertificate() {
   }
 }
 
-function readPemFile(targetId) {
+function readPemFile(targetId, msgId) {
   const input = document.getElementById('pemFile');
   input.value = '';
   input.onchange = async () => {
     const f = input.files && input.files[0];
     if (!f) return;
-    if (f.size > 64 * 1024) { authMsg('installMsg', false, t('https_file_too_big')); return; }
+    if (f.size > 64 * 1024) { authMsg(msgId || 'installMsg', false, t('https_file_too_big')); return; }
     document.getElementById(targetId).value = await f.text();
   };
   input.click();

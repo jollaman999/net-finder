@@ -16,6 +16,7 @@ import (
 	"net-finder/internal/models"
 	"net-finder/internal/scanner"
 	"net-finder/internal/settings"
+	"net-finder/internal/sshtarget"
 	"net-finder/internal/tlscert"
 )
 
@@ -41,6 +42,10 @@ type Config struct {
 
 	// Update serves the Update tab of Settings; nil leaves it out.
 	Update *UpdateHandler
+
+	// SSHTargets serves the SSH collection tab of Settings and goes into the
+	// settings export; nil leaves both out.
+	SSHTargets *sshtarget.Store
 }
 
 // StartWebServer starts the HTTP server with API endpoints
@@ -51,8 +56,11 @@ func StartWebServer(cfg Config) error {
 	registerAuth(mux, am)
 	newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked).register(mux)
 	registerLogs(mux)
-	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, locked: cfg.Locked, running: cfg.Running, version: version,
+	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, targets: cfg.SSHTargets, locked: cfg.Locked, running: cfg.Running, version: version,
 		ifaceExists: settings.InterfaceExists, setLevel: logx.SetLevel}).register(mux)
+	if cfg.SSHTargets != nil {
+		(&sshTargetAPI{st: cfg.SSHTargets}).register(mux)
+	}
 	if cfg.Update != nil {
 		cfg.Update.register(mux, am)
 	}

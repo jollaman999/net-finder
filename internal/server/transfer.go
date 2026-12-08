@@ -16,17 +16,19 @@ import (
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/settings"
+	"net-finder/internal/sshtarget"
 )
 
-// The settings export and import carry the settings and the email alert
-// rules from one installation to another as a file sealed with a password
-// the caller picks, in tunnel-manager's format (crypto.EncryptWithPassword).
-// The users and the HTTPS certificate are not in it.
+// The settings export and import carry the settings, the email alert rules
+// and the SSH targets from one installation to another as a file sealed with
+// a password the caller picks, in tunnel-manager's format
+// (crypto.EncryptWithPassword). The users and the HTTPS certificate are not
+// in it.
 //
 // Both are POSTs: the password is in the body, and a password in a URL ends
 // up in access logs and browser history. Both ask for the account password
-// again, since the file holds in the clear the SMTP passwords the database
-// keeps sealed.
+// again, since the file holds in the clear the SMTP passwords and the SSH
+// target secrets the database keeps sealed.
 
 // transferFormatVersion is written into every file and checked on import, so
 // a file of a later layout is refused instead of read as far as it parses.
@@ -44,16 +46,22 @@ type transferFile struct {
 }
 
 // settingsContent is the content of a settings file. The alert rules carry
-// their SMTP passwords in the clear; the file as a whole is sealed.
+// their SMTP passwords and the SSH targets their secrets in the clear; the
+// file as a whole is sealed. A file without sshTargets (written before they
+// existed) leaves the SSH targets as they are on import.
 type settingsContent struct {
-	Settings json.RawMessage      `json:"settings"`
-	Alerts   []models.AlertConfig `json:"alerts"`
+	Settings   json.RawMessage      `json:"settings"`
+	Alerts     []models.AlertConfig `json:"alerts"`
+	SSHTargets []sshtarget.Exported `json:"sshTargets"`
 }
 
 type transferAPI struct {
-	am      *auth.Manager
-	st      *settings.Store
-	alerts  *alert.AlertManager
+	am     *auth.Manager
+	st     *settings.Store
+	alerts *alert.AlertManager
+	// targets is nil where the SSH targets are not served; they are then
+	// neither exported nor imported.
+	targets *sshtarget.Store
 	locked  []string
 	running settings.Settings // values the process started with
 	version string
@@ -112,7 +120,15 @@ func (a *transferAPI) exportSettings(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	content, err := json.Marshal(settingsContent{Settings: cur, Alerts: a.alerts.GetConfigs()})
+	var targets []sshtarget.Exported
+	if a.targets != nil {
+		if targets, err = a.targets.Export(); err != nil {
+			logx.Errorf("Settings export: %v", err)
+			jsonError(w, http.StatusInternalServerError, "could not read the SSH targets")
+			return
+		}
+	}
+	content, err := json.Marshal(settingsContent{Settings: cur, Alerts: a.alerts.GetConfigs(), SSHTargets: targets})
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -130,7 +146,7 @@ func (a *transferAPI) exportSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logx.Infof("Settings exported by %q from %s", sessionFrom(r).Username, clientIP(r))
-	writeJSON(w, map[string]any{"kind": transferKindSettings, "file": sealed, "exportedAt": now, "alerts": len(a.alerts.GetConfigs())})
+	writeJSON(w, map[string]any{"kind": transferKindSettings, "file": sealed, "exportedAt": now, "alerts": len(a.alerts.GetConfigs()), "sshTargets": len(targets)})
 }
 
 func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
@@ -187,6 +203,13 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	importTargets := c.SSHTargets != nil && a.targets != nil
+	if importTargets {
+		if err := a.targets.CheckImport(c.SSHTargets); err != nil {
+			jsonError(w, http.StatusBadRequest, "in the file: "+err.Error())
+			return
+		}
+	}
 	patch, skipped, err := a.patchFrom(c.Settings)
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, "the settings in the file are damaged")
@@ -196,6 +219,7 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	before := a.st.Get()
+	beforeAlerts := a.alerts.GetConfigs()
 	stored, changes, err := a.st.Update(patch, a.locked, a.ifaceExists)
 	if err != nil {
 		var fe *settings.FieldError
@@ -208,16 +232,29 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := a.alerts.ReplaceConfigs(c.Alerts); err != nil {
-		// Put the settings back, so a failed import changes nothing.
+	// Put the settings back, so a failed import changes nothing.
+	putBack := func(err error) {
 		if back, _, perr := a.patchFrom(mustJSON(before)); perr == nil {
 			if _, _, uerr := a.st.Update(back, a.locked, func(string) bool { return true }); uerr != nil {
-				logx.Errorf("Settings import: the rules failed (%v) and the settings could not be put back: %v", err, uerr)
+				logx.Errorf("Settings import: %v, and the settings could not be put back: %v", err, uerr)
 			}
 		}
 		logx.Errorf("Settings import: %v", err)
+	}
+	if err := a.alerts.ReplaceConfigs(c.Alerts); err != nil {
+		putBack(err)
 		jsonError(w, http.StatusInternalServerError, "could not store the alert rules; nothing was imported")
 		return
+	}
+	if importTargets {
+		if err := a.targets.Import(c.SSHTargets); err != nil {
+			if aerr := a.alerts.ReplaceConfigs(beforeAlerts); aerr != nil {
+				logx.Errorf("Settings import: the alert rules could not be put back: %v", aerr)
+			}
+			putBack(err)
+			jsonError(w, http.StatusInternalServerError, "could not store the SSH targets; nothing was imported")
+			return
+		}
 	}
 	for _, ch := range changes {
 		if ch.Name == "log.level" && a.setLevel != nil {
@@ -227,10 +264,23 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	applyScanExclude(changes, stored)
-	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts))
+	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules, SSH targets %s", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts), importedCount(importTargets, len(c.SSHTargets)))
 	restart := len(settings.PendingRestart(a.running, stored, a.locked)) > 0
-	writeJSON(w, map[string]any{"status": "ok", "changes": changes, "skipped": skipped,
-		"alerts": len(c.Alerts), "restartRequired": restart, "exportedAt": f.ExportedAt, "exportedBy": f.ExportedBy})
+	out := map[string]any{"status": "ok", "changes": changes, "skipped": skipped,
+		"alerts": len(c.Alerts), "restartRequired": restart, "exportedAt": f.ExportedAt, "exportedBy": f.ExportedBy}
+	if importTargets {
+		out["sshTargets"] = len(c.SSHTargets)
+	}
+	writeJSON(w, out)
+}
+
+// importedCount says how many SSH targets an import stored, or that the file
+// had none to import.
+func importedCount(imported bool, n int) string {
+	if !imported {
+		return "not in the file"
+	}
+	return fmt.Sprint(n)
 }
 
 // minFilePassword is the shortest password a settings file is sealed with:

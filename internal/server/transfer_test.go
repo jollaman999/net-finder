@@ -18,6 +18,7 @@ import (
 	"net-finder/internal/auth"
 	"net-finder/internal/models"
 	"net-finder/internal/settings"
+	"net-finder/internal/sshtarget"
 )
 
 func newTransferServer(t *testing.T, locked []string) (*authClient, *settings.Store, *alert.AlertManager) {
@@ -36,9 +37,14 @@ func newTransferServer(t *testing.T, locked []string) (*authClient, *settings.St
 	if err != nil {
 		t.Fatal(err)
 	}
+	targets, err := sshtarget.New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastTargets = targets
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
-	(&transferAPI{am: am, st: st, alerts: alerts, locked: locked, version: "test", running: st.Get(),
+	(&transferAPI{am: am, st: st, alerts: alerts, targets: targets, locked: locked, version: "test", running: st.Get(),
 		ifaceExists: func(n string) bool { return n == "eth0" },
 		setLevel:    func(lv logx.Level) { lastLevel = lv }}).register(mux)
 	lastStore = store
@@ -140,8 +146,9 @@ func TestImportBodyLimit(t *testing.T) {
 }
 
 var (
-	lastLevel logx.Level
-	lastStore *db.Store
+	lastLevel   logx.Level
+	lastStore   *db.Store
+	lastTargets *sshtarget.Store
 )
 
 // exportFile exports the current settings with the test passwords.
@@ -233,5 +240,92 @@ func TestImportKeepsLostPasswordMark(t *testing.T) {
 	}
 	if err := alerts.DeleteConfig("nope"); !errors.Is(err, alert.ErrRuleNotFound) {
 		t.Fatalf("deleting a missing rule: %v", err)
+	}
+}
+
+// The SSH targets go into the file with their secrets and jump routes and
+// come back from it in place of the ones there.
+func TestExportImportSSHTargets(t *testing.T) {
+	a, _, _ := newTransferServer(t, nil)
+	jump, err := lastTargets.Create(sshtarget.Input{Name: "jump", Address: "192.0.2.1", User: "u", Password: "ssh secret one", Enabled: true}) // hook:allow (a fake test password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lastTargets.Create(sshtarget.Input{Name: "inner", Address: "198.51.100.7", User: "u", Password: "ssh secret two", Jumps: &[]uint{jump.ID}}); err != nil { // hook:allow (a fake test password)
+		t.Fatal(err)
+	}
+	code, out := a.do("POST", "/api/export/settings", `{"password":"file pass","accountPassword":"correct horse"}`, true) // hook:allow (a fake test password)
+	file, _ := out["file"].(string)
+	if code != 200 || out["sshTargets"] != float64(2) || strings.Contains(file, "ssh secret") {
+		t.Fatalf("export: %d %v", code, out)
+	}
+	if err := lastTargets.Import([]sshtarget.Exported{{Name: "other", Address: "203.0.113.9", User: "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	code, out = importFile(a, file)
+	if code != 200 || out["sshTargets"] != float64(2) {
+		t.Fatalf("import: %d %v", code, out)
+	}
+	list, _ := lastTargets.List()
+	if len(list) != 2 || list[0].Name != "inner" || list[1].Name != "jump" {
+		t.Fatalf("targets after import: %+v", list)
+	}
+	hops, err := lastTargets.Resolve(list[0].ID)
+	if err != nil || len(hops) != 2 || hops[0].Name != "jump" || hops[0].Password != "ssh secret one" || hops[1].Password != "ssh secret two" {
+		t.Fatalf("route after import: %v %v", hops, err)
+	}
+}
+
+// A file written before the SSH targets existed leaves them alone.
+func TestImportWithoutSSHTargetsKeepsThem(t *testing.T) {
+	a, _, _ := newTransferServer(t, nil)
+	if _, err := lastTargets.Create(sshtarget.Input{Name: "keep", Address: "192.0.2.1", User: "u", Password: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	content, _ := json.Marshal(map[string]any{"settings": map[string]any{"arpRate": 33}, "alerts": []any{}})
+	plain, _ := json.Marshal(transferFile{Kind: transferKindSettings, FormatVersion: transferFormatVersion, Content: content})
+	file, _ := crypto.EncryptWithPassword(string(plain), "file pass")
+	code, out := importFile(a, file)
+	if _, has := out["sshTargets"]; code != 200 || has {
+		t.Fatalf("import: %d %v", code, out)
+	}
+	if list, _ := lastTargets.List(); len(list) != 1 || list[0].Name != "keep" {
+		t.Errorf("targets after an import of an older file: %+v", list)
+	}
+}
+
+// A file whose SSH targets would be refused is refused whole; one whose
+// targets cannot be stored puts back the settings and the alert rules.
+func TestImportSSHTargetFailures(t *testing.T) {
+	a, st, alerts := newTransferServer(t, nil)
+	content, _ := json.Marshal(settingsContent{Settings: mustJSON(map[string]any{"arpRate": 33}),
+		SSHTargets: []sshtarget.Exported{{Name: "a", Address: "192.0.2.1", User: "u", Jumps: []string{"missing"}}}})
+	plain, _ := json.Marshal(transferFile{Kind: transferKindSettings, FormatVersion: transferFormatVersion, Content: content})
+	file, _ := crypto.EncryptWithPassword(string(plain), "file pass")
+	before := st.Get().ARPRate
+	if code, out := importFile(a, file); code != 400 || !strings.Contains(out["error"].(string), "jump route") {
+		t.Fatalf("import with a missing jump target: %d %v", code, out)
+	}
+	if got := st.Get().ARPRate; got != before {
+		t.Errorf("arpRate changed by a refused import: %d", got)
+	}
+
+	alerts.AddConfig(models.AlertConfig{ID: "r1", SmtpHost: "smtp.example.com", SmtpFrom: "a@example.com", SmtpTo: "b@example.com"})
+	lastTargets.Create(sshtarget.Input{Name: "t", Address: "192.0.2.1", User: "u", Password: "p"})
+	rate := 21
+	st.Update(settings.Patch{GeneralPatch: settings.GeneralPatch{ARPRate: &rate}}, nil, func(string) bool { return true })
+	file = exportFile(t, a)
+	other := 55
+	st.Update(settings.Patch{GeneralPatch: settings.GeneralPatch{ARPRate: &other}}, nil, func(string) bool { return true })
+	alerts.ReplaceConfigs(nil)
+	lastStore.DB.Exec("DROP TABLE ssh_target_jumps")
+	if code, out := importFile(a, file); code != 500 {
+		t.Fatalf("import with the jump table gone: %d %v", code, out)
+	}
+	if got := st.Get().ARPRate; got != 55 {
+		t.Errorf("arpRate after a failed import = %d, want 55 kept", got)
+	}
+	if got := alerts.GetConfigs(); len(got) != 0 {
+		t.Errorf("alert rules after a failed import: %+v, want none as before", got)
 	}
 }
