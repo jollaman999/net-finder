@@ -1762,14 +1762,13 @@ func (s *Scanner) sweepSubnets(gen uint64, subnets []*net.IPNet) {
 		}
 	}
 	if len(remote) > 0 {
-		s.harvestRemoteMACs(gen, remote)
-		s.mergeL3Alive(gen, protocol.L3ProbeScan(remote, s.localIP, 3*time.Second))
+		s.discoverRemote(gen, remote)
 	}
 }
 
 // harvestRemoteMACs ARP-scans L2-reachable secondary subnets (Case A) from
-// per-subnet synthetic identities and merges the recovered IP->MAC pairs. Truly
-// routed subnets simply yield no ARP replies and fall through to the L3 probe.
+// per-subnet synthetic identities and merges the recovered IP->MAC pairs.
+// discoverRemote leaves out the subnets behind a router, which never answer.
 func (s *Scanner) harvestRemoteMACs(gen uint64, remote []*net.IPNet) {
 	if res := protocol.HarvestRemoteMACs(s.iface, remote, s.localIP, s.subnetIDs, 3*time.Second); res != nil {
 		s.mergeARPResult(gen, res)
@@ -1792,26 +1791,101 @@ func (s *Scanner) probeRemoteSubnets(gen uint64, subnets []*net.IPNet) {
 		return
 	}
 	s.bgScanBegin()
-	s.harvestRemoteMACs(gen, remote)
-	alive := protocol.L3ProbeScan(remote, s.localIP, 3*time.Second)
+	s.discoverRemote(gen, remote)
 	s.bgScanEnd()
-	// Checked just before the merge rather than under one lock with it: the
-	// merge also resolves names. A Start landing in between still lets this
-	// one set of routed hosts through.
-	if !s.writeResult(gen, func() {}) {
-		return
-	}
-	s.mergeL3Alive(gen, alive)
 }
 
-// mergeL3Alive turns a set of L3-discovered live IPs into host entries (MAC is
-// unknowable across a router) and merges them additively.
-func (s *Scanner) mergeL3Alive(gen uint64, alive map[string]bool) {
-	if len(alive) == 0 {
-		return
+// Replaced in tests.
+var (
+	// l3FlushEvery is how often the hosts the L3 probe has found so far are
+	// put in the host list while it goes on with the rest.
+	l3FlushEvery  = 2 * time.Second
+	routedSubnets = netutil.RoutedSubnets
+	l3ProbeStream = protocol.L3ProbeScanStream
+)
+
+// discoverRemote finds the hosts of subnets the scanner has no address in.
+// Those on this link (secondary ranges) have their MACs harvested over ARP;
+// those the routing table sends through a gateway are skipped there, since
+// ARP never crosses the router and the harvest would only hold up the L3
+// probe by a minute a subnet. The L3 probe then sweeps them all, and the hosts
+// it finds are listed every l3FlushEvery as they answer rather than once it
+// has gone through every subnet. New hosts are mailed in one alert at the end.
+func (s *Scanner) discoverRemote(gen uint64, remote []*net.IPNet) {
+	if harvest := harvestTargets(remote, routedSubnets(s.iface.Name)); len(harvest) > 0 {
+		s.harvestRemoteMACs(gen, harvest)
 	}
+
+	var mu sync.Mutex
+	var pending []string
+	var added []models.HostEntry
+	flush := func() {
+		mu.Lock()
+		ips := pending
+		pending = nil
+		mu.Unlock()
+		// Checked before each merge rather than under one lock with it: the
+		// merge also resolves names. A Start landing in between still lets
+		// this one batch of routed hosts through.
+		if len(ips) == 0 || !s.writeResult(gen, func() {}) {
+			return
+		}
+		added = append(added, s.mergeL3IPs(gen, ips)...)
+	}
+	stop := make(chan struct{})
+	flusherDone := make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		t := time.NewTicker(l3FlushEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				flush()
+			}
+		}
+	}()
+	l3ProbeStream(remote, s.localIP, 3*time.Second, func(ip string) {
+		mu.Lock()
+		pending = append(pending, ip)
+		mu.Unlock()
+	})
+	close(stop)
+	<-flusherDone
+	flush()
+	if len(added) > 0 && s.alertMgr != nil {
+		go s.alertMgr.SendHostAlerts(added)
+	}
+}
+
+// harvestTargets is the part of remote that may share this link: the subnets
+// no route in routed (networks reached through a gateway) covers.
+func harvestTargets(remote, routed []*net.IPNet) []*net.IPNet {
+	var out []*net.IPNet
+	for _, sn := range remote {
+		ones, _ := sn.Mask.Size()
+		behindRouter := false
+		for _, r := range routed {
+			if rOnes, _ := r.Mask.Size(); rOnes <= ones && r.Contains(sn.IP) {
+				behindRouter = true
+				break
+			}
+		}
+		if !behindRouter {
+			out = append(out, sn)
+		}
+	}
+	return out
+}
+
+// mergeL3IPs turns L3-discovered live IPs into host entries (MAC is
+// unknowable across a router), merges them additively and returns the ones
+// that are new.
+func (s *Scanner) mergeL3IPs(gen uint64, ips []string) []models.HostEntry {
 	var hosts []models.HostEntry
-	for ipStr := range alive {
+	for _, ipStr := range ips {
 		ip := net.ParseIP(ipStr)
 		if ip == nil || ip.To4() == nil {
 			continue
@@ -1827,10 +1901,8 @@ func (s *Scanner) mergeL3Alive(gen uint64, alive map[string]bool) {
 	added := s.addHosts(gen, hosts)
 	if len(added) > 0 {
 		s.resolveHostnames()
-		if s.alertMgr != nil {
-			go s.alertMgr.SendHostAlerts(added)
-		}
 	}
+	return added
 }
 
 // mergeARPResult converts an ARPResult into hosts/conflicts and merges them into

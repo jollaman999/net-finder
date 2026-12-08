@@ -20,13 +20,16 @@ import (
 // Windows hosts that drop ICMP echo but keep 445/139/135/3389 reachable.
 var l3ProbePorts = []int{445, 139, 135, 3389, 22, 80, 443, 3306, 5432, 1433, 1521, 6379, 27017, 8080, 23}
 
-// L3ProbeScan discovers live hosts in routed (non-attached) subnets using
-// normal L3 traffic from our real source IP - TCP connects plus a best-effort
-// ICMP echo sweep. It never forges a source address, so it is indistinguishable
-// from ordinary client traffic and does not trip DAI/port-security. All sends
-// are globally rate-limited. Returns the set of alive IPs (MAC is unknowable
-// across a router).
-func L3ProbeScan(subnets []*net.IPNet, localIP net.IP, timeout time.Duration) map[string]bool {
+// L3ProbeScanStream discovers live hosts in routed (non-attached) subnets
+// using normal L3 traffic from our real source IP - TCP connects plus a
+// best-effort ICMP echo sweep. It never forges a source address, so it is
+// indistinguishable from ordinary client traffic and does not trip
+// DAI/port-security. All sends are globally rate-limited. Returns the set of
+// alive IPs (MAC is unknowable across a router), and calls onAlive (when not
+// nil) with each live IP as soon as it answers, once per IP, so the caller can
+// list hosts while the rest of the subnets are still being probed. onAlive is
+// called from several goroutines at once and must not block.
+func L3ProbeScanStream(subnets []*net.IPNet, localIP net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
 	// Collect targets from remote subnets only (defensive: skip attached ones).
 	var targets []net.IP
 	for _, sn := range subnets {
@@ -35,13 +38,17 @@ func L3ProbeScan(subnets []*net.IPNet, localIP net.IP, timeout time.Duration) ma
 		}
 		targets = append(targets, netutil.ExpandCIDR(sn)...)
 	}
-	return L3ProbeIPs(targets, timeout)
+	return l3Probe(targets, timeout, onAlive)
 }
 
 // L3ProbeIPs probes a specific set of IPs for liveness via routed TCP connects
 // and a best-effort ICMP echo sweep, from our real source IP. Used both for
 // initial remote discovery and for cheap re-verification of known remote hosts.
 func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
+	return l3Probe(targets, timeout, nil)
+}
+
+func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
 	alive := make(map[string]bool)
 	if len(targets) == 0 {
 		return alive
@@ -56,8 +63,12 @@ func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
 	var mu sync.Mutex
 	markAlive := func(ip string) {
 		mu.Lock()
+		first := !alive[ip]
 		alive[ip] = true
 		mu.Unlock()
+		if first && onAlive != nil {
+			onAlive(ip)
+		}
 	}
 
 	// Best-effort ICMP echo sweep (requires raw-socket privilege; skipped if

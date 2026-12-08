@@ -126,9 +126,9 @@ func randomMAC(ouiPool [][3]byte) net.HardwareAddr {
 // touching many ranges.
 //
 // This only works on flat L2 networks. On networks with Dynamic ARP Inspection
-// or port security the spoofed ARP is dropped and logged, so callers gate it
-// behind an explicit opt-in. Truly routed subnets simply yield no replies and
-// are left to the routed L3 probe path.
+// or port security the spoofed ARP is dropped and logged. Truly routed subnets
+// yield no replies; the scanner leaves out those the routing table sends
+// through a gateway and finds their hosts with the routed L3 probe.
 func HarvestRemoteMACs(iface *net.Interface, subnets []*net.IPNet, localIP net.IP, store *SubnetIdentityStore, timeout time.Duration) *ARPResult {
 	var remote []*net.IPNet
 	for _, sn := range subnets {
