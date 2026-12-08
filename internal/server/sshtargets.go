@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
+	"net-finder/internal/collect"
 	"net-finder/internal/logx"
 	"net-finder/internal/sshtarget"
 )
@@ -16,16 +18,57 @@ import (
 // come out: an answer says only whether each is stored.
 type sshTargetAPI struct {
 	st *sshtarget.Store
+	// coll is the collection from the targets; nil where none runs. It is
+	// told of every change to the targets.
+	coll sshCollector
+}
+
+// sshCollector is what the API needs of collect.Manager.
+type sshCollector interface {
+	Status(id uint) (collect.Status, bool)
+	Test(ctx context.Context, id uint) (collect.TestResult, error)
+	Reload()
 }
 
 func (a *sshTargetAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/ssh-targets", a.collection)
 	mux.HandleFunc("/api/ssh-targets/{id}", a.item)
 	mux.HandleFunc("/api/ssh-targets/{id}/host-key", a.hostKey)
+	mux.HandleFunc("/api/ssh-targets/{id}/test", a.test)
 }
 
-// sshTargetStatus is where the state of the connection to a target goes.
-type sshTargetStatus struct{}
+// reload has the collection read the targets again after a change.
+func (a *sshTargetAPI) reload() {
+	if a.coll != nil {
+		a.coll.Reload()
+	}
+}
+
+// sshTargetStatus is where the connection to a target stands (see
+// collect.Status). State is "stopped" where no collection runs.
+type sshTargetStatus struct {
+	State    string    `json:"state"`
+	Message  string    `json:"message"`
+	Kind     string    `json:"kind"`
+	Vendor   string    `json:"vendor"`
+	Root     bool      `json:"root"`
+	Arch     string    `json:"arch"`
+	Hosts    int       `json:"hosts"`
+	LastSeen time.Time `json:"lastSeen,omitzero"`
+	Since    time.Time `json:"since,omitzero"`
+}
+
+func (a *sshTargetAPI) status(id uint) sshTargetStatus {
+	if a.coll == nil {
+		return sshTargetStatus{State: collect.StateStopped}
+	}
+	s, ok := a.coll.Status(id)
+	if !ok {
+		return sshTargetStatus{State: collect.StateStopped}
+	}
+	return sshTargetStatus{State: s.State, Message: s.Message, Kind: s.Kind, Vendor: s.Vendor, Root: s.Root,
+		Arch: s.Arch, Hosts: s.Hosts, LastSeen: s.LastSeen, Since: s.Since}
+}
 
 // sshTargetView is a target as the API hands it out. The fields are written
 // out rather than embedding sshtarget.Target, so a field added to the row
@@ -50,7 +93,7 @@ type sshTargetView struct {
 	UpdatedAt                 time.Time       `json:"updatedAt"`
 }
 
-func sshTargetViewOf(t sshtarget.Target, jumps []uint) sshTargetView {
+func sshTargetViewOf(t sshtarget.Target, jumps []uint, status sshTargetStatus) sshTargetView {
 	if jumps == nil {
 		jumps = []uint{}
 	}
@@ -61,6 +104,7 @@ func sshTargetViewOf(t sshtarget.Target, jumps []uint) sshTargetView {
 		HostKeyFingerprint:        sshtarget.Fingerprint(t.HostKey),
 		PendingHostKeyFingerprint: sshtarget.Fingerprint(t.PendingHostKey),
 		Jumps:                     jumps,
+		Status:                    status,
 		CreatedAt:                 t.CreatedAt,
 		UpdatedAt:                 t.UpdatedAt,
 	}
@@ -125,7 +169,7 @@ func (a *sshTargetAPI) collection(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]sshTargetView, len(list))
 		for i, t := range list {
-			out[i] = sshTargetViewOf(t, routes[t.ID])
+			out[i] = sshTargetViewOf(t, routes[t.ID], a.status(t.ID))
 		}
 		writeJSON(w, out)
 	case http.MethodPost:
@@ -139,6 +183,7 @@ func (a *sshTargetAPI) collection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		logx.Infof("SSH target %q (%s) added by %q", t.Name, t.Addr(), sessionFrom(r).Username)
+		a.reload()
 		a.answer(w, t)
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -174,6 +219,7 @@ func (a *sshTargetAPI) item(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		logx.Infof("SSH target %q (%s) changed by %q", t.Name, t.Addr(), sessionFrom(r).Username)
+		a.reload()
 		a.answer(w, t)
 	case http.MethodDelete:
 		t, err := a.st.Get(id)
@@ -185,6 +231,7 @@ func (a *sshTargetAPI) item(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		logx.Infof("SSH target %q (%s) deleted by %q", t.Name, t.Addr(), sessionFrom(r).Username)
+		a.reload()
 		writeJSON(w, map[string]string{"status": "ok"})
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -225,6 +272,7 @@ func (a *sshTargetAPI) hostKey(w http.ResponseWriter, r *http.Request) {
 		a.refuse(w, "Changing the host key of an SSH target", err)
 		return
 	}
+	a.reload()
 	t, err := a.st.Get(id)
 	if err != nil {
 		a.refuse(w, "Reading an SSH target", err)
@@ -236,6 +284,40 @@ func (a *sshTargetAPI) hostKey(w http.ResponseWriter, r *http.Request) {
 		logx.Infof("Host key of SSH target %q (%s) cleared by %q", t.Name, t.Addr(), sessionFrom(r).Username)
 	}
 	a.answer(w, t)
+}
+
+// test connects to a target once (POST) and answers what it found: its
+// kind, what runs there and how far the account goes. A host key that is not
+// approved is stored as waiting, as the collection does.
+func (a *sshTargetAPI) test(w http.ResponseWriter, r *http.Request) {
+	id, ok := sshTargetID(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.coll == nil {
+		jsonError(w, http.StatusServiceUnavailable, "the SSH collection is not running")
+		return
+	}
+	t, err := a.st.Get(id)
+	if err != nil {
+		a.refuse(w, "Testing an SSH target", err)
+		return
+	}
+	res, err := a.coll.Test(r.Context(), id)
+	if err != nil {
+		a.refuse(w, "Testing an SSH target", err)
+		return
+	}
+	outcome := res.State
+	if res.Message != "" {
+		outcome += ": " + res.Message
+	}
+	logx.Infof("SSH target %q (%s) tested by %q: %s", t.Name, t.Addr(), sessionFrom(r).Username, outcome)
+	writeJSON(w, res)
 }
 
 func sshTargetID(w http.ResponseWriter, r *http.Request) (uint, bool) {
@@ -254,7 +336,7 @@ func (a *sshTargetAPI) answer(w http.ResponseWriter, t sshtarget.Target) {
 		a.fail(w, "Reading an SSH target", err)
 		return
 	}
-	writeJSON(w, sshTargetViewOf(t, jumps))
+	writeJSON(w, sshTargetViewOf(t, jumps, a.status(t.ID)))
 }
 
 // refuse answers an error of the store: a value that cannot be saved is a

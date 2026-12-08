@@ -14,8 +14,10 @@ import (
 	"syscall"
 	"time"
 
+	"net-finder/internal/agentbin"
 	"net-finder/internal/alert"
 	"net-finder/internal/auth"
+	"net-finder/internal/collect"
 	"net-finder/internal/db"
 	"net-finder/internal/hostname"
 	"net-finder/internal/install"
@@ -385,6 +387,21 @@ func main() {
 	}
 	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets, subnetsV6, mode, alertMgr)
 
+	// The SSH targets are collected from while a scan runs. A net-finder
+	// built without `make agents` holds no nf-agent, and its Linux targets
+	// only have their neighbour tables read.
+	if arches := agentbin.Available(); len(arches) > 0 {
+		logx.Infof("SSH collection: nf-agent built in for %s", strings.Join(arches, ", "))
+	} else {
+		logx.Warnf("SSH collection: this executable holds no nf-agent (built without make agents); Linux targets only have their neighbour tables read")
+	}
+	collector := collect.New(sshTargets, sc, collect.Options{
+		ARPRate: run.ARPRate,
+		Exclude: func() []string { return strings.Split(store.Get().ScanExclude, "\n") },
+		Active:  sc.IsActive,
+	})
+	go collector.Run(context.Background())
+
 	if run.AutoScan {
 		logx.Infof("Auto scan starting...")
 		sc.Start()
@@ -420,6 +437,7 @@ func main() {
 		Update:   updates,
 
 		SSHTargets: sshTargets,
+		Collector:  collector,
 	}); err != nil {
 		fatalf("Web server failed: %v", err)
 	}

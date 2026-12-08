@@ -21,9 +21,8 @@ import (
 
 // The settings export and import carry the settings, the email alert rules
 // and the SSH targets from one installation to another as a file sealed with
-// a password the caller picks, in tunnel-manager's format
-// (crypto.EncryptWithPassword). The users and the HTTPS certificate are not
-// in it.
+// a password the caller picks (crypto.EncryptWithPassword). The users and
+// the HTTPS certificate are not in it.
 //
 // Both are POSTs: the password is in the body, and a password in a URL ends
 // up in access logs and browser history. Both ask for the account password
@@ -62,9 +61,12 @@ type transferAPI struct {
 	// targets is nil where the SSH targets are not served; they are then
 	// neither exported nor imported.
 	targets *sshtarget.Store
-	locked  []string
-	running settings.Settings // values the process started with
-	version string
+	// reloadTargets tells the SSH collection that an import replaced the
+	// targets; nil where none runs.
+	reloadTargets func()
+	locked        []string
+	running       settings.Settings // values the process started with
+	version       string
 	// setLevel puts an imported log level in effect at once, as a save on
 	// the Logs tab does.
 	setLevel func(logx.Level)
@@ -264,6 +266,9 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	applyScanExclude(changes, stored)
+	if importTargets && a.reloadTargets != nil {
+		a.reloadTargets()
+	}
 	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules, SSH targets %s", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts), importedCount(importTargets, len(c.SSHTargets)))
 	restart := len(settings.PendingRestart(a.running, stored, a.locked)) > 0
 	out := map[string]any{"status": "ok", "changes": changes, "skipped": skipped,

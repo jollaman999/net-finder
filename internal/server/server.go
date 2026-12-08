@@ -12,6 +12,7 @@ import (
 
 	"net-finder/internal/alert"
 	"net-finder/internal/auth"
+	"net-finder/internal/collect"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/scanner"
@@ -46,6 +47,10 @@ type Config struct {
 	// SSHTargets serves the SSH collection tab of Settings and goes into the
 	// settings export; nil leaves both out.
 	SSHTargets *sshtarget.Store
+	// Collector collects from the SSH targets. It is told of every change
+	// to them, and gives their status and the connection test; nil leaves
+	// those out.
+	Collector *collect.Manager
 }
 
 // StartWebServer starts the HTTP server with API endpoints
@@ -56,10 +61,17 @@ func StartWebServer(cfg Config) error {
 	registerAuth(mux, am)
 	newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked).register(mux)
 	registerLogs(mux)
-	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, targets: cfg.SSHTargets, locked: cfg.Locked, running: cfg.Running, version: version,
+	var (
+		coll   sshCollector
+		reload func()
+	)
+	if cfg.Collector != nil {
+		coll, reload = cfg.Collector, cfg.Collector.Reload
+	}
+	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, targets: cfg.SSHTargets, reloadTargets: reload, locked: cfg.Locked, running: cfg.Running, version: version,
 		ifaceExists: settings.InterfaceExists, setLevel: logx.SetLevel}).register(mux)
 	if cfg.SSHTargets != nil {
-		(&sshTargetAPI{st: cfg.SSHTargets}).register(mux)
+		(&sshTargetAPI{st: cfg.SSHTargets, coll: coll}).register(mux)
 	}
 	if cfg.Update != nil {
 		cfg.Update.register(mux, am)

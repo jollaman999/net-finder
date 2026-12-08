@@ -580,6 +580,9 @@ header h1 { font-size: 18px; font-weight: 700; white-space: nowrap; }
 .badge-warning { background: var(--warn); }
 .badge-info { background: var(--accent); }
 .excluded-badge { font-size: 11px; font-weight: 600; color: var(--text-dim); }
+.ssh-source-badge { font-size: 11px; font-weight: 600; color: var(--accent); }
+.ssh-status { margin-top: 2px; font-size: 12px; color: var(--text-muted); }
+.ssh-test { margin-top: 4px; font-size: 12px; }
 textarea.scan-exclude { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; max-width: 520px; }
 .tab.active .badge-info { background: var(--text-on-accent); color: var(--accent-active); }
 .tabs.subtabs {
@@ -2117,6 +2120,27 @@ const i18n = {
     ssh_deleted: 'SSH target {0} deleted.',
     ssh_delete_confirm: 'Delete SSH target {0}?',
     ssh_load_fail: 'Could not load the SSH targets: {0}',
+    ssh_state_connecting: 'Connecting',
+    ssh_state_collecting: 'Collecting',
+    ssh_state_waiting_host_key: 'Waiting for host key approval',
+    ssh_state_auth_failed: 'Login failed',
+    ssh_state_error: 'Error',
+    ssh_state_excluded: 'On the scan exclusion list',
+    ssh_state_unsupported: 'Unsupported device',
+    ssh_state_stopped: 'Stopped',
+    ssh_st_root: 'root',
+    ssh_st_noroot: 'not root: neighbour tables only',
+    ssh_st_hosts: '{0} hosts',
+    ssh_st_last: 'last collected {0}',
+    ssh_test_btn: 'Test connection',
+    ssh_testing: 'Connecting...',
+    ssh_test_ok: 'Connected',
+    ssh_test_root: 'root',
+    ssh_test_sudo: 'sudo without a password',
+    ssh_test_noroot: 'no root or sudo: neighbour tables only',
+    ssh_test_agent: 'collector included for this architecture',
+    ssh_test_noagent: 'no collector for this architecture: neighbour tables only',
+    ssh_test_fail: 'Test failed: {0}',
     set_tab_account: 'Account',
     set_tab_service: 'Service',
     set_tab_logs: 'Logs',
@@ -2342,6 +2366,8 @@ const i18n = {
     host_excluded: 'Scan excluded',
     host_excluded_title: 'On the scan exclusion list: listed as found before or from what it sends on its own; nothing is sent to it, not even a name lookup',
     host_excluded_noname: 'Scan excluded host',
+    host_ssh: 'SSH',
+    host_ssh_title: 'Seen by these SSH targets on their own links',
     set_on: 'On',
     set_off: 'Off',
     set_auto: 'Auto',
@@ -2637,6 +2663,27 @@ const i18n = {
     ssh_deleted: '{0} SSH 대상을 삭제했습니다.',
     ssh_delete_confirm: '{0} SSH 대상을 삭제할까요?',
     ssh_load_fail: 'SSH 대상을 불러오지 못했습니다: {0}',
+    ssh_state_connecting: '접속 중',
+    ssh_state_collecting: '수집 중',
+    ssh_state_waiting_host_key: '호스트 키 승인 대기',
+    ssh_state_auth_failed: '인증 실패',
+    ssh_state_error: '오류',
+    ssh_state_excluded: '스캔 제외 목록에 있음',
+    ssh_state_unsupported: '지원하지 않는 장비',
+    ssh_state_stopped: '멈춤',
+    ssh_st_root: 'root',
+    ssh_st_noroot: 'root 아님: 이웃 표만',
+    ssh_st_hosts: '호스트 {0}개',
+    ssh_st_last: '마지막 수집 {0}',
+    ssh_test_btn: '접속 시험',
+    ssh_testing: '접속 중...',
+    ssh_test_ok: '접속됨',
+    ssh_test_root: 'root',
+    ssh_test_sudo: '비밀번호 없는 sudo 됨',
+    ssh_test_noroot: 'root·sudo 없음: 이웃 표만',
+    ssh_test_agent: '이 아키텍처용 수집 프로그램 있음',
+    ssh_test_noagent: '이 아키텍처용 수집 프로그램 없음: 이웃 표만',
+    ssh_test_fail: '시험 실패: {0}',
     set_tab_account: '계정',
     set_tab_service: '서비스',
     set_tab_logs: '로그',
@@ -2862,6 +2909,8 @@ const i18n = {
     host_excluded: '스캔 제외',
     host_excluded_title: '스캔 제외 목록에 있음: 전에 찾은 그대로이거나 스스로 보낸 패킷으로 목록에 나오고, 이름 조회를 포함해 아무것도 보내지 않음',
     host_excluded_noname: '스캔 제외 대상',
+    host_ssh: 'SSH',
+    host_ssh_title: '이 SSH 대상들이 자기 링크에서 본 호스트',
     set_on: '켬',
     set_off: '끔',
     set_auto: '자동',
@@ -3157,6 +3206,27 @@ const i18n = {
     ssh_deleted: 'SSH 接続先 {0} を削除しました。',
     ssh_delete_confirm: 'SSH 接続先 {0} を削除しますか?',
     ssh_load_fail: 'SSH 接続先を読み込めませんでした: {0}',
+    ssh_state_connecting: '接続中',
+    ssh_state_collecting: '収集中',
+    ssh_state_waiting_host_key: 'ホスト鍵の承認待ち',
+    ssh_state_auth_failed: 'ログイン失敗',
+    ssh_state_error: 'エラー',
+    ssh_state_excluded: 'スキャン除外リストにあります',
+    ssh_state_unsupported: '未対応の機器',
+    ssh_state_stopped: '停止',
+    ssh_st_root: 'root',
+    ssh_st_noroot: 'root ではない: 近隣テーブルのみ',
+    ssh_st_hosts: 'ホスト {0} 件',
+    ssh_st_last: '最終収集 {0}',
+    ssh_test_btn: '接続テスト',
+    ssh_testing: '接続中...',
+    ssh_test_ok: '接続できました',
+    ssh_test_root: 'root',
+    ssh_test_sudo: 'パスワードなしの sudo 可',
+    ssh_test_noroot: 'root も sudo もなし: 近隣テーブルのみ',
+    ssh_test_agent: 'このアーキテクチャ用の収集プログラムあり',
+    ssh_test_noagent: 'このアーキテクチャ用の収集プログラムなし: 近隣テーブルのみ',
+    ssh_test_fail: 'テスト失敗: {0}',
     set_tab_account: 'アカウント',
     set_tab_service: 'サービス',
     set_tab_logs: 'ログ',
@@ -3382,6 +3452,8 @@ const i18n = {
     host_excluded: 'スキャン除外',
     host_excluded_title: 'スキャン除外リストにあります: 以前に見つかったまま、または自分から送ったパケットで表示され、名前の問い合わせも含めて何も送りません',
     host_excluded_noname: 'スキャン除外対象',
+    host_ssh: 'SSH',
+    host_ssh_title: 'これらの SSH 接続先が自分のリンク上で見たホスト',
     set_on: 'オン',
     set_off: 'オフ',
     set_auto: '自動',
@@ -3677,6 +3749,27 @@ const i18n = {
     ssh_deleted: '已删除 SSH 目标 {0}。',
     ssh_delete_confirm: '删除 SSH 目标 {0}？',
     ssh_load_fail: '无法加载 SSH 目标：{0}',
+    ssh_state_connecting: '正在连接',
+    ssh_state_collecting: '正在收集',
+    ssh_state_waiting_host_key: '等待批准主机密钥',
+    ssh_state_auth_failed: '登录失败',
+    ssh_state_error: '错误',
+    ssh_state_excluded: '在扫描排除列表中',
+    ssh_state_unsupported: '不支持的设备',
+    ssh_state_stopped: '已停止',
+    ssh_st_root: 'root',
+    ssh_st_noroot: '非 root：仅邻居表',
+    ssh_st_hosts: '{0} 台主机',
+    ssh_st_last: '上次收集 {0}',
+    ssh_test_btn: '测试连接',
+    ssh_testing: '正在连接...',
+    ssh_test_ok: '已连接',
+    ssh_test_root: 'root',
+    ssh_test_sudo: '可无密码 sudo',
+    ssh_test_noroot: '无 root 也无 sudo：仅邻居表',
+    ssh_test_agent: '包含此架构的收集程序',
+    ssh_test_noagent: '没有此架构的收集程序：仅邻居表',
+    ssh_test_fail: '测试失败：{0}',
     set_tab_account: '账户',
     set_tab_service: '服务',
     set_tab_logs: '日志',
@@ -3902,6 +3995,8 @@ const i18n = {
     host_excluded: '扫描排除',
     host_excluded_title: '在扫描排除列表中: 按之前发现的样子或依据其自行发送的数据包显示，不向其发送任何内容，包括名称查询',
     host_excluded_noname: '扫描排除对象',
+    host_ssh: 'SSH',
+    host_ssh_title: '这些 SSH 目标在其自身链路上看到的主机',
     set_on: '开',
     set_off: '关',
     set_auto: '自动',
@@ -4478,7 +4573,9 @@ function sshFieldLabel(field) {
 async function openSSHSettings() {
   authMsg('sshListMsg', true, '');
   closeSSHEdit();
+  sshTests = {};
   await loadSSHTargets();
+  startSSHTimer();
 }
 
 async function loadSSHTargets() {
@@ -4536,13 +4633,120 @@ function renderSSHList() {
     let line2 = esc(sshAddr(tg) + via) + ' &middot; ' + esc(t('ssh_kind_' + tg.kind)) + ' &middot; ' + esc(t(tg.enabled ? 'ssh_on' : 'ssh_off'))
       + ' &middot; <span style="color:' + stateColor[st] + '">' + esc(t('ssh_hk_state_' + st)) + '</span>';
     if (tg.pendingHostKeyFingerprint) line2 += '<br><span class="cert-fp">' + esc(tg.pendingHostKeyFingerprint) + '</span>';
+    const busy = sshTests[tg.id] && sshTests[tg.id].busy;
     return '<div class="alert-list-item" data-ssh-id="' + tg.id + '"><div class="alert-info"><strong>' + esc(tg.name) + '</strong>'
       + (tg.description ? ' <span style="' + muted + '">' + esc(tg.description) + '</span>' : '')
-      + '<br><span style="' + muted + '">' + line2 + '</span></div>'
+      + '<br><span style="' + muted + '">' + line2 + '</span>'
+      + sshStatusHTML(tg) + sshTestHTML(tg.id) + '</div>'
       + '<div style="display:flex;gap:4px">'
       + (tg.pendingHostKeyFingerprint ? '<button class="btn-sm btn-warning" onclick="approveSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_approve')) + '</button>' : '')
+      + '<button class="btn-sm" onclick="testSSHTarget(' + tg.id + ')"' + (busy ? ' disabled' : '') + '>' + esc(t('ssh_test_btn')) + '</button>'
       + '<button class="btn-sm btn-primary" onclick="editSSHTarget(' + tg.id + ')">' + esc(t('btn_edit')) + '</button></div></div>';
   }).join('');
+}
+
+// sshStateColor is the color of a collection state in the list.
+const sshStateColor = { collecting: 'var(--ok)', connecting: 'var(--text-muted)', stopped: 'var(--text-muted)',
+  waiting_host_key: 'var(--warn)', excluded: 'var(--warn)', unsupported: 'var(--warn)', auth_failed: 'var(--danger)', error: 'var(--danger)' };
+
+// sshStatusHTML is the line that tells where the collection from tg stands:
+// its state, what the target is, whether it runs as root, how many hosts it
+// sees and when it last reported, and the server's message.
+function sshStatusHTML(tg) {
+  const s = tg.status;
+  if (!s || !s.state) return '';
+  const parts = ['<span style="color:' + (sshStateColor[s.state] || 'var(--text-muted)') + '">' + esc(t('ssh_state_' + s.state)) + '</span>'];
+  if (s.vendor) parts.push(esc(s.vendor + (s.arch ? ' ' + s.arch : '')));
+  if (s.kind === 'linux' && s.state === 'collecting') parts.push(esc(t(s.root ? 'ssh_st_root' : 'ssh_st_noroot')));
+  if (s.lastSeen) {
+    parts.push(esc(t('ssh_st_hosts').replace('{0}', s.hosts)));
+    parts.push(esc(t('ssh_st_last').replace('{0}', fmtCertTime(s.lastSeen))));
+  }
+  let html = '<div class="ssh-status" data-ssh-state="' + escAttr(s.state) + '">' + parts.join(' &middot; ');
+  if (s.message) html += '<br><span style="color:var(--text-dim)">' + esc(s.message) + '</span>';
+  return html + '</div>';
+}
+
+// sshTests holds the last connection test of each target, by id:
+// { busy } while it runs, then { res } or { err }.
+let sshTests = {};
+
+function sshTestHTML(id) {
+  const x = sshTests[id];
+  if (!x) return '';
+  let cls = '', text;
+  if (x.busy) {
+    text = t('ssh_testing');
+  } else if (x.err) {
+    cls = 'text-danger';
+    text = t('ssh_test_fail').replace('{0}', x.err);
+  } else if (x.res.state === 'ok') {
+    const r = x.res;
+    const parts = [t('ssh_test_ok')];
+    if (r.kind === 'linux') {
+      if (r.os) parts.push(r.os);
+      if (r.arch) parts.push(r.arch);
+      parts.push(t(r.root ? 'ssh_test_root' : r.sudo ? 'ssh_test_sudo' : 'ssh_test_noroot'));
+      parts.push(t(r.collector ? 'ssh_test_agent' : 'ssh_test_noagent'));
+    } else {
+      parts.push(t('ssh_kind_netdev') + (r.vendor ? ': ' + r.vendor : ''));
+      if (r.version) parts.push(r.version);
+    }
+    cls = 'text-success';
+    text = parts.join(' \u00b7 ');
+  } else {
+    cls = 'text-danger';
+    text = t('ssh_state_' + x.res.state) + (x.res.message ? ': ' + x.res.message : '');
+  }
+  return '<div class="ssh-test ' + cls + '" id="sshTest-' + id + '">' + esc(text) + '</div>';
+}
+
+// testSSHTarget connects to a target once and shows what it found. A host
+// key the server presented for approval shows up in the list afterwards.
+async function testSSHTarget(id) {
+  if (sshTests[id] && sshTests[id].busy) return;
+  sshTests[id] = { busy: true };
+  renderSSHList();
+  try {
+    const res = await apiJSON('/api/ssh-targets/' + id + '/test', 'POST');
+    sshTests[id] = res.status === 200 ? { res: res.data } : { err: res.data.error || String(res.status) };
+  } catch (e) {
+    sshTests[id] = { err: e.message };
+  }
+  await refreshSSHTargets();
+}
+
+// refreshSSHTargets reads the targets again and redraws the list only, so an
+// open form and its messages are left as they are.
+async function refreshSSHTargets() {
+  try {
+    const r = await api('/api/ssh-targets');
+    if (r.ok) {
+      const d = await r.json();
+      if (Array.isArray(d)) sshTargets = d;
+    }
+  } catch (e) {}
+  renderSSHList();
+}
+
+let sshTimer = null;
+
+function sshVisible() {
+  return loggedIn && settingsTabOpen === 'ssh' && document.getElementById('settingsView').style.display !== 'none';
+}
+
+// startSSHTimer reads the status of the targets every 5 seconds while the
+// tab is open and the page is shown.
+function startSSHTimer() {
+  stopSSHTimer();
+  sshTimer = setInterval(() => {
+    if (!sshVisible()) { stopSSHTimer(); return; }
+    if (!document.hidden) refreshSSHTargets();
+  }, 5000);
+}
+
+function stopSSHTimer() {
+  if (sshTimer) { clearInterval(sshTimer); sshTimer = null; }
 }
 
 function editSSHTarget(id) {
@@ -5434,6 +5638,7 @@ function route() {
   const m = location.hash.match(/^#settings(?:\/([\w-]*))?$/);
   if (!m) {
     stopLogsTimer();
+    stopSSHTimer();
     settingsTabOpen = '';
     showView(location.hash === '#data' ? 'dataView' : 'dashboardView');
     return;
@@ -5445,6 +5650,7 @@ function route() {
     history.replaceState(null, '', '#settings/' + id);
   }
   if (id !== 'logs') stopLogsTimer();
+  if (id !== 'ssh') stopSSHTimer();
   const entering = document.getElementById('settingsView').style.display === 'none';
   showView('settingsView');
   renderSettingsTabs(id);
@@ -6419,6 +6625,13 @@ function excludedBadge() {
   return ' <span class="excluded-badge" title="' + escAttr(t('host_excluded_title')) + '">[' + esc(t('host_excluded')) + ']</span>';
 }
 
+// sshSourcesBadge names the SSH targets that see the host on their own
+// links, or is empty for a host only this machine's scan found.
+function sshSourcesBadge(h) {
+  if (!h.sources || !h.sources.length) return '';
+  return ' <span class="ssh-source-badge" title="' + escAttr(t('host_ssh_title')) + '">[' + esc(t('host_ssh') + ': ' + h.sources.join(', ')) + ']</span>';
+}
+
 function renderHostsTable() {
   const tbody = document.querySelector('#hosts-table tbody');
   const empty = document.getElementById('empty-hosts');
@@ -6445,7 +6658,7 @@ function renderHostsTable() {
 
     // Filter
     const filtered = filter
-      ? items.filter(h => `${h.ip} ${h.hostname||''} ${h.note||''} ${h.mac} ${h.vendor} ${(h.bondMACs||[]).join(' ')} ${(h.bondVendors||[]).join(' ')}`.toLowerCase().includes(filter))
+      ? items.filter(h => `${h.ip} ${h.hostname||''} ${h.note||''} ${h.mac} ${h.vendor} ${(h.bondMACs||[]).join(' ')} ${(h.bondVendors||[]).join(' ')} ${(h.sources||[]).join(' ')}`.toLowerCase().includes(filter))
       : items;
     if (filter && filtered.length === 0) continue;
 
@@ -6490,6 +6703,7 @@ function renderHostsTable() {
               mvCell = `<div class="mv-pair"><span class="mv-mac">${esc(h.mac)}</span><span>${esc(h.vendor)}</span></div>`;
             }
             if (h.excluded) badge += excludedBadge();
+            badge += sshSourcesBadge(h);
             const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
             const hn = hostnameHTML(h);
             const nt = esc(h.note||'').replace(/\t/g, ' ').replace(/^(HTTPS?|DB)\s/gm, '<b>$1</b> ').replace(/\n/g, '<br>');
@@ -6512,6 +6726,7 @@ function renderHostsTable() {
             mvCell = `<div class="mv-pair"><span class="mv-mac">${esc(h.mac)}</span><span>${esc(h.vendor)}</span></div>`;
           }
           if (h.excluded) badge += excludedBadge();
+          badge += sshSourcesBadge(h);
           const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
           const hn = hostnameHTML(h);
           const nt = esc(h.note||'').replace(/\t/g, ' ').replace(/^(HTTPS?|DB)\s/gm, '<b>$1</b> ').replace(/\n/g, '<br>');

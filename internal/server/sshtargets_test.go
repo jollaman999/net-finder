@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -13,18 +14,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
+	"net-finder/internal/alert"
 	"net-finder/internal/auth"
+	"net-finder/internal/collect"
 	"net-finder/internal/logx"
+	"net-finder/internal/settings"
 	"net-finder/internal/sshtarget"
 )
 
 const sshTestSecret = "very secret ssh password" // hook:allow (a fake test password)
 
 func newSSHTargetServer(t *testing.T) (*authClient, *sshtarget.Store, string) {
+	t.Helper()
+	return newSSHTargetServerWith(t, nil)
+}
+
+// newSSHTargetServerWith is newSSHTargetServer with coll as the collection.
+func newSSHTargetServerWith(t *testing.T, coll sshCollector) (*authClient, *sshtarget.Store, string) {
 	t.Helper()
 	dir := t.TempDir()
 	store := testDB(t, dir)
@@ -38,7 +51,7 @@ func newSSHTargetServer(t *testing.T) (*authClient, *sshtarget.Store, string) {
 	}
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
-	(&sshTargetAPI{st: targets}).register(mux)
+	(&sshTargetAPI{st: targets, coll: coll}).register(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	ts := httptest.NewServer(http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))
 	t.Cleanup(ts.Close)
@@ -232,6 +245,7 @@ func TestSSHTargetsAdminOnly(t *testing.T) {
 			{"DELETE", fmt.Sprintf("/api/ssh-targets/%d", id), ""},
 			{"POST", fmt.Sprintf("/api/ssh-targets/%d/host-key", id), `{"fingerprint":"x"}`},
 			{"DELETE", fmt.Sprintf("/api/ssh-targets/%d/host-key", id), ""},
+			{"POST", fmt.Sprintf("/api/ssh-targets/%d/test", id), ""},
 		} {
 			if code, _ := u.raw(r.method, r.path, r.body); code != 403 {
 				t.Errorf("%s %s %s: %d, want 403", role, r.method, r.path, code)
@@ -240,5 +254,181 @@ func TestSSHTargetsAdminOnly(t *testing.T) {
 	}
 	if _, out := a.do("GET", fmt.Sprintf("/api/ssh-targets/%d", id), "", false); out["name"] != "h" {
 		t.Errorf("the target changed under refused requests: %v", out)
+	}
+}
+
+// fakeCollector stands in for collect.Manager.
+type fakeCollector struct {
+	mu      sync.Mutex
+	reloads int
+	tested  []uint
+	result  collect.TestResult
+}
+
+func (c *fakeCollector) Status(id uint) (collect.Status, bool) {
+	return collect.Status{State: collect.StateCollecting, Message: fmt.Sprintf("target %d", id), Kind: "linux", Vendor: "Linux",
+		Root: true, Arch: "arm64", Hosts: 12, LastSeen: time.Date(2026, 12, 9, 1, 2, 3, 0, time.UTC)}, true
+}
+
+func (c *fakeCollector) Test(_ context.Context, id uint) (collect.TestResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tested = append(c.tested, id)
+	return c.result, nil
+}
+
+func (c *fakeCollector) Reload() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reloads++
+}
+
+func (c *fakeCollector) reloadCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reloads
+}
+
+// Every change to the targets reaches the collection, a refused one does
+// not, and every answer carries the status of the target.
+func TestSSHTargetsReloadAndStatus(t *testing.T) {
+	coll := &fakeCollector{}
+	a, targets, _ := newSSHTargetServerWith(t, coll)
+
+	code, out := a.do("POST", "/api/ssh-targets", `{"name":"h","address":"192.0.2.1","user":"u","password":"`+sshTestSecret+`"}`, true)
+	if code != 200 || coll.reloadCount() != 1 {
+		t.Fatalf("create: %d, %d reloads", code, coll.reloadCount())
+	}
+	id := uint(out["id"].(float64))
+	st, _ := out["status"].(map[string]any)
+	if st["state"] != "collecting" || st["kind"] != "linux" || st["root"] != true || st["arch"] != "arm64" || st["hosts"] != float64(12) ||
+		st["lastSeen"] != "2026-12-09T01:02:03Z" || st["message"] != fmt.Sprintf("target %d", id) {
+		t.Errorf("status: %v", out["status"])
+	}
+	if _, has := st["since"]; has {
+		t.Errorf("a zero since is in the answer: %v", st)
+	}
+	if code, _ := a.do("POST", "/api/ssh-targets", `{"name":"h","address":"192.0.2.1","user":"u","password":"x"}`, true); code != 400 || coll.reloadCount() != 1 {
+		t.Errorf("refused create: %d, %d reloads", code, coll.reloadCount())
+	}
+	code, body := a.raw("GET", "/api/ssh-targets", "")
+	if code != 200 || !strings.Contains(body, `"state":"collecting"`) || !strings.Contains(body, `"hosts":12`) {
+		t.Errorf("list: %d %s", code, body)
+	}
+
+	if code, _ := a.do("PUT", fmt.Sprintf("/api/ssh-targets/%d", id), `{"name":"h2","address":"192.0.2.1","user":"u"}`, true); code != 200 || coll.reloadCount() != 2 {
+		t.Errorf("update: %d, %d reloads", code, coll.reloadCount())
+	}
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	pk, _ := ssh.NewPublicKey(pub)
+	if err := targets.SetPendingHostKey(id, sshtarget.FormatHostKey(pk)); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/ssh-targets/%d/host-key", id)
+	if code, _ := a.do("POST", path, `{"fingerprint":"`+ssh.FingerprintSHA256(pk)+`"}`, true); code != 200 || coll.reloadCount() != 3 {
+		t.Errorf("approve: %d, %d reloads", code, coll.reloadCount())
+	}
+	if code, _ := a.do("POST", path, `{"fingerprint":"SHA256:x"}`, true); code != 409 || coll.reloadCount() != 3 {
+		t.Errorf("refused approve: %d, %d reloads", code, coll.reloadCount())
+	}
+	if code, _ := a.do("DELETE", path, "", true); code != 200 || coll.reloadCount() != 4 {
+		t.Errorf("clear: %d, %d reloads", code, coll.reloadCount())
+	}
+	if code, _ := a.do("DELETE", fmt.Sprintf("/api/ssh-targets/%d", id), "", true); code != 200 || coll.reloadCount() != 5 {
+		t.Errorf("delete: %d, %d reloads", code, coll.reloadCount())
+	}
+	if code, _ := a.do("DELETE", fmt.Sprintf("/api/ssh-targets/%d", id), "", true); code != 404 || coll.reloadCount() != 5 {
+		t.Errorf("delete again: %d, %d reloads", code, coll.reloadCount())
+	}
+}
+
+// Without a collection the status says stopped.
+func TestSSHTargetStatusWithoutCollection(t *testing.T) {
+	a, _, _ := newSSHTargetServer(t)
+	code, out := a.do("POST", "/api/ssh-targets", `{"name":"h","address":"192.0.2.1","user":"u","password":"p"}`, true)
+	st, _ := out["status"].(map[string]any)
+	if code != 200 || st["state"] != "stopped" {
+		t.Errorf("create: %d %v", code, out)
+	}
+	id := int(out["id"].(float64))
+	if code, _ := a.do("POST", fmt.Sprintf("/api/ssh-targets/%d/test", id), "", true); code != 503 {
+		t.Errorf("test without a collection: %d", code)
+	}
+}
+
+func TestSSHTargetTest(t *testing.T) {
+	coll := &fakeCollector{result: collect.TestResult{State: collect.TestOK, Kind: "linux", OS: "Linux 6.1.0", Vendor: "Linux", Sudo: true, Arch: "x86_64", Collector: true}}
+	a, _, _ := newSSHTargetServerWith(t, coll)
+	_, out := a.do("POST", "/api/ssh-targets", `{"name":"h","address":"192.0.2.1","user":"u","password":"p"}`, true)
+	id := uint(out["id"].(float64))
+	path := fmt.Sprintf("/api/ssh-targets/%d/test", id)
+
+	code, out := a.do("POST", path, "", true)
+	if code != 200 || out["state"] != "ok" || out["kind"] != "linux" || out["os"] != "Linux 6.1.0" || out["sudo"] != true ||
+		out["root"] != false || out["arch"] != "x86_64" || out["collector"] != true {
+		t.Errorf("test: %d %v", code, out)
+	}
+	if fmt.Sprint(coll.tested) != fmt.Sprintf("[%d]", id) {
+		t.Errorf("tested %v", coll.tested)
+	}
+	if code, _ := a.do("GET", path, "", false); code != 405 {
+		t.Errorf("GET: %d", code)
+	}
+	if code, _ := a.do("POST", "/api/ssh-targets/999/test", "", true); code != 404 {
+		t.Errorf("missing target: %d", code)
+	}
+	if len(coll.tested) != 1 {
+		t.Errorf("tested %v", coll.tested)
+	}
+}
+
+// An import that brings SSH targets tells the collection; one that leaves
+// them alone does not.
+func TestImportReloadsTheSSHTargets(t *testing.T) {
+	dir := t.TempDir()
+	store := testDB(t, dir)
+	am, _, err := auth.New(store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := settings.Load(store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alerts, err := alert.NewAlertManager(store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, err := sshtarget.New(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := targets.Create(sshtarget.Input{Name: "h", Address: "192.0.2.1", User: "u", Password: sshTestSecret}); err != nil {
+		t.Fatal(err)
+	}
+	var reloads atomic.Int32
+	mux := http.NewServeMux()
+	registerAuth(mux, am)
+	(&transferAPI{am: am, st: st, alerts: alerts, targets: targets, reloadTargets: func() { reloads.Add(1) },
+		version: "test", running: st.Get(), ifaceExists: func(string) bool { return true }, setLevel: func(logx.Level) {}}).register(mux)
+	ts := httptest.NewServer(http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))
+	t.Cleanup(ts.Close)
+	jar, _ := cookiejar.New(nil)
+	a := &authClient{t: t, base: ts.URL, c: &http.Client{Jar: jar}}
+	b, _ := os.ReadFile(filepath.Join(dir, "initial-password"))
+	a.do("POST", "/api/login", `{"password":"`+strings.TrimSpace(string(b))+`"}`, false)
+	if code, _ := a.do("POST", "/api/setup", `{"username":"admin","password":"correct horse"}`, true); code != 200 { // hook:allow (a fake test password)
+		t.Fatalf("setup: %d", code)
+	}
+	code, out := a.do("POST", "/api/export/settings", `{"password":"file pass","accountPassword":"correct horse"}`, true)
+	if code != 200 {
+		t.Fatalf("export: %d %v", code, out)
+	}
+	file := out["file"].(string)
+	if code, out := a.do("POST", "/api/import/settings", `{"password":"file pass","file":"`+file+`","accountPassword":"correct horse"}`, true); code != 200 || out["sshTargets"] != float64(1) || reloads.Load() != 1 {
+		t.Errorf("import: %d %v, %d reloads", code, out, reloads.Load())
+	}
+	if code, _ := a.do("POST", "/api/import/settings", `{"password":"wrong pass","file":"`+file+`","accountPassword":"correct horse"}`, true); code != 400 || reloads.Load() != 1 {
+		t.Errorf("refused import: %d, %d reloads", code, reloads.Load())
 	}
 }

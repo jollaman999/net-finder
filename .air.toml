@@ -2,7 +2,7 @@ root = "."
 tmp_dir = "tmp"
 
 [build]
-  cmd = "go build -ldflags '-s -w' -o ./net-finder ./cmd/net-finder"
+  cmd = "make agents && go build -ldflags '-s -w' -o ./net-finder ./cmd/net-finder"
   bin = "./net-finder"
   full_bin = "sudo ./net-finder"
   include_ext = ["go", "html"]
