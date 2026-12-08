@@ -48,8 +48,7 @@ const versionLinePrefix = "# net-finder "
 var ErrNoSignedVersion = errors.New("SHA256SUMS names no version")
 
 // releaseKeyBytes is the public half of the release key, the 32 raw bytes
-// ed25519 works on. It is the key tunnel-manager releases are signed with as
-// well. Whoever can change one file of a release can change the checksums
+// ed25519 works on. Whoever can change one file of a release can change the checksums
 // too; only the holder of the private key can make a signature that matches.
 const releaseKeyBytes = "\xe7\xb4\x2c\x34\x52\x62\x74\xe4" +
 	"\xb6\x9d\xc3\x1c\x9c\x15\x38\x9c" +

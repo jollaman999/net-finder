@@ -1,7 +1,6 @@
 // Package install registers net-finder as a systemd service and puts a
-// release of it in place, the way tunnel-manager's internal/install does,
-// trimmed to Linux: net-finder sends through raw sockets and runs nowhere
-// else.
+// release of it in place, on Linux only: net-finder sends through raw
+// sockets and runs nowhere else.
 //
 // It also reads the newest GitHub release (Check) and fetches and verifies
 // one (Fetch) for the update on the Update tab of Settings.

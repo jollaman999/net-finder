@@ -1,7 +1,7 @@
 // Package db opens the SQLite database that keeps the users, the settings,
-// the alert rules and the HTTPS certificate, as tunnel-manager does: the
-// pure-Go driver, write-ahead logging, one connection, and the file and the
-// ones SQLite keeps beside it narrowed to mode 0600.
+// the alert rules and the HTTPS certificate: the pure-Go driver, write-ahead
+// logging, one connection, and the file and the ones SQLite keeps beside it
+// narrowed to mode 0600.
 package db
 
 import (
