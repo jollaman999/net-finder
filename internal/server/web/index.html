@@ -5246,7 +5246,7 @@ async function pollData() {
     const allHosts = hosts || [];
     const allConflicts = conflicts || [];
     if (!statusFailed) {
-      scanHostCount = allHosts.length;
+      scanHostCount = { v4: allHosts.filter(h => !isIPv6(h.ip)).length, v6: allHosts.filter(h => isIPv6(h.ip)).length };
       renderProgressMeta();
     }
     const showV6 = displayMode === 'ipv6';
@@ -5330,7 +5330,7 @@ const SCAN_STEP_OF_PHASE = {
 };
 let lastGoodStatus = null;  // last /api/status reply that came through
 let statusFailed = false;   // the last poll of /api/status got no reply
-let scanHostCount = 0;      // hosts found, from /api/hosts
+let scanHostCount = { v4: 0, v6: 0 }; // hosts found per family, from /api/hosts
 // What this page saw of the scan that started at startedAt: the furthest
 // step and percent. A stopped scan is shown as far as it got; the percent
 // also never steps back when the ARP and NDP branches finish out of order.
@@ -5437,9 +5437,15 @@ function renderProgressMeta() {
   const kind = scanKind(lastGoodStatus);
   if (kind === 'idle') { meta.textContent = ''; return; }
   const elapsed = elapsedBase + (kind === 'running' ? performance.now() - elapsedAt : 0);
-  const part = (key, value) => '<span>' + esc(t(key)).replace('{0}', '<b>' + esc(String(value)) + '</b>') + '</span>';
-  meta.innerHTML = part(kind === 'running' ? 'prog_hosts_so_far' : 'prog_hosts_found', scanHostCount)
-    + (lastGoodStatus.startedAt ? part(kind === 'running' ? 'prog_elapsed' : 'prog_took', fmtDuration(elapsed)) : '');
+  const part = (key, valueHTML) => '<span>' + esc(t(key)).replace('{0}', valueHTML) + '</span>';
+  const bold = v => '<b>' + esc(String(v)) + '</b>';
+  // The hosts of each family the scan looks for, IPv4 and IPv6 apart.
+  const mode = lastGoodStatus.ipMode || scannerIPMode;
+  const counts = [];
+  if (mode !== 'ipv6') counts.push('IPv4 ' + bold(scanHostCount.v4));
+  if (mode !== 'ipv4') counts.push('IPv6 ' + bold(scanHostCount.v6));
+  meta.innerHTML = part(kind === 'running' ? 'prog_hosts_so_far' : 'prog_hosts_found', counts.join(' &middot; '))
+    + (lastGoodStatus.startedAt ? part(kind === 'running' ? 'prog_elapsed' : 'prog_took', bold(fmtDuration(elapsed))) : '');
 }
 
 function renderBackgroundRows() {
