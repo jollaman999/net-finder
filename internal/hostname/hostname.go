@@ -590,20 +590,82 @@ func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) string {
 			continue
 		}
 		hs.probed[p] = true
-		ps := strconv.Itoa(p)
-		if r := tryHTTP(ip, ps); r != nil {
-			if r.isTLS {
-				hs.https = append(hs.https, *r)
-			} else {
-				hs.http = append(hs.http, *r)
-			}
-			continue
-		}
-		if d := tryDB(ip, ps); d != nil {
-			hs.db = append(hs.db, *d)
-		}
+		probePort(ip, p, hs)
 	}
 	return hs.note()
+}
+
+// bannerWait is how long an open port is listened to before anything is
+// sent: a server-first protocol greets at once on connect.
+const bannerWait = 800 * time.Millisecond
+
+// probePort works out the service on one open port without taking the port
+// number's word for it, and sends a server only what its own protocol
+// expects, so that no RDP, SSH or SMB server logs a stray TLS or HTTP request
+// as an error:
+//  1. Listen first. A server that speaks before it is spoken to (SSH, FTP,
+//     SMTP, POP3, IMAP, VNC, MySQL, Telnet) is told by its greeting, and
+//     nothing more is sent to it.
+//  2. Ask what the port number suggests: RDP on 3389, SMB on 445, the
+//     NetBIOS session service on 139. A right answer settles it.
+//  3. Otherwise, or when that answer did not come, try TLS and HTTP, then
+//     the database the port number suggests, as before.
+func probePort(ip string, p int, hs *hostServices) {
+	probeService(ip, strconv.Itoa(p), p, hs)
+}
+
+// probeService is probePort for a service at ip:port that the port number
+// hint suggests.
+func probeService(ip, port string, hint int, hs *hostServices) {
+	greeting, reached := listenFirst(ip, port)
+	if !reached {
+		return
+	}
+	if len(greeting) > 0 {
+		if name := parseMySQLGreeting(greeting); name != "" {
+			hs.db = append(hs.db, dbProbeResult{port: port, name: name})
+		}
+		return
+	}
+	switch hint {
+	case 3389:
+		if isRDP(ip, port) {
+			return
+		}
+	case 445:
+		if isSMB(ip, port) {
+			return
+		}
+	case 139:
+		if isNetBIOSSession(ip, port) {
+			return
+		}
+	}
+	if r := tryHTTP(ip, port); r != nil {
+		if r.isTLS {
+			hs.https = append(hs.https, *r)
+		} else {
+			hs.http = append(hs.http, *r)
+		}
+		return
+	}
+	if d := tryDB(ip, port); d != nil {
+		hs.db = append(hs.db, *d)
+	}
+}
+
+// listenFirst connects to ip:port and returns what the server sends before
+// it is sent anything; reached is false when the port could not be reached.
+func listenFirst(ip, port string) (greeting []byte, reached bool) {
+	conn, err := net.DialTimeout("tcp", dialTarget(ip, port), 1*time.Second)
+	if err != nil {
+		return nil, false
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(bannerWait))
+	buf := make([]byte, 256)
+	n, _ := conn.Read(buf)
+	return buf[:n], true
 }
 
 // maxProbedPorts bounds the open ports of one host that are probed. A port
@@ -644,18 +706,7 @@ func scanAndProbe(ip string, ports []int, hs *hostServices, sem chan struct{}, s
 			continue
 		}
 		hs.probed[p] = true
-		ps := strconv.Itoa(p)
-		if r := tryHTTP(ip, ps); r != nil {
-			if r.isTLS {
-				hs.https = append(hs.https, *r)
-			} else {
-				hs.http = append(hs.http, *r)
-			}
-			continue
-		}
-		if d := tryDB(ip, ps); d != nil {
-			hs.db = append(hs.db, *d)
-		}
+		probePort(ip, p, hs)
 	}
 }
 
@@ -787,14 +838,10 @@ var dbActiveProbePorts = map[int]string{
 	1526:  "oracle",
 }
 
-// tryDB probes a single open port for a well-known database service. It first
-// reads any server-sent banner (catches MySQL/MariaDB on any port), then, for
-// standard DB ports, sends a protocol-specific probe.
+// tryDB probes a single open port for a well-known database service: for
+// standard DB ports, it sends a protocol-specific probe. MySQL/MariaDB greets
+// first and is told by probePort from its greeting, on any port.
 func tryDB(ip, port string) *dbProbeResult {
-	if name := probeMySQLBanner(ip, port); name != "" {
-		return &dbProbeResult{port: port, name: name}
-	}
-
 	pnum, _ := strconv.Atoi(port)
 	var name string
 	switch dbActiveProbePorts[pnum] {
@@ -817,18 +864,11 @@ func tryDB(ip, port string) *dbProbeResult {
 	return nil
 }
 
-// probeMySQLBanner reads the MySQL/MariaDB initial handshake (sent by the server
-// immediately on connect) and extracts the server version.
-func probeMySQLBanner(ip, port string) string {
-	conn, err := net.DialTimeout("tcp", dialTarget(ip, port), 1*time.Second)
-	if err != nil {
-		return ""
-	}
-	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
-	buf := make([]byte, 256)
-	n, err := conn.Read(buf)
-	if err != nil || n < 6 {
+// parseMySQLGreeting returns the server version a MySQL/MariaDB greeting
+// names, or "" when buf is no such greeting.
+func parseMySQLGreeting(buf []byte) string {
+	n := len(buf)
+	if n < 6 {
 		return ""
 	}
 	// Packet: [3-byte length][seq=0][protocol version=10][server version cstring]
