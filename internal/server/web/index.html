@@ -6524,10 +6524,16 @@ function getAlertFormData() {
   return cfg;
 }
 
+// alertMsgTimer clears the message shown last; a newer message cancels it,
+// so an earlier one's timer does not wipe it out early.
+let alertMsgTimer = null;
+
 function showAlertMsg(ok, text) {
   const el = document.getElementById('alertMsg');
   el.innerHTML = '<div class="alert-msg ' + (ok ? 'alert-msg-ok' : 'alert-msg-err') + '">' + esc(text) + '</div>';
-  setTimeout(() => { el.innerHTML = ''; }, 4000);
+  el.scrollIntoView({ block: 'nearest' });
+  clearTimeout(alertMsgTimer);
+  alertMsgTimer = setTimeout(() => { el.innerHTML = ''; }, 4000);
 }
 
 async function saveAlert() {
@@ -6543,7 +6549,10 @@ async function saveAlert() {
       return;
     }
     if (editingAlertId) {
-      resetAlertForm();
+      // Show the rule as the server now holds it, rather than the empty form
+      // of a new rule, whose boxes all start ticked and looked as if the
+      // change had not been kept.
+      await editAlert(editingAlertId);
       showAlertMsg(true, t('alert_updated'));
     } else {
       showAlertMsg(true, t('alert_saved'));
@@ -6555,7 +6564,7 @@ async function saveAlert() {
 }
 
 function editAlert(id) {
-  api('/api/alerts').then(r => r.json()).then(configs => {
+  return api('/api/alerts').then(r => r.json()).then(configs => {
     const cfg = (configs || []).find(c => c.id === id);
     if (!cfg) return;
     editingAlertId = id;
