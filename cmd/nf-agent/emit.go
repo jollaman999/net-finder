@@ -94,6 +94,13 @@ func (e *emitter) host(h agentproto.Host) bool {
 	return true
 }
 
+// alive writes an alive event, which says the program is still there when
+// it has no new host to tell. Like everything but the hello it waits for
+// the Config, and nothing goes after done.
+func (e *emitter) alive() {
+	e.send(agentproto.Event{Type: agentproto.TypeAlive})
+}
+
 // finish writes the done event; nothing is written after it.
 func (e *emitter) finish() {
 	e.mu.Lock()

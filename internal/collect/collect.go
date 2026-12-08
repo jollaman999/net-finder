@@ -65,7 +65,10 @@ type Status struct {
 	// Hosts is how many different addresses the target reported within the
 	// last 30 minutes, which is as long as the scanner keeps them.
 	Hosts int `json:"hosts"`
-	// LastSeen is when the last observations came.
+	// LastSeen is when the target was last heard from: the last line
+	// nf-agent wrote (hosts are counted when their batch goes out, within
+	// timing.batch), or the last read of the neighbour tables or of the
+	// device that came back, with or without hosts in it.
 	LastSeen time.Time `json:"lastSeen,omitzero"`
 	// Since is when the target entered State.
 	Since time.Time `json:"since,omitzero"`
@@ -427,9 +430,10 @@ func (m *Manager) setState(w *worker, state, msg string) {
 	})
 }
 
-// observe hands obs to the sink and counts the hosts, unless w was
-// replaced: a goroutine stopped by Reload must not bring back what the sink
-// was told to forget.
+// observe hands obs to the sink, counts the hosts and notes the target as
+// heard from now, unless w was replaced: a goroutine stopped by Reload must
+// not bring back what the sink was told to forget. An empty obs only does
+// the last two.
 func (m *Manager) observe(w *worker, obs []models.SSHObservation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

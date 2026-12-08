@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	neighEvery       = 30 * time.Second // how often the neighbour tables are read
+	neighEvery       = 30 * time.Second // how often the neighbour tables are read and an alive event sent
 	sweepEvery       = 10 * time.Minute // from the start of one sweep to the next
 	askAgain         = 30 * time.Minute // before a host is asked for its name again
 	sweepAnswer      = 5 * time.Second  // an ARP reply this soon after our request is its answer
@@ -203,6 +203,7 @@ func (a *agent) pollNeigh() {
 	defer t.Stop()
 	for {
 		a.readNeigh()
+		a.out.alive()
 		select {
 		case <-a.done:
 			return

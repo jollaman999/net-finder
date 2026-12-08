@@ -487,6 +487,9 @@ func (w *worker) agent(ctx context.Context, c *ssh.Client, data []byte, root boo
 				}
 				return errors.New("the collector ended")
 			}
+			if ev.Type != agentproto.TypeHost {
+				m.observe(w, nil)
+			}
 			switch ev.Type {
 			case agentproto.TypeHello:
 				if h := ev.Hello; h != nil {

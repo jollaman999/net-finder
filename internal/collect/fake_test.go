@@ -61,6 +61,10 @@ type fakeHost struct {
 	getent   map[string][]string
 	noGetent bool
 	noise    string
+	// aliveOnly makes nf-agent report no host: after the first Config it
+	// writes an event of a type nobody knows, then an alive event every
+	// aliveEvery until its input ends.
+	aliveOnly bool
 
 	mu        sync.Mutex
 	logins    int
@@ -358,6 +362,10 @@ func (h *fakeHost) exec(ch ssh.Channel, cmd string) {
 	}
 }
 
+// aliveEvery is how often the fake nf-agent of an aliveOnly host writes an
+// alive event.
+const aliveEvery = 20 * time.Millisecond
+
 // agent plays nf-agent: a hello, then two hosts once the first Config came,
 // then every further Config recorded until its input ends.
 func (h *fakeHost) agent(ch ssh.Channel, root bool) {
@@ -365,6 +373,8 @@ func (h *fakeHost) agent(ch ssh.Channel, root bool) {
 	_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeHello, Hello: &agentproto.Hello{Version: agentproto.Version, Arch: "amd64", Root: root}})
 	sc := agentproto.NewScanner(ch)
 	first := true
+	ended := make(chan struct{})
+	var alive sync.WaitGroup
 	for sc.Scan() {
 		cfg, err := agentproto.ParseConfig(sc.Bytes())
 		if err != nil {
@@ -377,10 +387,30 @@ func (h *fakeHost) agent(ch ssh.Channel, root bool) {
 			continue
 		}
 		first = false
+		if h.aliveOnly {
+			_ = agentproto.Write(ch, agentproto.Event{Type: "nf-test-unknown", Message: "from a later version"})
+			alive.Add(1)
+			go func() {
+				defer alive.Done()
+				t := time.NewTicker(aliveEvery)
+				defer t.Stop()
+				for {
+					select {
+					case <-ended:
+						return
+					case <-t.C:
+						_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeAlive})
+					}
+				}
+			}()
+			continue
+		}
 		_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeHost, Host: &agentproto.Host{IP: "192.0.2.10", MAC: "02:00:00:00:00:0a", Iface: "eth0", Via: agentproto.ViaNeigh, OnLink: true}})
 		_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeError, Message: "no root: not listening"})
 		_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeHost, Host: &agentproto.Host{IP: "198.51.100.20", MAC: "02:00:00:00:01:14", Iface: "eth0", Via: agentproto.ViaARP, Name: "printer", OnLink: false}})
 	}
+	close(ended)
+	alive.Wait()
 	exitWith(ch, 0)
 }
 

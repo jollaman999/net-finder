@@ -2131,7 +2131,7 @@ const i18n = {
     ssh_st_root: 'root',
     ssh_st_noroot: 'not root: neighbour tables only',
     ssh_st_hosts: '{0} hosts',
-    ssh_st_last: 'last collected {0}',
+    ssh_st_last: 'last heard {0}',
     ssh_test_btn: 'Test connection',
     ssh_testing: 'Connecting...',
     ssh_test_ok: 'Connected',
@@ -2674,7 +2674,7 @@ const i18n = {
     ssh_st_root: 'root',
     ssh_st_noroot: 'root 아님: 이웃 표만',
     ssh_st_hosts: '호스트 {0}개',
-    ssh_st_last: '마지막 수집 {0}',
+    ssh_st_last: '마지막 응답 {0}',
     ssh_test_btn: '접속 시험',
     ssh_testing: '접속 중...',
     ssh_test_ok: '접속됨',
@@ -3217,7 +3217,7 @@ const i18n = {
     ssh_st_root: 'root',
     ssh_st_noroot: 'root ではない: 近隣テーブルのみ',
     ssh_st_hosts: 'ホスト {0} 件',
-    ssh_st_last: '最終収集 {0}',
+    ssh_st_last: '最終応答 {0}',
     ssh_test_btn: '接続テスト',
     ssh_testing: '接続中...',
     ssh_test_ok: '接続できました',
@@ -3760,7 +3760,7 @@ const i18n = {
     ssh_st_root: 'root',
     ssh_st_noroot: '非 root：仅邻居表',
     ssh_st_hosts: '{0} 台主机',
-    ssh_st_last: '上次收集 {0}',
+    ssh_st_last: '最后响应 {0}',
     ssh_test_btn: '测试连接',
     ssh_testing: '正在连接...',
     ssh_test_ok: '已连接',
@@ -4651,7 +4651,7 @@ const sshStateColor = { collecting: 'var(--ok)', connecting: 'var(--text-muted)'
 
 // sshStatusHTML is the line that tells where the collection from tg stands:
 // its state, what the target is, whether it runs as root, how many hosts it
-// sees and when it last reported, and the server's message.
+// sees and when it was last heard from, and the server's message.
 function sshStatusHTML(tg) {
   const s = tg.status;
   if (!s || !s.state) return '';

@@ -23,6 +23,7 @@ func TestRoundTrip(t *testing.T) {
 		{Type: TypeHost, Host: &Host{IP: "192.0.2.20", MAC: "02:00:00:00:00:02", Iface: "eth0", Via: ViaMDNS, Name: "printer", OnLink: true}},
 		{Type: TypeHost, Host: &Host{IP: "203.0.113.5", MAC: "02:00:00:00:00:03", Iface: "eth0", Via: ViaARP}},
 		{Type: TypeError, Message: "listen: operation not permitted"},
+		{Type: TypeAlive},
 		{Type: TypeDone},
 	}
 
@@ -67,6 +68,25 @@ func TestRoundTrip(t *testing.T) {
 	}
 	if i != len(events) {
 		t.Fatalf("read %d events, wrote %d", i, len(events))
+	}
+}
+
+// The alive event is the type alone, and a line of a type this side does
+// not know reads without an error.
+func TestAliveAndUnknownType(t *testing.T) {
+	var buf bytes.Buffer
+	if err := Write(&buf, Event{Type: TypeAlive}); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != `{"type":"alive"}`+"\n" {
+		t.Fatalf("alive: %q", got)
+	}
+	e, err := ParseEvent([]byte(`{"type":"later","later":{"n":1}}`))
+	if err != nil {
+		t.Fatalf("unknown type: %v", err)
+	}
+	if e.Type != "later" || e.Hello != nil || e.Host != nil || e.Iface != nil {
+		t.Fatalf("unknown type: %+v", e)
 	}
 }
 

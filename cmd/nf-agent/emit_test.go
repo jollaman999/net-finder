@@ -59,6 +59,28 @@ func TestEmitterWaitsForConfig(t *testing.T) {
 	}
 }
 
+// The alive event goes out only between the Config and done.
+func TestEmitterAlive(t *testing.T) {
+	var buf bytes.Buffer
+	e := newEmitter(&buf)
+	e.alive()
+	if got := types(readEvents(t, &buf)); got != "" {
+		t.Fatalf("before the Config: %s", got)
+	}
+	e.start()
+	e.alive()
+	e.alive()
+	e.finish()
+	e.alive()
+	evs := readEvents(t, &buf)
+	if got := types(evs); got != "alive,alive,done" {
+		t.Fatalf("events: %s", got)
+	}
+	if evs[0].Hello != nil || evs[0].Host != nil || evs[0].Iface != nil || evs[0].Message != "" {
+		t.Fatalf("alive carries something: %+v", evs[0])
+	}
+}
+
 func TestEmitterHostRepeats(t *testing.T) {
 	var buf bytes.Buffer
 	e := newEmitter(&buf)

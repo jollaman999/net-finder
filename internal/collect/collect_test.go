@@ -3,6 +3,7 @@ package collect
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"reflect"
 	"regexp"
@@ -955,6 +956,41 @@ func TestHostNameWithTwoAddresses(t *testing.T) {
 	st := r.waitState(tg.ID, StateExcluded)
 	if st.Message != "two.nf-test.invalid (192.0.2.77) is on the scan exclusion list; not connected to" {
 		t.Errorf("message %q", st.Message)
+	}
+}
+
+// An nf-agent that reports no host but keeps sending alive events keeps
+// the time the target was last heard from moving, and an event of a type
+// this side does not know neither ends the collection nor is taken as a
+// host.
+func TestAliveMovesLastSeen(t *testing.T) {
+	h := newFakeHost(t, fakeLinux)
+	h.root = true
+	h.aliveOnly = true
+	r := newRig(t)
+	id := r.add("lin", h, sshtarget.KindLinux, true)
+	r.run()
+	r.waitState(id, StateCollecting)
+
+	// The hello and the unknown event move it at most twice; the rest is
+	// the alive events.
+	var times []time.Time
+	var st Status
+	eventually(t, "five different last-heard times", func() bool {
+		st, _ = r.m.Status(id)
+		if !st.LastSeen.IsZero() && (len(times) == 0 || st.LastSeen.After(times[len(times)-1])) {
+			times = append(times, st.LastSeen)
+		}
+		return len(times) >= 5
+	}, func() string { return fmt.Sprintf("%d times, status %+v", len(times), st) })
+	if st.State != StateCollecting || st.Hosts != 0 {
+		t.Errorf("status: %+v", st)
+	}
+	if got := r.sink.seen("lin"); len(got) != 0 {
+		t.Errorf("observations from alive events: %+v", got)
+	}
+	if n := len(h.snapshot().agentCmds); n != 1 {
+		t.Errorf("the collector was started %d times", n)
 	}
 }
 

@@ -47,13 +47,18 @@ type Config struct {
 	MaxSweepPrefix int `json:"maxSweepPrefix,omitempty"`
 }
 
-// Event types.
+// Event types. A reader skips a type it does not know, so a new one does
+// not need a new Version.
 const (
 	TypeHello = "hello"
 	TypeIface = "iface"
 	TypeHost  = "host"
 	TypeError = "error"
 	TypeDone  = "done"
+	// TypeAlive carries nothing. The program sends it every 30 seconds
+	// once the first Config came, so net-finder hears from it while it
+	// has no new host to tell.
+	TypeAlive = "alive"
 )
 
 // How a host was seen (Host.Via).
