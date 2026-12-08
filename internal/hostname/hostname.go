@@ -472,19 +472,35 @@ func resolveTLS(ip string) string {
 
 	// Try SAN DNS names first (more specific)
 	for _, name := range cert.DNSNames {
-		name = strings.TrimSpace(name)
-		if name != "" && name != ip && !strings.HasPrefix(name, "*") {
+		if name = strings.TrimSpace(name); certHostName(name, ip) {
 			return name
 		}
 	}
 
 	// Fall back to CN
-	cn := strings.TrimSpace(cert.Subject.CommonName)
-	if cn != "" && cn != ip && !strings.HasPrefix(cn, "*") {
+	if cn := strings.TrimSpace(cert.Subject.CommonName); certHostName(cn, ip) {
 		return cn
 	}
 
 	return ""
+}
+
+// certHostName reports whether a name in the TLS certificate of ip names the
+// host. Wildcards, the address itself, and the names of the certificates a
+// server makes up when it has none of its own do not: Traefik's carries a
+// random "<hex>.<hex>.traefik.default" and the CN "TRAEFIK DEFAULT CERT",
+// ingress-nginx's "ingress.local" and the CN "Kubernetes Ingress Controller
+// Fake Certificate". A name with a space in it is no host name either.
+func certHostName(name, ip string) bool {
+	lower := strings.ToLower(name)
+	switch {
+	case name == "", name == ip, strings.HasPrefix(name, "*"), strings.ContainsAny(name, " \t"):
+		return false
+	case strings.HasSuffix(lower, ".traefik.default"), lower == "ingress.local",
+		lower == "localhost", lower == "localhost.localdomain":
+		return false
+	}
+	return true
 }
 
 // resolveSMTP connects to port 25 and extracts hostname from SMTP banner
