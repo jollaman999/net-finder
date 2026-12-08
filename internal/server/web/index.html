@@ -6434,6 +6434,15 @@ function updateAlertEventAllFor(ver) {
 // means all of them, so unticking everything used to save "all".
 const ALERT_NONE = 'none';
 
+// allUnticked reports whether the user left a list empty: its All box and
+// every box under it unticked. It goes by the All box, since a list can have
+// no box under it at all (no IPv6 subnet known yet), and an empty list would
+// then be saved as all of them.
+function allUnticked(allId, checkedCount) {
+  const all = document.getElementById(allId);
+  return !!all && !all.checked && checkedCount === 0;
+}
+
 function getAlertFormData() {
   const smtpFrom = document.getElementById('alertSmtpFrom').value.trim();
   const smtpTo = document.getElementById('alertSmtpTo').value.trim();
@@ -6453,7 +6462,7 @@ function getAlertFormData() {
   if (!allV4) {
     document.querySelectorAll('.alert-subnet-cb-v4:checked').forEach(cb => subnetsV4.push(cb.value));
   }
-  if (cbsV4.length > 0 && checkedV4 === 0) subnetsV4 = [ALERT_NONE];
+  if (allUnticked('alertSubnetAllV4', checkedV4)) subnetsV4 = [ALERT_NONE];
   // Collect IPv6 subnets
   const cbsV6 = document.querySelectorAll('.alert-subnet-cb-v6');
   const checkedV6 = document.querySelectorAll('.alert-subnet-cb-v6:checked').length;
@@ -6462,7 +6471,7 @@ function getAlertFormData() {
   if (!allV6) {
     document.querySelectorAll('.alert-subnet-cb-v6:checked').forEach(cb => subnetsV6.push(cb.value));
   }
-  if (cbsV6.length > 0 && checkedV6 === 0) subnetsV6 = [ALERT_NONE];
+  if (allUnticked('alertSubnetAllV6', checkedV6)) subnetsV6 = [ALERT_NONE];
   // Collect IPv4 events
   const evCbsV4 = document.querySelectorAll('.alert-event-cb-v4');
   const evCheckedV4 = document.querySelectorAll('.alert-event-cb-v4:checked').length;
@@ -6471,7 +6480,7 @@ function getAlertFormData() {
   if (!evAllV4) {
     document.querySelectorAll('.alert-event-cb-v4:checked').forEach(cb => eventsV4.push(cb.value));
   }
-  if (evCbsV4.length > 0 && evCheckedV4 === 0) eventsV4 = [ALERT_NONE];
+  if (allUnticked('alertEventAllV4', evCheckedV4)) eventsV4 = [ALERT_NONE];
   // Collect IPv6 events
   const evCbsV6 = document.querySelectorAll('.alert-event-cb-v6');
   const evCheckedV6x = document.querySelectorAll('.alert-event-cb-v6:checked').length;
@@ -6480,7 +6489,7 @@ function getAlertFormData() {
   if (!evAllV6) {
     document.querySelectorAll('.alert-event-cb-v6:checked').forEach(cb => eventsV6.push(cb.value));
   }
-  if (evCbsV6.length > 0 && evCheckedV6x === 0) eventsV6 = [ALERT_NONE];
+  if (allUnticked('alertEventAllV6', evCheckedV6x)) eventsV6 = [ALERT_NONE];
   // If a tab is hidden due to scan mode, preserve original values when editing
   if (scannerIPMode === 'ipv4' && editingOriginalCfg) {
     subnetsV6 = editingOriginalCfg.subnetsV6 || [];
