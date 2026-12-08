@@ -258,7 +258,7 @@ The Update tab of the settings screen (admins only) shows the version running, t
 
 The time and the result of every check, Check now or the timer, failed or not, are kept in `update-check.last` in the config folder. After a restart the tab shows that result again (compared again with the version now running), and the interval is counted from that time, so a restart neither checks at once nor starts the interval over. Without the file the first check comes one interval after the start.
 
-**Release notes.** Under the versions the tab shows the notes of every release after the running one up to the latest, newest first with the newest open, or the notes of the running release where it is the latest. They are shown as text in English as the release was written: headings, lists, **bold** and `code` are drawn, nothing is read as HTML and addresses are not turned into links. Each release links to its page on GitHub. Drafts and prereleases are left out, and the notes of one release are cut after 32 KiB.
+**Release notes.** Under the versions the tab shows the notes of every release after the running one up to the latest, newest first with the newest open, or the notes of the running release where it is the latest. They are shown in English as the release was written, with their Markdown drawn: headings, lists and the lists under an item, code blocks, tables, rules, **bold**, `code` and links. Only http and https addresses become links, and nothing in the notes is read as HTML. Each release links to its page on GitHub. Drafts and prereleases are left out, and the notes of one release are cut after 32 KiB.
 
 **Docker.** In a container the tab checks and shows the notes but cannot install: update by pulling the new image and recreating the container.
 
