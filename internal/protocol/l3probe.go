@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"net"
 	"os"
 	"strconv"
@@ -135,37 +136,60 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 		close(icmpDone)
 	}
 
-	// TCP connect probes: worker pool, each connection globally rate-limited.
+	// TCP connect probes: a worker pool over the addresses, and on each
+	// address all the ports at once. Most addresses of a routed subnet are
+	// empty and answer nothing, so trying the ports one after another spent
+	// the timeout fifteen times an address and kept the probe well under the
+	// rate it may use. Every connection still takes a token of the global
+	// limit, and once one port answers the rest are given up.
 	tcpTimeout := 1 * time.Second
 	jobs := make(chan net.IP, 256)
 	var wg sync.WaitGroup
 	workers := 64
+	isAlive := func(ip string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return alive[ip]
+	}
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for ip := range jobs {
 				ipStr := ip.String()
-				for _, port := range l3ProbePorts {
-					mu.Lock()
-					done := alive[ipStr]
-					mu.Unlock()
-					if done {
-						break
-					}
-					netutil.ProbeAcquire()
-					conn, err := net.DialTimeout("tcp", net.JoinHostPort(ipStr, strconv.Itoa(port)), tcpTimeout)
-					if err == nil {
-						conn.Close()
-						markAlive(ipStr)
-						break
-					}
-					// A refused connection still proves the host is alive.
-					if strings.Contains(err.Error(), "refused") {
-						markAlive(ipStr)
-						break
-					}
+				if isAlive(ipStr) {
+					continue
 				}
+				ctx, cancel := context.WithCancel(context.Background())
+				var ports sync.WaitGroup
+				for _, port := range l3ProbePorts {
+					ports.Add(1)
+					go func(port int) {
+						defer ports.Done()
+						if ctx.Err() != nil {
+							return
+						}
+						netutil.ProbeAcquire()
+						if ctx.Err() != nil || isAlive(ipStr) {
+							return
+						}
+						d := net.Dialer{Timeout: tcpTimeout}
+						conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ipStr, strconv.Itoa(port)))
+						if err == nil {
+							conn.Close()
+							markAlive(ipStr)
+							cancel()
+							return
+						}
+						// A refused connection still proves the host is alive.
+						if strings.Contains(err.Error(), "refused") {
+							markAlive(ipStr)
+							cancel()
+						}
+					}(port)
+				}
+				ports.Wait()
+				cancel()
 			}
 		}()
 	}
