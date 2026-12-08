@@ -314,6 +314,61 @@ const (
 	MaxUpdateCheckIntervalHours = 8760
 )
 
+// The most packets or connections a second each send rate may be set to.
+// Higher ones swamp a switch or an IDS long before they speed a scan up.
+const (
+	MaxARPRate      = 1000
+	MaxProbeRate    = 10000
+	MaxPortscanRate = 10000
+	MaxSYNRate      = 100000
+)
+
+// Range is the smallest and the largest value a numeric setting takes.
+type Range struct {
+	Min int `json:"min"`
+	Max int `json:"max"`
+}
+
+// Ranges holds the range of every numeric setting, by its name. Validate
+// checks against it, the command line flags too, and the settings screen
+// shows it.
+var Ranges = map[string]Range{
+	"port":                      {1, 65535},
+	"arpRate":                   {1, MaxARPRate},
+	"probeRate":                 {1, MaxProbeRate},
+	"portscanRate":              {1, MaxPortscanRate},
+	"synRate":                   {1, MaxSYNRate},
+	"log.file.maxSizeMB":        {minLogSizeMB, MaxLogSizeMB},
+	"log.file.maxBackups":       {0, MaxLogBackups},
+	"log.file.maxAgeDays":       {0, MaxLogAgeDays},
+	"update.checkIntervalHours": {MinUpdateCheckIntervalHours, MaxUpdateCheckIntervalHours},
+}
+
+// CheckRange says whether v is in the range of the numeric setting name.
+func CheckRange(name string, v int) error {
+	r, ok := Ranges[name]
+	if !ok || (v >= r.Min && v <= r.Max) {
+		return nil
+	}
+	return &FieldError{Field: name, Msg: fmt.Sprintf("must be %d-%d (got %d)", r.Min, r.Max, v)}
+}
+
+// rates are the send rates, which had no maximum before 5.1.2.
+func rates(s *Settings) map[string]*int {
+	return map[string]*int{"arpRate": &s.ARPRate, "probeRate": &s.ProbeRate, "portscanRate": &s.PortscanRate, "synRate": &s.SYNRate}
+}
+
+// lowerRates brings a stored rate above its maximum down to it, so settings
+// saved before the maxima were set still load; the next save stores it.
+func lowerRates(s *Settings) {
+	for name, v := range rates(s) {
+		if max := Ranges[name].Max; *v > max {
+			logx.Warnf("Setting %s is %d, above its maximum %d: %d is used", name, *v, max, max)
+			*v = max
+		}
+	}
+}
+
 // Resolve takes each value from the command line when its flag was given
 // (given holds flag names, as flag.Visit reports them) and from stored
 // otherwise. It also returns the JSON names of the fields the command line
@@ -351,8 +406,8 @@ func ScanExcludeRules(s Settings) (*netutil.ExcludeRules, error) {
 // Validate checks every value. ifaceExists reports whether a network
 // interface of that name is present; nil skips that check.
 func Validate(s Settings, ifaceExists func(string) bool) error {
-	if s.Port < 1 || s.Port > 65535 {
-		return &FieldError{Field: "port", Msg: fmt.Sprintf("must be 1-65535 (got %d)", s.Port)}
+	if err := CheckRange("port", s.Port); err != nil {
+		return err
 	}
 	if s.Interface != "" && ifaceExists != nil && !ifaceExists(s.Interface) {
 		return &FieldError{Field: "interface", Msg: fmt.Sprintf("no network interface named %q", s.Interface)}
@@ -375,12 +430,9 @@ func Validate(s Settings, ifaceExists func(string) bool) error {
 	default:
 		return &FieldError{Field: "mode", Msg: fmt.Sprintf("must be ipv4, ipv6 or both (got %q)", s.Mode)}
 	}
-	for _, r := range []struct {
-		name string
-		val  int
-	}{{"arpRate", s.ARPRate}, {"probeRate", s.ProbeRate}, {"portscanRate", s.PortscanRate}, {"synRate", s.SYNRate}} {
-		if r.val < 1 {
-			return &FieldError{Field: r.name, Msg: fmt.Sprintf("must be at least 1 (got %d)", r.val)}
+	for _, name := range []string{"arpRate", "probeRate", "portscanRate", "synRate"} {
+		if err := CheckRange(name, *rates(&s)[name]); err != nil {
+			return err
 		}
 	}
 	if _, err := logx.ParseLevel(s.Log.Level); err != nil {
@@ -535,6 +587,7 @@ func parse(b []byte) (Settings, error) {
 	if err := json.Unmarshal(b, &s); err != nil {
 		return s, fmt.Errorf("damaged: %v", err)
 	}
+	lowerRates(&s)
 	// Whether an interface exists is left to startup, which reports a
 	// missing one the same way as a missing -i interface.
 	if err := Validate(s, nil); err != nil {

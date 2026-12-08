@@ -118,13 +118,13 @@ sudo ./net-finder [options]
 |------|---------|-------------|
 | `-i` | (auto-detect) | Network interface to use |
 | `-s` | (auto-discover) | Subnets to scan (comma-separated CIDR, e.g. `192.168.1.0/24,10.0.0.0/24`) |
-| `-p` | `9090` | Web dashboard port |
+| `-p` | `9090` | Web dashboard port (1-65535) |
 | `-auto` | `true` | Start scanning automatically on launch |
 | `-mode` | `both` | IP version mode: `ipv4`, `ipv6`, or `both` |
-| `-arp-rate` | `10` | Max ARP packets/sec (kept low to stay under Dynamic ARP Inspection thresholds) |
-| `-probe-rate` | `100` | Max routed L3 liveness probes/sec |
-| `-syn-rate` | `20000` | SYN-scan send rate (packets/sec) for the background service scan |
-| `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned |
+| `-arp-rate` | `10` | Max ARP packets/sec (kept low to stay under Dynamic ARP Inspection thresholds), 1-1000 |
+| `-probe-rate` | `100` | Max routed L3 liveness probes/sec, 1-10000 |
+| `-syn-rate` | `20000` | SYN-scan send rate (packets/sec) for the background service scan, 1-100000 |
+| `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned, 1-10000 |
 | `-https` | `true` | Serve the web UI over HTTPS; `-https=false` serves plain HTTP |
 | `-reset-password` | | Write a new initial password file to set up an administrator (the other users are kept) and exit |
 | `-install` | | Install Net Finder as the systemd service and start it; the other flags given go into the unit (see [Run as a systemd service](#run-as-a-systemd-service)) |

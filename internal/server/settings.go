@@ -64,6 +64,7 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 				"running":        running,
 				"locked":         a.locked,
 				"pendingRestart": settings.PendingRestart(a.running, stored, a.locked),
+				"ranges":         settings.Ranges,
 			})
 		case http.MethodPut:
 			var body struct {

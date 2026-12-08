@@ -77,11 +77,11 @@ func main() {
 	// A rate of 0 or less used to mean "no limit" in the limiter, so a typo
 	// like -syn-rate 0 sent as fast as the NIC allows.
 	for _, r := range []struct {
-		name string
-		val  int
-	}{{"arp-rate", *arpRate}, {"probe-rate", *probeRate}, {"portscan-rate", *portScanRate}, {"syn-rate", *synRate}} {
-		if r.val <= 0 {
-			fmt.Fprintf(os.Stderr, "-%s must be at least 1 (got %d)\n", r.name, r.val)
+		flag, name string
+		val        int
+	}{{"arp-rate", "arpRate", *arpRate}, {"probe-rate", "probeRate", *probeRate}, {"portscan-rate", "portscanRate", *portScanRate}, {"syn-rate", "synRate", *synRate}} {
+		if rg := settings.Ranges[r.name]; r.val < rg.Min || r.val > rg.Max {
+			fmt.Fprintf(os.Stderr, "-%s must be %d-%d (got %d)\n", r.flag, rg.Min, rg.Max, r.val)
 			os.Exit(2)
 		}
 	}

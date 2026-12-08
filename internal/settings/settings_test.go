@@ -720,3 +720,46 @@ func TestScanExcludeSaved(t *testing.T) {
 		t.Fatalf("pending restart %v, want none", p)
 	}
 }
+
+// The send rates have a maximum now. Saving one above it is refused, and one
+// stored above it before (when there was none) is brought down to it on load
+// instead of keeping the settings from loading at all.
+func TestRateMaximum(t *testing.T) {
+	dir := t.TempDir()
+	d := openDB(t, dir)
+	if err := d.DB.AutoMigrate(&row{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DB.Create(&row{ID: rowID, Data: `{"synRate": 250000, "probeRate": 300}`}).Error; err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(d, dir)
+	if err != nil {
+		t.Fatalf("settings with a rate above its new maximum did not load: %v", err)
+	}
+	if got := st.Get(); got.SYNRate != MaxSYNRate || got.ProbeRate != 300 {
+		t.Fatalf("loaded synRate %d, probeRate %d; want %d and 300", got.SYNRate, got.ProbeRate, MaxSYNRate)
+	}
+	for name, v := range map[string]int{"arpRate": MaxARPRate + 1, "probeRate": MaxProbeRate + 1, "portscanRate": MaxPortscanRate + 1, "synRate": MaxSYNRate + 1} {
+		var p Patch
+		switch name {
+		case "arpRate":
+			p.ARPRate = ptr(v)
+		case "probeRate":
+			p.ProbeRate = ptr(v)
+		case "portscanRate":
+			p.PortscanRate = ptr(v)
+		case "synRate":
+			p.SYNRate = ptr(v)
+		}
+		var fe *FieldError
+		if _, _, err := st.Update(p, nil, nil); !errors.As(err, &fe) || fe.Field != name {
+			t.Errorf("saving %s %d: %v, want a %s error", name, v, err, name)
+		}
+	}
+	var ok Patch
+	ok.SYNRate = ptr(MaxSYNRate)
+	if _, _, err := st.Update(ok, nil, nil); err != nil {
+		t.Fatalf("saving synRate at its maximum: %v", err)
+	}
+}

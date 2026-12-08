@@ -2104,7 +2104,7 @@ const i18n = {
     set_update_checkEnabled: 'Check for a newer release',
     upd_check_enabled_hint: 'Reads the latest release and its release notes from GitHub, without credentials. Nothing is downloaded. The time and result of the last check are kept in the config folder, so a restart shows them again and does not check before the interval is over.',
     set_update_checkIntervalHours: 'Check every (hours)',
-    upd_interval_hint: '1 to 8760. Counted from the last check, across restarts too. Saved values apply at once.',
+    upd_interval_hint: 'Counted from the last check, across restarts too. Saved values apply at once.',
     upd_interval_range: 'enter a whole number from 1 to 8760',
     set_update_autoInstall: 'Install a newer release without asking',
     upd_auto_hint: 'Off by default. When on, a newer release the timer finds is installed and the service restarted without anyone pressing a button. Only where Net Finder runs as the registered systemd service.',
@@ -2171,7 +2171,7 @@ const i18n = {
     set_log_file_path: 'File path',
     set_log_file_path_hint: 'An absolute path. Empty uses logs/net-finder.log in the config folder (~/.config/net-finder, or ./config with docker compose).',
     set_log_file_maxSizeMB: 'Max file size (MB)',
-    set_log_file_maxSizeMB_hint: 'When the file would grow past this, it is renamed with the time and a new one is started (1-10240).',
+    set_log_file_maxSizeMB_hint: 'When the file would grow past this, it is renamed with the time and a new one is started.',
     set_log_file_maxBackups: 'Old files to keep',
     set_log_file_maxBackups_hint: '0 keeps all of them.',
     set_log_file_maxAgeDays: 'Days to keep old files',
@@ -2228,6 +2228,7 @@ const i18n = {
     set_locked: 'Command-line value: change it where Net Finder is started.',
     set_err_field: '{0}: {1}',
     set_err_int: 'enter a whole number',
+    set_range: 'Range: {0} to {1}',
     set_no_change: 'Nothing to save.',
     set_saved: 'Saved.',
     set_saved_restart: 'Saved. The new values take effect after a restart.',
@@ -2565,7 +2566,7 @@ const i18n = {
     set_update_checkEnabled: '새 릴리즈 확인',
     upd_check_enabled_hint: 'GitHub 에서 최신 릴리즈와 변경 사항을 자격증명 없이 읽습니다. 아무것도 내려받지 않습니다. 마지막 확인 시각과 결과는 설정 폴더에 남아, 재시작해도 다시 보이고 주기가 지나기 전에는 다시 확인하지 않습니다.',
     set_update_checkIntervalHours: '확인 주기(시간)',
-    upd_interval_hint: '1~8760. 마지막 확인부터 세며 재시작해도 이어집니다. 저장하면 바로 반영됩니다.',
+    upd_interval_hint: '마지막 확인부터 세며 재시작해도 이어집니다. 저장하면 바로 반영됩니다.',
     upd_interval_range: '1에서 8760 사이의 정수를 입력하세요',
     set_update_autoInstall: '묻지 않고 새 릴리즈 설치',
     upd_auto_hint: '기본은 꺼짐입니다. 켜면 주기 확인이 찾은 새 릴리즈를 누가 누르지 않아도 설치하고 서비스를 재시작합니다. Net Finder 가 등록된 systemd 서비스로 돌 때만 동작합니다.',
@@ -2632,7 +2633,7 @@ const i18n = {
     set_log_file_path: '파일 경로',
     set_log_file_path_hint: '절대 경로. 비우면 설정 폴더의 logs/net-finder.log 를 씁니다 (~/.config/net-finder, docker compose 는 ./config).',
     set_log_file_maxSizeMB: '최대 파일 크기 (MB)',
-    set_log_file_maxSizeMB_hint: '파일이 이 크기를 넘게 되면 시각을 붙인 이름으로 바꾸고 새 파일을 시작합니다 (1-10240).',
+    set_log_file_maxSizeMB_hint: '파일이 이 크기를 넘게 되면 시각을 붙인 이름으로 바꾸고 새 파일을 시작합니다.',
     set_log_file_maxBackups: '보관할 옛 파일 수',
     set_log_file_maxBackups_hint: '0 이면 모두 보관합니다.',
     set_log_file_maxAgeDays: '옛 파일 보관 일수',
@@ -2689,6 +2690,7 @@ const i18n = {
     set_locked: '명령줄 값: Net Finder 를 띄우는 곳에서 바꾸세요.',
     set_err_field: '{0}: {1}',
     set_err_int: '정수를 입력하세요',
+    set_range: '범위: {0} ~ {1}',
     set_no_change: '바뀐 값이 없습니다.',
     set_saved: '저장했습니다.',
     set_saved_restart: '저장했습니다. 재시작하면 반영됩니다.',
@@ -3026,7 +3028,7 @@ const i18n = {
     set_update_checkEnabled: '新しいリリースを確認する',
     upd_check_enabled_hint: 'GitHub から最新リリースと変更内容を認証情報なしで読みます。何もダウンロードしません。最後の確認の時刻と結果は設定フォルダーに残るため、再起動後も表示され、間隔が過ぎるまで再確認しません。',
     set_update_checkIntervalHours: '確認間隔(時間)',
-    upd_interval_hint: '1~8760。最後の確認から数え、再起動しても引き継ぎます。保存するとすぐに反映されます。',
+    upd_interval_hint: '最後の確認から数え、再起動しても引き継ぎます。保存するとすぐに反映されます。',
     upd_interval_range: '1 から 8760 までの整数を入力してください',
     set_update_autoInstall: '確認せずに新しいリリースをインストールする',
     upd_auto_hint: '既定ではオフです。オンにすると、定期確認で見つかった新しいリリースを誰も押さなくてもインストールし、サービスを再起動します。Net Finder が登録済みの systemd サービスとして動いている場合のみです。',
@@ -3093,7 +3095,7 @@ const i18n = {
     set_log_file_path: 'ファイルパス',
     set_log_file_path_hint: '絶対パス。空の場合は設定フォルダの logs/net-finder.log を使います (~/.config/net-finder、docker compose では ./config)。',
     set_log_file_maxSizeMB: '最大ファイルサイズ (MB)',
-    set_log_file_maxSizeMB_hint: 'ファイルがこのサイズを超えると、時刻付きの名前に変更して新しいファイルを始めます (1-10240)。',
+    set_log_file_maxSizeMB_hint: 'ファイルがこのサイズを超えると、時刻付きの名前に変更して新しいファイルを始めます。',
     set_log_file_maxBackups: '保持する古いファイル数',
     set_log_file_maxBackups_hint: '0 はすべて保持します。',
     set_log_file_maxAgeDays: '古いファイルの保持日数',
@@ -3150,6 +3152,7 @@ const i18n = {
     set_locked: 'コマンドラインの値: Net Finder を起動する側で変更してください。',
     set_err_field: '{0}: {1}',
     set_err_int: '整数を入力してください',
+    set_range: '範囲: {0} ~ {1}',
     set_no_change: '変更はありません。',
     set_saved: '保存しました。',
     set_saved_restart: '保存しました。再起動後に反映されます。',
@@ -3487,7 +3490,7 @@ const i18n = {
     set_update_checkEnabled: '检查新发布',
     upd_check_enabled_hint: '不带凭据地从 GitHub 读取最新发布及其更新说明。不下载任何内容。上次检查的时间和结果保存在配置文件夹中，因此重启后仍会显示，且在间隔结束前不会再次检查。',
     set_update_checkIntervalHours: '检查间隔(小时)',
-    upd_interval_hint: '1~8760。从上次检查开始计算，重启后也继续。保存后立即生效。',
+    upd_interval_hint: '从上次检查开始计算，重启后也继续。保存后立即生效。',
     upd_interval_range: '请输入 1 到 8760 之间的整数',
     set_update_autoInstall: '不询问直接安装新发布',
     upd_auto_hint: '默认关闭。开启后，定期检查发现的新发布会在无人点击的情况下安装，并重启服务。仅在 Net Finder 作为已注册的 systemd 服务运行时有效。',
@@ -3554,7 +3557,7 @@ const i18n = {
     set_log_file_path: '文件路径',
     set_log_file_path_hint: '绝对路径。留空则使用配置文件夹中的 logs/net-finder.log（~/.config/net-finder，docker compose 为 ./config）。',
     set_log_file_maxSizeMB: '最大文件大小 (MB)',
-    set_log_file_maxSizeMB_hint: '文件将超过此大小时，以时间重命名并开始新文件（1-10240）。',
+    set_log_file_maxSizeMB_hint: '文件将超过此大小时，以时间重命名并开始新文件。',
     set_log_file_maxBackups: '保留的旧文件数',
     set_log_file_maxBackups_hint: '0 表示全部保留。',
     set_log_file_maxAgeDays: '旧文件保留天数',
@@ -3611,6 +3614,7 @@ const i18n = {
     set_locked: '命令行值: 请在启动 Net Finder 的地方修改。',
     set_err_field: '{0}: {1}',
     set_err_int: '请输入整数',
+    set_range: '范围: {0} ~ {1}',
     set_no_change: '没有需要保存的更改。',
     set_saved: '已保存。',
     set_saved_restart: '已保存。重启后生效。',
@@ -3700,7 +3704,7 @@ function applyLanguage() {
   document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
     el.placeholder = t(el.getAttribute('data-i18n-placeholder'));
   });
-  if (settingsState) renderRestartCard();
+  if (settingsState) { renderRestartCard(); renderSettingRanges(); }
   if (settingsTabOpen === 'logs') renderLogs();
   if (settingsTabOpen === 'https') { renderCertificate(); renderHTTPSRunning(); }
   if (settingsTabOpen === 'users') renderUsers();
@@ -4885,12 +4889,32 @@ function settingValueText(name, v) {
   return String(v);
 }
 
+// renderSettingRanges puts under each numeric setting the smallest and the
+// largest value the server takes, as GET /api/settings gives them.
+function renderSettingRanges() {
+  const ranges = (settingsState && settingsState.ranges) || {};
+  for (const [name, r] of Object.entries(ranges)) {
+    const input = document.getElementById(settingFieldId(name));
+    if (!input) continue;
+    const group = input.closest('.form-group') || input.parentElement;
+    let line = group.querySelector('.field-range');
+    if (!line) {
+      line = document.createElement('div');
+      line.className = 'field-hint field-range';
+      const hint = group.querySelector('.field-hint');
+      if (hint) hint.after(line); else input.after(line);
+    }
+    line.textContent = t('set_range').replace('{0}', r.min.toLocaleString(currentLang)).replace('{1}', r.max.toLocaleString(currentLang));
+  }
+}
+
 async function loadSettingsState() {
   try {
     const r = await api('/api/settings');
     if (!r.ok) return null;
     settingsState = await r.json();
     renderRestartCard();
+    renderSettingRanges();
     return settingsState;
   } catch (e) {
     return null;
