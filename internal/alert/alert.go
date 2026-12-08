@@ -325,10 +325,10 @@ func buildConflictResolvedHTMLReport(subnet string, entries []models.ConflictRes
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
 	// Header (green for resolved)
-	b.WriteString(`<div style="background:#2e7d32;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#2e7d32;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">IP Conflict Resolved</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">Subnet: <strong>%s</strong> &nbsp;|&nbsp; %d resolved &nbsp;|&nbsp; %s</div>`,
 		htmlEsc(subnet), len(entries), htmlEsc(now)))
@@ -354,7 +354,7 @@ func buildConflictResolvedHTMLReport(subnet string, entries []models.ConflictRes
 
 		// Conflict history: which MACs were conflicting
 		b.WriteString(`<div style="margin-bottom:10px;font-size:13px;color:#666;font-weight:600">Conflicting MACs:</div>`)
-		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:12px">`)
+		b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:12px">`)
 		currentLower := strings.ToLower(r.CurrentMAC)
 		for i, m := range r.PrevMACs {
 			v := ""
@@ -377,11 +377,11 @@ func buildConflictResolvedHTMLReport(subnet string, entries []models.ConflictRes
 					htmlEsc(m), htmlEsc(v), htmlEsc(dest)))
 			}
 		}
-		b.WriteString(`</table>`)
+		b.WriteString(`</table></div>`)
 	}
 	b.WriteString(`</div>`)
 
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">Sent by <strong>Net Finder</strong></div>`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
 }
@@ -599,10 +599,10 @@ func buildHTMLReport(subnet string, conflicts []models.ConflictEntry) string {
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
 	// Header
-	b.WriteString(`<div style="background:#d32f2f;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#d32f2f;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">IP Conflict Detected</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">Subnet: <strong>%s</strong> &nbsp;|&nbsp; %d conflict(s) &nbsp;|&nbsp; %s</div>`,
 		htmlEsc(subnet), len(conflicts), htmlEsc(now)))
@@ -610,7 +610,7 @@ func buildHTMLReport(subnet string, conflicts []models.ConflictEntry) string {
 
 	// Table
 	b.WriteString(`<div style="padding:16px 24px">`)
-	b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px">`)
+	b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px">`)
 	b.WriteString(`<thead><tr style="background:#f5f5f5">`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #d32f2f;font-weight:600;white-space:nowrap">IP</th>`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #d32f2f;font-weight:600;white-space:nowrap">Hostname</th>`)
@@ -634,10 +634,10 @@ func buildHTMLReport(subnet string, conflicts []models.ConflictEntry) string {
 		b.WriteString(`</tr>`)
 	}
 
-	b.WriteString(`</tbody></table></div>`)
+	b.WriteString(`</tbody></table></div></div>`)
 
 	// Footer
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 
@@ -1006,15 +1006,15 @@ func buildNDPSecurityHTMLReport(alerts []models.NDPSpoofAlert) string {
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
-	b.WriteString(`<div style="background:#e65100;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#e65100;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">NDP Spoofing Alert</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">%d alert(s) &nbsp;|&nbsp; %s</div>`, len(alerts), htmlEsc(now)))
 	b.WriteString(`</div>`)
 
 	b.WriteString(`<div style="padding:16px 24px">`)
-	b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px">`)
+	b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px">`)
 	b.WriteString(`<thead><tr style="background:#f5f5f5">`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #e65100;font-weight:600;white-space:nowrap">Severity</th>`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #e65100;font-weight:600;white-space:nowrap">Type</th>`)
@@ -1036,7 +1036,7 @@ func buildNDPSecurityHTMLReport(alerts []models.NDPSpoofAlert) string {
 		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;color:%s;white-space:nowrap">%s</td>`, sevColor, htmlEsc(strings.ToUpper(a.Severity))))
 		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(alertTypeLabel(a.AlertType))))
 		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;white-space:nowrap">%s</td>`, htmlEsc(a.IP)))
-		b.WriteString(`<td style="padding:14px 16px;font-family:'Courier New',monospace;font-size:13px">`)
+		b.WriteString(`<td style="padding:14px 16px;font-family:'Courier New',monospace;font-size:13px;white-space:nowrap">`)
 		b.WriteString(strings.Join(mapSlice(a.OldMACs, htmlEsc), "<br>"))
 		b.WriteString(`</td>`)
 		b.WriteString(`<td style="padding:14px 16px">`)
@@ -1048,9 +1048,9 @@ func buildNDPSecurityHTMLReport(alerts []models.NDPSpoofAlert) string {
 		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(a.Timestamp)))
 		b.WriteString(`</tr>`)
 	}
-	b.WriteString(`</tbody></table></div>`)
+	b.WriteString(`</tbody></table></div></div>`)
 
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
@@ -1061,15 +1061,15 @@ func buildDHCPv6HTMLReport(servers []models.DHCPv6ServerJSON) string {
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
-	b.WriteString(`<div style="background:#388e3c;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#388e3c;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">DHCPv6 Servers Detected</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">%d server(s) &nbsp;|&nbsp; %s</div>`, len(servers), htmlEsc(now)))
 	b.WriteString(`</div>`)
 
 	b.WriteString(`<div style="padding:16px 24px">`)
-	b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px">`)
+	b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px">`)
 	b.WriteString(`<thead><tr style="background:#f5f5f5">`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #388e3c;font-weight:600;white-space:nowrap">Server IP</th>`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #388e3c;font-weight:600;white-space:nowrap">Server MAC</th>`)
@@ -1089,8 +1089,8 @@ func buildDHCPv6HTMLReport(servers []models.DHCPv6ServerJSON) string {
 		b.WriteString(`</tr>`)
 	}
 
-	b.WriteString(`</tbody></table></div>`)
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`</tbody></table></div></div>`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
@@ -1113,9 +1113,9 @@ func buildSecurityHTMLReport(arpAlerts []models.ARPSpoofAlert, dnsAlerts []model
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
-	b.WriteString(`<div style="background:#e65100;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#e65100;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">Security Alert</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">%d alert(s) &nbsp;|&nbsp; %s</div>`, total, htmlEsc(now)))
 	b.WriteString(`</div>`)
@@ -1123,7 +1123,7 @@ func buildSecurityHTMLReport(arpAlerts []models.ARPSpoofAlert, dnsAlerts []model
 	if len(arpAlerts) > 0 {
 		b.WriteString(`<div style="padding:16px 24px">`)
 		b.WriteString(fmt.Sprintf(`<h3 style="margin:0 0 12px;font-size:15px;color:#e65100">ARP Spoofing (%d)</h3>`, len(arpAlerts)))
-		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px">`)
+		b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px">`)
 		b.WriteString(`<thead><tr style="background:#f5f5f5">`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #e65100;font-weight:600;white-space:nowrap">Severity</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #e65100;font-weight:600;white-space:nowrap">Type</th>`)
@@ -1150,7 +1150,7 @@ func buildSecurityHTMLReport(arpAlerts []models.ARPSpoofAlert, dnsAlerts []model
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;color:%s;white-space:nowrap">%s</td>`, sevColor, htmlEsc(strings.ToUpper(a.Severity))))
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(alertTypeLabel(a.AlertType))))
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;white-space:nowrap">%s</td>`, htmlEsc(a.IP)))
-			b.WriteString(`<td style="padding:14px 16px;font-family:'Courier New',monospace;font-size:13px">`)
+			b.WriteString(`<td style="padding:14px 16px;font-family:'Courier New',monospace;font-size:13px;white-space:nowrap">`)
 			b.WriteString(strings.Join(mapSlice(a.OldMACs, htmlEsc), "<br>"))
 			b.WriteString(`</td>`)
 			b.WriteString(`<td style="padding:14px 16px">`)
@@ -1163,13 +1163,13 @@ func buildSecurityHTMLReport(arpAlerts []models.ARPSpoofAlert, dnsAlerts []model
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(a.Timestamp)))
 			b.WriteString(`</tr>`)
 		}
-		b.WriteString(`</tbody></table></div>`)
+		b.WriteString(`</tbody></table></div></div>`)
 	}
 
 	if len(dnsAlerts) > 0 {
 		b.WriteString(`<div style="padding:16px 24px">`)
 		b.WriteString(fmt.Sprintf(`<h3 style="margin:0 0 12px;font-size:15px;color:#e65100">DNS Spoofing (%d)</h3>`, len(dnsAlerts)))
-		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px">`)
+		b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px">`)
 		b.WriteString(`<thead><tr style="background:#f5f5f5">`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #e65100;font-weight:600;white-space:nowrap">Severity</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #e65100;font-weight:600;white-space:nowrap">Type</th>`)
@@ -1191,10 +1191,10 @@ func buildSecurityHTMLReport(arpAlerts []models.ARPSpoofAlert, dnsAlerts []model
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(a.Timestamp)))
 			b.WriteString(`</tr>`)
 		}
-		b.WriteString(`</tbody></table></div>`)
+		b.WriteString(`</tbody></table></div></div>`)
 	}
 
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
@@ -1205,16 +1205,16 @@ func buildHostHTMLReport(subnet string, hosts []models.HostEntry) string {
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
-	b.WriteString(`<div style="background:#1976d2;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#1976d2;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">Host Discovery</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">Subnet: <strong>%s</strong> &nbsp;|&nbsp; %d host(s) &nbsp;|&nbsp; %s</div>`,
 		htmlEsc(subnet), len(hosts), htmlEsc(now)))
 	b.WriteString(`</div>`)
 
 	b.WriteString(`<div style="padding:16px 24px">`)
-	b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px">`)
+	b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px">`)
 	b.WriteString(`<thead><tr style="background:#f5f5f5">`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #1976d2;font-weight:600;white-space:nowrap">IP</th>`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #1976d2;font-weight:600;white-space:nowrap">Hostname</th>`)
@@ -1235,8 +1235,8 @@ func buildHostHTMLReport(subnet string, hosts []models.HostEntry) string {
 		b.WriteString(`</tr>`)
 	}
 
-	b.WriteString(`</tbody></table></div>`)
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`</tbody></table></div></div>`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
@@ -1247,15 +1247,15 @@ func buildDHCPHTMLReport(servers []models.DHCPServerJSON) string {
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
-	b.WriteString(`<div style="background:#388e3c;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#388e3c;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">DHCP Servers Detected</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">%d server(s) &nbsp;|&nbsp; %s</div>`, len(servers), htmlEsc(now)))
 	b.WriteString(`</div>`)
 
 	b.WriteString(`<div style="padding:16px 24px">`)
-	b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px">`)
+	b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px">`)
 	b.WriteString(`<thead><tr style="background:#f5f5f5">`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #388e3c;font-weight:600;white-space:nowrap">Server IP</th>`)
 	b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #388e3c;font-weight:600;white-space:nowrap">Server MAC</th>`)
@@ -1277,8 +1277,8 @@ func buildDHCPHTMLReport(servers []models.DHCPServerJSON) string {
 		b.WriteString(`</tr>`)
 	}
 
-	b.WriteString(`</tbody></table></div>`)
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`</tbody></table></div></div>`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
@@ -1290,9 +1290,9 @@ func buildProtocolHTMLReport(hsrp []models.HSRPEntry, vrrp []models.VRRPEntry) s
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
-	b.WriteString(`<div style="background:#7b1fa2;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#7b1fa2;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">HSRP/VRRP Detected</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">%d entry(ies) &nbsp;|&nbsp; %s</div>`, total, htmlEsc(now)))
 	b.WriteString(`</div>`)
@@ -1300,7 +1300,7 @@ func buildProtocolHTMLReport(hsrp []models.HSRPEntry, vrrp []models.VRRPEntry) s
 	if len(hsrp) > 0 {
 		b.WriteString(`<div style="padding:16px 24px">`)
 		b.WriteString(fmt.Sprintf(`<h3 style="margin:0 0 12px;font-size:15px;color:#7b1fa2">HSRP (%d)</h3>`, len(hsrp)))
-		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
+		b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #7b1fa2;font-weight:600;white-space:nowrap">Version</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #7b1fa2;font-weight:600;white-space:nowrap">Group</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #7b1fa2;font-weight:600;white-space:nowrap">State</th>`)
@@ -1320,13 +1320,13 @@ func buildProtocolHTMLReport(hsrp []models.HSRPEntry, vrrp []models.VRRPEntry) s
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(e.Timestamp)))
 			b.WriteString(`</tr>`)
 		}
-		b.WriteString(`</tbody></table></div>`)
+		b.WriteString(`</tbody></table></div></div>`)
 	}
 
 	if len(vrrp) > 0 {
 		b.WriteString(`<div style="padding:16px 24px">`)
 		b.WriteString(fmt.Sprintf(`<h3 style="margin:0 0 12px;font-size:15px;color:#7b1fa2">VRRP (%d)</h3>`, len(vrrp)))
-		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
+		b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #7b1fa2;font-weight:600;white-space:nowrap">Version</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #7b1fa2;font-weight:600;white-space:nowrap">Router ID</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #7b1fa2;font-weight:600;white-space:nowrap">Priority</th>`)
@@ -1347,10 +1347,10 @@ func buildProtocolHTMLReport(hsrp []models.HSRPEntry, vrrp []models.VRRPEntry) s
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(e.Timestamp)))
 			b.WriteString(`</tr>`)
 		}
-		b.WriteString(`</tbody></table></div>`)
+		b.WriteString(`</tbody></table></div></div>`)
 	}
 
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
@@ -1362,9 +1362,9 @@ func buildDiscoveryHTMLReport(lldp []models.LLDPNeighbor, cdp []models.CDPNeighb
 
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f5f5">`)
-	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
+	b.WriteString(`<div style="max-width:800px;margin:20px auto;background:#fff;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">`)
 
-	b.WriteString(`<div style="background:#0097a7;color:#fff;padding:20px 24px">`)
+	b.WriteString(`<div style="background:#0097a7;color:#fff;padding:20px 24px;border-radius:8px 8px 0 0">`)
 	b.WriteString(`<h2 style="margin:0 0 4px;font-size:18px">LLDP/CDP Neighbors Detected</h2>`)
 	b.WriteString(fmt.Sprintf(`<div style="font-size:13px;opacity:0.9">%d neighbor(s) &nbsp;|&nbsp; %s</div>`, total, htmlEsc(now)))
 	b.WriteString(`</div>`)
@@ -1372,7 +1372,7 @@ func buildDiscoveryHTMLReport(lldp []models.LLDPNeighbor, cdp []models.CDPNeighb
 	if len(lldp) > 0 {
 		b.WriteString(`<div style="padding:16px 24px">`)
 		b.WriteString(fmt.Sprintf(`<h3 style="margin:0 0 12px;font-size:15px;color:#0097a7">LLDP (%d)</h3>`, len(lldp)))
-		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
+		b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #0097a7;font-weight:600;white-space:nowrap">Chassis ID</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #0097a7;font-weight:600;white-space:nowrap">Port ID</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #0097a7;font-weight:600;white-space:nowrap">System Name</th>`)
@@ -1388,13 +1388,13 @@ func buildDiscoveryHTMLReport(lldp []models.LLDPNeighbor, cdp []models.CDPNeighb
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(e.Timestamp)))
 			b.WriteString(`</tr>`)
 		}
-		b.WriteString(`</tbody></table></div>`)
+		b.WriteString(`</tbody></table></div></div>`)
 	}
 
 	if len(cdp) > 0 {
 		b.WriteString(`<div style="padding:16px 24px">`)
 		b.WriteString(fmt.Sprintf(`<h3 style="margin:0 0 12px;font-size:15px;color:#0097a7">CDP (%d)</h3>`, len(cdp)))
-		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
+		b.WriteString(`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr style="background:#f5f5f5">`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #0097a7;font-weight:600;white-space:nowrap">Device ID</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #0097a7;font-weight:600;white-space:nowrap">Address</th>`)
 		b.WriteString(`<th style="padding:12px 16px;text-align:left;border-bottom:2px solid #0097a7;font-weight:600;white-space:nowrap">Platform</th>`)
@@ -1411,10 +1411,10 @@ func buildDiscoveryHTMLReport(lldp []models.LLDPNeighbor, cdp []models.CDPNeighb
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(e.Timestamp)))
 			b.WriteString(`</tr>`)
 		}
-		b.WriteString(`</tbody></table></div>`)
+		b.WriteString(`</tbody></table></div></div>`)
 	}
 
-	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center">`)
+	b.WriteString(`<div style="padding:12px 24px;background:#f5f5f5;font-size:12px;color:#999;text-align:center;border-radius:0 0 8px 8px">`)
 	b.WriteString(`Sent by <strong>Net Finder</strong></div>`)
 	b.WriteString(`</div></body></html>`)
 	return b.String()
