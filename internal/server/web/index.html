@@ -3920,7 +3920,17 @@ function enterApp(sess) {
   route();
 }
 
+// loadedPage is the fingerprint of the page this tab runs, as the server
+// gave it when the tab opened. After an update or a restart the server may
+// serve another build; logging in again then loads that one, so the tab does
+// not go on saving with the code of the old one.
+let loadedPage = '';
+
 function applySession(sess) {
+  if (sess && sess.page) {
+    if (!loadedPage) loadedPage = sess.page;
+    else if (sess.page !== loadedPage) { location.reload(); return; }
+  }
   if (!sess.loggedIn) { showLogin(!!sess.setupPending); return; }
   csrfToken = sess.csrf;
   if (sess.setup) { showSetup(); return; }

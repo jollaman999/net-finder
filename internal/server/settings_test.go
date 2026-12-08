@@ -237,3 +237,27 @@ func TestSettingsPutRefusesSystemLogPath(t *testing.T) {
 		t.Fatalf("PUT /etc/passwd: %d %v, want 400 on log.file.path", code, out)
 	}
 }
+
+// The settings screen shows each numeric setting's range as the server gives
+// it, and the session answer, asked before login too, carries the page's
+// fingerprint, so a tab opened on another build can tell and load again.
+func TestSettingsRangesAndPageFingerprint(t *testing.T) {
+	a, _, _ := newSettingsServer(t, settings.Defaults(), nil)
+	code, out := a.do("GET", "/api/settings", "", false)
+	if code != 200 {
+		t.Fatalf("GET: %d %v", code, out)
+	}
+	ranges, _ := out["ranges"].(map[string]any)
+	syn, _ := ranges["synRate"].(map[string]any)
+	port, _ := ranges["port"].(map[string]any)
+	if syn["min"] != float64(1) || syn["max"] != float64(settings.MaxSYNRate) || port["max"] != float64(65535) {
+		t.Fatalf("ranges %v", ranges)
+	}
+	code, out = a.do("GET", "/api/session", "", false)
+	if code != 200 || out["page"] != pageFingerprint || len(pageFingerprint) != 16 {
+		t.Fatalf("session: %d %v, want page %q", code, out, pageFingerprint)
+	}
+	if code, out := a.do("PUT", "/api/settings", `{"synRate": 100001}`, true); code != 400 || out["field"] != "synRate" {
+		t.Fatalf("synRate above its maximum: %d %v", code, out)
+	}
+}

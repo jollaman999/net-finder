@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -127,10 +129,25 @@ type sessionView struct {
 	Setup        bool   `json:"setup,omitempty"`
 	CSRF         string `json:"csrf,omitempty"`
 	SetupPending bool   `json:"setupPending,omitempty"`
+	// Page fingerprints the web UI this server serves. A page loaded from
+	// another build (opened before an update or a restart) sees it change
+	// and loads itself again.
+	Page string `json:"page"`
 }
 
+// pageFingerprint is the start of the SHA-256 of the embedded page: it tells
+// one build's page from another's and says nothing else about the server.
+var pageFingerprint = func() string {
+	b, err := webFS.ReadFile("web/index.html")
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}()
+
 func viewOf(s *auth.Session) sessionView {
-	return sessionView{LoggedIn: true, Username: s.Username, Role: s.Role, Setup: s.Setup, CSRF: s.CSRF}
+	return sessionView{LoggedIn: true, Username: s.Username, Role: s.Role, Setup: s.Setup, CSRF: s.CSRF, Page: pageFingerprint}
 }
 
 // authError answers a failed login or account change. A wrong password is
@@ -179,7 +196,7 @@ func registerAuth(mux *http.ServeMux, am *auth.Manager) {
 				return
 			}
 		}
-		writeJSON(w, sessionView{SetupPending: am.SetupPending()})
+		writeJSON(w, sessionView{SetupPending: am.SetupPending(), Page: pageFingerprint})
 	})
 
 	mux.HandleFunc("/api/login", func(w http.ResponseWriter, r *http.Request) {
