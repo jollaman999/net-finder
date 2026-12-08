@@ -49,6 +49,21 @@ type HostEntry struct {
 	// Excluded is set on a host the scan exclusion list covers: it is shown,
 	// but no probe is aimed at it.
 	Excluded bool `json:"excluded,omitempty"`
+	// Sources names the SSH targets that see the host on their own links,
+	// sorted. Empty for a host only this machine's own scan found.
+	Sources []string `json:"sources,omitempty"`
+}
+
+// SSHObservation is a host an SSH target saw on its own links: in its
+// neighbour tables, in what it heard, or in answer to what it sent.
+type SSHObservation struct {
+	IP    string
+	MAC   string // lower case, colon separated; may be empty
+	Name  string // a host name it heard, if any
+	Iface string // the target's interface
+	Via   string // how: neigh, arp, ndp, dhcp, mdns, nbns, llmnr, sweep, or device
+	// OnLink is whether IP is in one of the target's own subnets.
+	OnLink bool
 }
 
 // ConflictEntry represents an IP conflict
