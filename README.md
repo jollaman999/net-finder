@@ -257,7 +257,7 @@ After the move these files are no longer read and can be removed by hand (`tls/k
 
 ### Settings export and import
 
-In the Backup tab of the settings screen, admins can export the settings and the email alert rules, SMTP passwords included, as a file encrypted with a password they choose, at least 8 characters (saved as `net-finder-settings-<date>-<time>.nfsettings`), and import that file on another machine by choosing it or dropping it on the tab. After an import the tab lists the settings it changed and the ones it skipped, and offers a restart when a changed setting needs one. The file is encrypted with scrypt (N=2^15, r=8, p=1) and AES-256-GCM in the format of [tunnel-manager](https://github.com/jollaman999/tunnel-manager), and starts with `nfpwenc:v1:`. Both export and import ask for the account password again.
+In the Backup tab of the settings screen, admins can export the settings and the email alert rules, SMTP passwords included, as a file encrypted with a password they choose, at least 8 characters (saved as `net-finder-settings-<date>-<time>.nfsettings`), and import that file on another machine by choosing it or dropping it on the tab. After an import the tab lists the settings it changed and the ones it skipped, and offers a restart when a changed setting needs one. The file is encrypted with scrypt (N=2^15, r=8, p=1) and AES-256-GCM, and starts with `nfpwenc:v1:`. Both export and import ask for the account password again.
 
 - Import replaces the email alert rules with those in the file and applies the settings, except those set on the command line and a network interface this machine does not have. Those are reported as skipped.
 - Users and the HTTPS certificate are not in the file.
