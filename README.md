@@ -1,6 +1,6 @@
 # Net Finder
 
-![Net Finder: a scan fills the host list with vendors, hostnames and services, the IP conflict and ARP spoofing tabs flag a duplicate address and a laptop claiming the gateway, the DHCP, HSRP/VRRP and LLDP/CDP tabs list the infrastructure, the view switches to IPv6 and back, a JSON export is compared after a new camera joins, the settings show a value waiting for a restart, the live log and the HTTPS certificate, and dark mode closes it](docs/demo.gif)
+![Net Finder: a scan fills the host list with vendors, hostnames and services, the IP conflict and ARP spoofing tabs flag a duplicate address and a laptop claiming the gateway, the DHCP, HSRP/VRRP and LLDP/CDP tabs list the infrastructure, the view switches to IPv6 and back, a JSON export is compared after a new camera joins, the settings show a value waiting for a restart, the live log and the HTTPS certificate, an admin adds an operator on the Users tab, the Backup tab exports the settings to a file sealed with a password, the Update tab shows the running version and the latest release, and dark mode closes it](docs/demo.gif)
 
 [한국어 문서](docs/README.ko.md)
 

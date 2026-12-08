@@ -9,14 +9,16 @@
 # -scenes is a comma-separated list of the scenes to record (see
 # `go run ./recorder -list` in this directory), or all; the recorder's own list
 # when it is not given. -out is the GIF to write, docs/demo.gif when it is not
-# given. NF_SRC names another tree to build net-finder from, CHROME another
-# Chrome executable, and DEMO_WORK_PARENT the directory the work files are put
-# under.
+# given. NF_SRC names another tree to build net-finder from, NF_VERSION the
+# version it is built as (what the Update tab shows), CHROME another Chrome
+# executable, and DEMO_WORK_PARENT the directory the work files are put under.
 set -euo pipefail
 
 DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$DEMO_DIR/../.." && pwd)"
 NF_SRC="${NF_SRC:-$REPO_DIR}"
+# The version the Makefile would build it as, when it is not given.
+NF_VERSION="${NF_VERSION:-$(git -C "$NF_SRC" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 CHROME="${CHROME:-/usr/bin/google-chrome}"
 OUT="$REPO_DIR/docs/demo.gif"
 SCENES=""
@@ -187,8 +189,8 @@ trap cleanup EXIT
 
 mkdir -p "$WORK/image"
 
-log "building net-finder from $NF_SRC"
-(cd "$NF_SRC" && CGO_ENABLED=0 go build -o "$WORK/image/net-finder" ./cmd/net-finder)
+log "building net-finder $NF_VERSION from $NF_SRC"
+(cd "$NF_SRC" && CGO_ENABLED=0 go build -ldflags "-X main.version=$NF_VERSION" -o "$WORK/image/net-finder" ./cmd/net-finder)
 
 log "building the recorder and the l2 sender"
 (cd "$DEMO_DIR" && go build -o "$WORK/recorder" ./recorder && CGO_ENABLED=0 go build -o "$WORK/image/l2" ./l2)

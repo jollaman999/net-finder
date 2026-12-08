@@ -12,8 +12,9 @@ tools/demo/run.sh -scenes scan,compare -out /tmp/short.gif
 
 ## What it does
 
-1. Builds net-finder from this repository, the recorder (`recorder/`) and a
-   small sender of layer 2 announcements (`l2/`), and an Alpine image
+1. Builds net-finder from this repository as the version `NF_VERSION`
+   names, the recorder (`recorder/`) and a small sender of layer 2
+   announcements (`l2/`), and an Alpine image
    (`image/`) with net-finder, the sender, dnsmasq, keepalived, Redis and the
    BusyBox web server in it. The image also holds an OUI file cut down to the
    vendors of the demo hosts, so net-finder has nothing to download.
@@ -79,6 +80,9 @@ others need what they leave behind.
 | `settings-general` | A changed value and the card of the values waiting for a restart |
 | `settings-logs` | The live log view |
 | `settings-https` | The certificate details |
+| `settings-users` | The list of users with their roles, and an operator added with a name and passwords of the demo's own |
+| `settings-backup` | An export of the settings to a file sealed with a file password of the demo's own |
+| `settings-update` | The running version and the latest release. The demo network has no way out, so no check has been made and Check now is not pressed |
 | `dark` | Dark mode |
 
 The recorder takes `-pace`, how many times as long every frame of the GIF is
@@ -116,13 +120,14 @@ has a route inside `198.51.100.0/24`, `192.0.2.0/24` or `2001:db8:100::/64`.
 | Variable | What it changes |
 |----------|-----------------|
 | `NF_SRC` | The tree net-finder is built from. The repository this script is in when it is not set |
+| `NF_VERSION` | The version net-finder is built as, which the Update tab shows. What `git describe --tags --always --dirty` says in `NF_SRC`, as the Makefile builds it, when it is not set |
 | `CHROME` | The Chrome executable. `/usr/bin/google-chrome` when it is not set |
 | `DEMO_WORK_PARENT` | Where the work directory is made. `$TMPDIR`, or `/tmp`, when it is not set |
 
 On the way out the script removes the containers, the two networks and the
 volume. The image `net-finder-demo` is kept so that the next run builds
 faster; `docker image rm net-finder-demo` removes it. The work directory holds
-the frames, the exported files, the net-finder log and the copy of the initial
+the frames, the exported files (the JSON snapshot and the sealed settings file), the net-finder log and the copy of the initial
 password; it is left in place and its path is the last line the script
 prints. Remove it when you are done with it.
 

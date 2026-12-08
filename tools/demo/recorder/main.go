@@ -63,10 +63,23 @@ var scenes = []scene{
 	{"settings-general", false, sceneSettingsGeneral},
 	{"settings-logs", false, sceneSettingsLogs},
 	{"settings-https", false, sceneSettingsHTTPS},
+	{"settings-users", false, sceneSettingsUsers},
+	{"settings-backup", false, sceneSettingsBackup},
+	{"settings-update", false, sceneSettingsUpdate},
 	{"dark", false, sceneDark},
 }
 
-const defaultScenes = "scan,conflicts,security,protocols,ipv6,compare,settings-general,settings-logs,settings-https,dark"
+const defaultScenes = "scan,conflicts,security,protocols,ipv6,compare,settings-general,settings-logs,settings-https," +
+	"settings-users,settings-backup,settings-update,dark"
+
+// The user the users scene adds and the password the backup scene seals the
+// settings file with. Both belong to the demo installation, which exists only
+// while run.sh runs.
+const (
+	demoUser         = "noc-operator"
+	demoUserPassword = "demo-operator-pass" // hook:allow (demo user of a throwaway container)
+	demoFilePassword = "demo-backup-pass"   // hook:allow (demo settings file of a throwaway container)
+)
 
 func sceneNames() []string {
 	names := make([]string, len(scenes))
@@ -679,7 +692,7 @@ func sceneSettingsLogs(r *recorder, _ config) error {
 		return err
 	}
 
-	if err := r.click(`#settingsTabBar .tab[data-settings-tab="logs"]`, ``); err != nil {
+	if err := r.settingsTab("logs", ``); err != nil {
 		return err
 	}
 
@@ -700,7 +713,7 @@ func sceneSettingsHTTPS(r *recorder, _ config) error {
 		return err
 	}
 
-	if err := r.click(`#settingsTabBar .tab[data-settings-tab="https"]`, `#certFp`); err != nil {
+	if err := r.settingsTab("https", `#certFp`); err != nil {
 		return err
 	}
 
@@ -710,6 +723,151 @@ func sceneSettingsHTTPS(r *recorder, _ config) error {
 	}
 
 	if err := r.point(`#certDays`); err != nil {
+		return err
+	}
+
+	return r.shot(2500 * time.Millisecond)
+}
+
+// sceneSettingsUsers shows the users with their roles and adds an operator,
+// confirmed with the admin's own password.
+func sceneSettingsUsers(r *recorder, cfg config) error {
+	if err := r.caption("6. Users and roles: the admin adds an operator"); err != nil {
+		return err
+	}
+
+	if err := r.settingsTab("users", `#userList .alert-list-item`); err != nil {
+		return err
+	}
+
+	if err := r.point(`#userList .alert-list-item`); err != nil {
+		return err
+	}
+
+	if err := r.shot(1200 * time.Millisecond); err != nil {
+		return err
+	}
+
+	if err := r.typeInto(`#userAddName`, demoUser, 4); err != nil {
+		return err
+	}
+
+	if err := r.choose(`#userAddRole`, "operator"); err != nil {
+		return err
+	}
+
+	// The passwords show as dots; one frame each is enough.
+	for _, field := range []struct{ sel, text string }{
+		{`#userAddPass`, demoUserPassword},
+		{`#userAddPass2`, demoUserPassword},
+		{`#userAddCur`, cfg.accountPassword},
+	} {
+		if err := r.typeInto(field.sel, field.text, len(field.text)); err != nil {
+			return err
+		}
+	}
+
+	if err := r.click(`#btnUserAdd`, ``); err != nil {
+		return err
+	}
+
+	added := fmt.Sprintf(`[...document.querySelectorAll("#userList .alert-list-item strong")].some(s => s.textContent === %q)`, demoUser)
+	if err := r.waitTrue(added+` || document.querySelector("#userAddMsg .alert-msg-err") !== null`,
+		"the new user in the list", 10*time.Second); err != nil {
+		return err
+	}
+
+	var ok bool
+
+	if err := r.run(into(chromedp.Evaluate[bool](added), &ok)); err != nil {
+		return err
+	}
+
+	if !ok {
+		var msg string
+
+		_ = r.run(into(chromedp.Evaluate[string](`document.getElementById("userAddMsg").textContent`), &msg))
+
+		return fmt.Errorf("adding the user %s: %s", demoUser, msg)
+	}
+
+	// Mark the new user's row so that the pointer can be put on it.
+	if err := r.run(chromedp.Evaluate[chromedp.Void](fmt.Sprintf(`[...document.querySelectorAll("#userList .alert-list-item")]
+  .find(item => item.querySelector("strong").textContent === %q).id = "demo-new-user"`, demoUser))); err != nil {
+		return err
+	}
+
+	if err := r.point(`#demo-new-user`); err != nil {
+		return err
+	}
+
+	return r.shot(2200 * time.Millisecond)
+}
+
+// sceneSettingsBackup exports the settings to a file sealed with a password
+// of the demo's own.
+func sceneSettingsBackup(r *recorder, cfg config) error {
+	if err := r.caption("6. Backup: export the settings, sealed with a file password"); err != nil {
+		return err
+	}
+
+	if err := r.settingsTab("backup", `#bkExpPass`); err != nil {
+		return err
+	}
+
+	before, err := os.ReadDir(r.downloads)
+	if err != nil {
+		return err
+	}
+
+	for _, field := range []struct{ sel, text string }{
+		{`#bkExpPass`, demoFilePassword},
+		{`#bkExpPass2`, demoFilePassword},
+		{`#bkExpCur`, cfg.accountPassword},
+	} {
+		if err := r.typeInto(field.sel, field.text, len(field.text)); err != nil {
+			return err
+		}
+	}
+
+	if err := r.click(`#btnBackupExport`, ``); err != nil {
+		return err
+	}
+
+	if _, err := r.waitDownload(before, ".nfsettings", 20*time.Second); err != nil {
+		return err
+	}
+
+	if err := r.waitTrue(`document.querySelector("#backupExportMsg .alert-msg-ok") !== null`,
+		"the message that the settings file was saved", 10*time.Second); err != nil {
+		return err
+	}
+
+	if err := r.point(`#backupExportMsg`); err != nil {
+		return err
+	}
+
+	return r.shot(2200 * time.Millisecond)
+}
+
+// sceneSettingsUpdate shows the Update tab. The demo network has no way out,
+// so the tab says that no check has been made yet; Check now is not pressed.
+func sceneSettingsUpdate(r *recorder, _ config) error {
+	if err := r.caption("6. Update: the running version and the latest release"); err != nil {
+		return err
+	}
+
+	if err := r.settingsTab("update", `#updRows tr`); err != nil {
+		return err
+	}
+
+	// The tab and the version table both in sight, now that the tab is
+	// drawn.
+	if err := r.run(chromedp.Evaluate[chromedp.Void](settingsTabBarInSight)); err != nil {
+		return err
+	}
+
+	if err := r.point(`#updRows tr`); err != nil {
 		return err
 	}
 
@@ -738,6 +896,35 @@ func sceneDark(r *recorder, _ config) error {
 	}
 
 	return r.shot(2000 * time.Millisecond)
+}
+
+// settingsTabBarInSight scrolls the page so that the settings tab bar is just
+// below the page header.
+const settingsTabBarInSight = `window.scrollBy(0, document.getElementById("settingsTabBar").getBoundingClientRect().top - 84)`
+
+// settingsTab opens the settings tab named, and waits for then as click does.
+// It goes to the settings first when a scene before it has not, so that a
+// settings scene can be recorded alone.
+func (r *recorder) settingsTab(tab, then string) error {
+	var shown bool
+
+	if err := r.run(into(chromedp.Evaluate[bool](`document.getElementById("settingsView").style.display !== "none"`), &shown)); err != nil {
+		return err
+	}
+
+	if !shown {
+		if err := r.click(`#btnSettings`, `#settingsTabBar .tab`); err != nil {
+			return err
+		}
+	}
+
+	// The page header stays on top while the page scrolls, and a tab bar
+	// under it takes no click: put the tab bar just below it.
+	if err := r.run(chromedp.Evaluate[chromedp.Void](settingsTabBarInSight)); err != nil {
+		return err
+	}
+
+	return r.click(fmt.Sprintf(`#settingsTabBar .tab[data-settings-tab=%q]`, tab), then)
 }
 
 // runCommand runs a shell command of run.sh and says what it printed when it
