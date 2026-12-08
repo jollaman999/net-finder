@@ -2222,9 +2222,10 @@ const i18n = {
     set_portscanRate: 'Connect scan rate',
     set_portscanRate_hint: 'Ceiling of the connect scan in connections per second, used when the interface has no address of the family being scanned (-portscan-rate).',
     set_scanExclude: 'Scan exclusion list',
-    set_scanExclude_hint: 'One a line: an IPv4 or IPv6 address, a subnet such as 192.0.2.0/28 or 2001:db8::/64, a MAC, or a vendor prefix (the first 3 bytes of a MAC). Anything after # is a note. No ARP request, L3 probe, port scan or name and service query is aimed at what it covers; a host it covers is still listed from what it sends on its own. A MAC rule takes effect once the host has answered once. Applies at once.',
+    set_scanExclude_hint: 'One a line: an IPv4 or IPv6 address, a subnet such as 192.0.2.0/28 or 2001:db8::/64, a MAC, or a vendor prefix (the first 3 bytes of a MAC). Anything after # is a note. No ARP request, L3 probe, port scan or name and service query is aimed at what it covers; a host it covers stays listed as it was found before, and one never found is listed once it sends something on its own. A MAC rule takes effect once the host has answered once. Applies at once.',
     host_excluded: 'Scan excluded',
-    host_excluded_title: 'On the scan exclusion list: listed from what it sends on its own, never probed',
+    host_excluded_title: 'On the scan exclusion list: listed as found before or from what it sends on its own; nothing is sent to it, not even a name lookup',
+    host_excluded_noname: 'Scan excluded host',
     set_on: 'On',
     set_off: 'Off',
     set_auto: 'Auto',
@@ -2684,9 +2685,10 @@ const i18n = {
     set_portscanRate: '연결 스캔 속도',
     set_portscanRate_hint: '인터페이스에 스캔할 주소 계열의 주소가 없을 때 쓰는 연결 스캔의 초당 연결 수 상한 (-portscan-rate).',
     set_scanExclude: '스캔 제외 목록',
-    set_scanExclude_hint: '한 줄에 하나: IPv4·IPv6 주소, 192.0.2.0/28 이나 2001:db8::/64 같은 대역, MAC, 제조사 접두(MAC 앞 3바이트). # 뒤는 메모입니다. 여기에 걸린 곳으로는 ARP 요청, L3 탐색, 포트 스캔, 이름·서비스 조회를 보내지 않고, 스스로 보낸 패킷으로 알게 되면 목록에는 나옵니다. MAC 규칙은 그 호스트가 한 번 응답한 뒤부터 걸립니다. 저장하면 바로 적용됩니다.',
+    set_scanExclude_hint: '한 줄에 하나: IPv4·IPv6 주소, 192.0.2.0/28 이나 2001:db8::/64 같은 대역, MAC, 제조사 접두(MAC 앞 3바이트). # 뒤는 메모입니다. 여기에 걸린 곳으로는 ARP 요청, L3 탐색, 포트 스캔, 이름·서비스 조회를 보내지 않고, 전에 찾은 호스트는 찾은 그대로 목록에 남고, 찾은 적이 없는 호스트는 스스로 보낸 패킷으로 알게 되면 목록에 나옵니다. MAC 규칙은 그 호스트가 한 번 응답한 뒤부터 걸립니다. 저장하면 바로 적용됩니다.',
     host_excluded: '스캔 제외',
-    host_excluded_title: '스캔 제외 목록에 있음: 스스로 보낸 패킷으로 목록에 나오고, 스캔은 하지 않음',
+    host_excluded_title: '스캔 제외 목록에 있음: 전에 찾은 그대로이거나 스스로 보낸 패킷으로 목록에 나오고, 이름 조회를 포함해 아무것도 보내지 않음',
+    host_excluded_noname: '스캔 제외 대상',
     set_on: '켬',
     set_off: '끔',
     set_auto: '자동',
@@ -3146,9 +3148,10 @@ const i18n = {
     set_portscanRate: '接続スキャンレート',
     set_portscanRate_hint: 'スキャン対象のアドレスファミリーのアドレスがインターフェースにないときに使う接続スキャンの 1 秒あたりの接続数の上限 (-portscan-rate)。',
     set_scanExclude: 'スキャン除外リスト',
-    set_scanExclude_hint: '1 行に 1 つ: IPv4・IPv6 アドレス、192.0.2.0/28 や 2001:db8::/64 のようなサブネット、MAC、ベンダープレフィックス (MAC の先頭 3 バイト)。# 以降はメモです。対象には ARP 要求、L3 プローブ、ポートスキャン、名前・サービスの問い合わせを送りません。自分から送ったパケットで分かればリストには表示されます。MAC ルールはそのホストが一度応答してから有効になります。保存するとすぐに適用されます。',
+    set_scanExclude_hint: '1 行に 1 つ: IPv4・IPv6 アドレス、192.0.2.0/28 や 2001:db8::/64 のようなサブネット、MAC、ベンダープレフィックス (MAC の先頭 3 バイト)。# 以降はメモです。対象には ARP 要求、L3 プローブ、ポートスキャン、名前・サービスの問い合わせを送りません。以前に見つかったホストは見つかったままリストに残り、見つかったことのないホストは自分から送ったパケットで分かればリストに表示されます。MAC ルールはそのホストが一度応答してから有効になります。保存するとすぐに適用されます。',
     host_excluded: 'スキャン除外',
-    host_excluded_title: 'スキャン除外リストにあります: 自分から送ったパケットで表示され、スキャンはしません',
+    host_excluded_title: 'スキャン除外リストにあります: 以前に見つかったまま、または自分から送ったパケットで表示され、名前の問い合わせも含めて何も送りません',
+    host_excluded_noname: 'スキャン除外対象',
     set_on: 'オン',
     set_off: 'オフ',
     set_auto: '自動',
@@ -3608,9 +3611,10 @@ const i18n = {
     set_portscanRate: '连接扫描速率',
     set_portscanRate_hint: '网络接口没有所扫描地址族的地址时使用的连接扫描每秒连接数上限 (-portscan-rate)。',
     set_scanExclude: '扫描排除列表',
-    set_scanExclude_hint: '每行一项: IPv4 或 IPv6 地址、192.0.2.0/28 或 2001:db8::/64 这样的子网、MAC、厂商前缀 (MAC 的前 3 个字节)。# 之后为备注。不会向其中的对象发送 ARP 请求、L3 探测、端口扫描或名称与服务查询；若它自己发送了数据包，仍会显示在列表中。MAC 规则在该主机应答一次之后生效。保存后立即生效。',
+    set_scanExclude_hint: '每行一项: IPv4 或 IPv6 地址、192.0.2.0/28 或 2001:db8::/64 这样的子网、MAC、厂商前缀 (MAC 的前 3 个字节)。# 之后为备注。不会向其中的对象发送 ARP 请求、L3 探测、端口扫描或名称与服务查询；之前发现的主机按发现时的样子保留在列表中，从未发现的主机在它自己发送数据包后显示在列表中。MAC 规则在该主机应答一次之后生效。保存后立即生效。',
     host_excluded: '扫描排除',
-    host_excluded_title: '在扫描排除列表中: 依据其自行发送的数据包显示，不进行扫描',
+    host_excluded_title: '在扫描排除列表中: 按之前发现的样子或依据其自行发送的数据包显示，不向其发送任何内容，包括名称查询',
+    host_excluded_noname: '扫描排除对象',
     set_on: '开',
     set_off: '关',
     set_auto: '自动',
@@ -5830,8 +5834,16 @@ const expandedNotes = new Set();
 // -- Hosts table (grouped) --
 const hostsFields = [null, 'ip', 'hostname', 'note', 'mac'];
 
-// excludedBadge marks a host on the scan exclusion list: listed from what it
-// sent on its own, never probed.
+// hostnameHTML is the name cell's text: the name, or for a host on the scan
+// exclusion list with none, a note that no name is asked of it.
+function hostnameHTML(h) {
+  if (h.hostname) return esc(h.hostname);
+  if (h.excluded) return '<span class="excluded-badge">' + esc(t('host_excluded_noname')) + '</span>';
+  return '-';
+}
+
+// excludedBadge marks a host on the scan exclusion list: listed as found
+// before or from what it sent on its own, never probed.
 function excludedBadge() {
   return ' <span class="excluded-badge" title="' + escAttr(t('host_excluded_title')) + '">[' + esc(t('host_excluded')) + ']</span>';
 }
@@ -5908,7 +5920,7 @@ function renderHostsTable() {
             }
             if (h.excluded) badge += excludedBadge();
             const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
-            const hn = esc(h.hostname||'-');
+            const hn = hostnameHTML(h);
             const nt = esc(h.note||'').replace(/\t/g, ' ').replace(/^(HTTPS?|DB)\s/gm, '<b>$1</b> ').replace(/\n/g, '<br>');
             html += `<tr${rowClass}><td>${idx}</td><td>${esc(h.ip)}${badge}</td><td class="hostname-cell${hnExp}"><span class="hn" onclick="toggleHostname(this.parentElement,'${escJs(h.ip)}')" title="${escAttr(h.hostname||'')}">${hn}</span></td><td class="note-cell${expandedNotes.has(h.ip) ? ' expanded' : ''}" onclick="toggleNote('${escJs(h.ip)}')" title="${escAttr(h.note||'')}">${nt}</td><td colspan="2">${mvCell}</td></tr>`;
           }
@@ -5930,7 +5942,7 @@ function renderHostsTable() {
           }
           if (h.excluded) badge += excludedBadge();
           const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
-          const hn = esc(h.hostname||'-');
+          const hn = hostnameHTML(h);
           const nt = esc(h.note||'').replace(/\t/g, ' ').replace(/^(HTTPS?|DB)\s/gm, '<b>$1</b> ').replace(/\n/g, '<br>');
           html += `<tr${rowClass}><td>${idx}</td><td>${esc(h.ip)}${badge}</td><td class="hostname-cell${hnExp}"><span class="hn" onclick="toggleHostname(this.parentElement,'${escJs(h.ip)}')" title="${escAttr(h.hostname||'')}">${hn}</span></td><td class="note-cell${expandedNotes.has(h.ip) ? ' expanded' : ''}" onclick="toggleNote('${escJs(h.ip)}')" title="${escAttr(h.note||'')}">${nt}</td><td colspan="2">${mvCell}</td></tr>`;
         }
