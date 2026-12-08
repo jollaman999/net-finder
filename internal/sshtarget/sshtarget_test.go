@@ -88,6 +88,7 @@ func TestCreateGetListUpdateDelete(t *testing.T) {
 		{Input{Address: "192.0.2.1", User: "u", Password: "p"}, "name"},
 		{Input{Name: "x", User: "u", Password: "p"}, "address"},
 		{Input{Name: "x", Address: "192.0.2.1:22", User: "u", Password: "p"}, "address"},
+		{Input{Name: "x", Address: "-sfiles", User: "u", Password: "p"}, "address"},
 		{Input{Name: "x", Address: "192.0.2.1", Port: 70000, User: "u", Password: "p"}, "port"},
 		{Input{Name: "x", Address: "192.0.2.1", Password: "p"}, "user"},
 		{Input{Name: "x", Address: "192.0.2.1", User: "u", Password: "p", Kind: "windows"}, "kind"},

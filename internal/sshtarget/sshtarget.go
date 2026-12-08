@@ -489,7 +489,9 @@ func checkAddress(v string) (string, error) {
 	if v == "" {
 		return "", fieldErr("address", "enter an address")
 	}
-	if len(v) > maxAddressBytes || strings.IndexFunc(v, func(r rune) bool {
+	// A leading dash would be read as an option by the commands the name is
+	// handed to (getent on a jump host, say).
+	if len(v) > maxAddressBytes || strings.HasPrefix(v, "-") || strings.IndexFunc(v, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("/@[]", r)
 	}) >= 0 {
 		return "", fieldErr("address", "enter a host name or an IP address")
