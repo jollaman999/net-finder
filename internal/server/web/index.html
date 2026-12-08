@@ -965,9 +965,18 @@ tr.subnet-header:hover { background: var(--control-hover); }
 .release-note .release-note-day { font-weight: 400; color: var(--text-dim); margin-left: 8px; }
 .release-note-body { margin: 6px 0 4px; word-break: break-word; }
 .release-note-body h4, .release-note-body h5 { font-size: 13px; margin: 8px 0 4px; }
-.release-note-body ul { margin: 2px 0 6px 20px; }
+.release-note-body ul, .release-note-body ol { margin: 2px 0 6px 20px; padding: 0; }
+.release-note-body li > ul, .release-note-body li > ol { margin: 2px 0 2px 18px; }
 .release-note-body p { margin: 0 0 6px; }
 .release-note-body code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--bg-sunken); border-radius: 4px; padding: 0 3px; }
+.release-note-body pre { margin: 4px 0 8px; padding: 8px 10px; background: var(--bg-sunken); border-radius: var(--radius-control); overflow-x: auto; word-break: normal; }
+.release-note-body pre code { background: none; padding: 0; white-space: pre; }
+.release-note-body a { color: var(--accent); }
+.release-note-body hr { border: 0; border-top: 1px solid var(--border-soft); margin: 8px 0; }
+.release-note-table { overflow-x: auto; margin: 4px 0 8px; }
+.release-note-table table { border-collapse: collapse; font-size: 12px; }
+.release-note-table th, .release-note-table td { border: 1px solid var(--border-soft); padding: 3px 8px; text-align: left; vertical-align: top; }
+.release-note-table th { background: var(--bg-sunken); font-weight: 600; }
 .pem-input { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; min-height: 120px; resize: vertical; white-space: pre; }
 .pem-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
 .pem-row .field-hint { margin-top: 0; }
@@ -4350,7 +4359,8 @@ function renderUpdateNotes() {
 
 // releaseNoteFold is one release's notes behind a summary naming its tag and
 // day. Every piece is a DOM node with text in it, so nothing in the notes is
-// read as HTML; the only link is the release page, and only on github.com.
+// read as HTML. Links in the notes go only to http and https addresses
+// (noteLinkURL); the release page link under them only to github.com.
 function releaseNoteFold(note, open) {
   const fold = document.createElement('details');
   fold.className = 'release-note';
@@ -4392,33 +4402,102 @@ function releasePageURL(raw) {
   return u.href;
 }
 
-// releaseNoteNodes reads the little Markdown releases use: # headings,
-// "- " / "* " list items, blank lines between paragraphs, and **bold** and
-// `code` inside a line. Everything else is text.
+// releaseNoteNodes reads the Markdown releases are written in: # headings,
+// "- " / "* " / "1. " list items with indented items under them, ``` code
+// blocks, | tables, --- rules, blank lines between paragraphs, and **bold**,
+// `code` and links inside a line (see markInline). Every node is made with
+// createElement and every piece of text goes in as a text node, so nothing
+// in the notes is read as markup.
 function releaseNoteNodes(text) {
   const nodes = [];
-  let list = null, item = null, para = null;
-  for (const line of String(text || '').replace(/\r\n?/g, '\n').split('\n')) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  // stack holds the open lists, the innermost last: { indent, el, item }.
+  let stack = [], para = null;
+  const closeBlocks = () => { stack = []; para = null; };
+  const cells = s => s.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const s = line.trim();
-    if (!s) { list = item = para = null; continue; }
+    if (!s) { closeBlocks(); continue; }
+
+    const fence = /^(`{3,}|~{3,})/.exec(s);
+    if (fence) {
+      const body = [];
+      let j = i + 1;
+      for (; j < lines.length && !lines[j].trim().startsWith(fence[1]); j++) body.push(lines[j]);
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = body.join('\n');
+      pre.appendChild(code);
+      nodes.push(pre);
+      i = j;
+      closeBlocks();
+      continue;
+    }
+
+    if (s.startsWith('|') && i + 1 < lines.length && /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$/.test(lines[i + 1].trim())) {
+      const wrap = document.createElement('div');
+      wrap.className = 'release-note-table';
+      const table = document.createElement('table');
+      const head = document.createElement('tr');
+      for (const c of cells(s)) { const th = document.createElement('th'); markInline(th, c); head.appendChild(th); }
+      table.appendChild(head);
+      let j = i + 2;
+      for (; j < lines.length && lines[j].trim().startsWith('|'); j++) {
+        const tr = document.createElement('tr');
+        for (const c of cells(lines[j])) { const td = document.createElement('td'); markInline(td, c); tr.appendChild(td); }
+        table.appendChild(tr);
+      }
+      wrap.appendChild(table);
+      nodes.push(wrap);
+      i = j - 1;
+      closeBlocks();
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(s)) { nodes.push(document.createElement('hr')); closeBlocks(); continue; }
+
     const h = /^(#{1,6})\s+(.*)$/.exec(s);
     if (h) {
       const el = document.createElement(h[1].length <= 2 ? 'h4' : 'h5');
       markInline(el, h[2].replace(/\s+#+$/, ''));
       nodes.push(el);
-      list = item = para = null;
+      closeBlocks();
       continue;
     }
-    const b = /^[-*+]\s+(.*)$/.exec(s);
+
+    const b = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/.exec(line.replace(/\t/g, '    '));
     if (b) {
-      if (!list) { list = document.createElement('ul'); nodes.push(list); }
-      item = document.createElement('li');
-      markInline(item, b[1]);
-      list.appendChild(item);
+      const indent = b[1].length, tag = /\d/.test(b[2]) ? 'ol' : 'ul';
+      while (stack.length && indent < stack[stack.length - 1].indent) stack.pop();
+      let top = stack[stack.length - 1];
+      if (top && indent > top.indent && top.item) {
+        // An item indented under the one before starts a list inside it.
+        const el = document.createElement(tag);
+        top.item.appendChild(el);
+        top = { indent, el, item: null };
+        stack.push(top);
+      } else if (!top || top.el.tagName !== tag.toUpperCase()) {
+        // The first item, or a list of the other kind at the same depth.
+        const el = document.createElement(tag);
+        if (top) stack.pop();
+        const parent = stack[stack.length - 1];
+        if (parent && parent.item) parent.item.appendChild(el);
+        else nodes.push(el);
+        top = { indent, el, item: null };
+        stack.push(top);
+      }
+      top.item = document.createElement('li');
+      markInline(top.item, b[3]);
+      top.el.appendChild(top.item);
       para = null;
       continue;
     }
-    if (item) { item.appendChild(document.createTextNode(' ')); markInline(item, s); continue; }
+
+    // A line under an item that is not an item of its own goes on with it, the
+    // way a long item wrapped by hand reads on GitHub.
+    const top = stack[stack.length - 1];
+    if (top && top.item) { top.item.appendChild(document.createTextNode(' ')); markInline(top.item, s); continue; }
     if (!para) { para = document.createElement('p'); nodes.push(para); }
     else para.appendChild(document.createTextNode(' '));
     markInline(para, s);
@@ -4426,7 +4505,29 @@ function releaseNoteNodes(text) {
   return nodes;
 }
 
-function markInline(parent, text) {
+// noteLinkURL is the address a link in the notes may go to: http and https
+// only, with no user name or password in it. Anything else stays text.
+function noteLinkURL(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch (e) { return ''; }
+  if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) return '';
+  return u.href;
+}
+
+function noteLink(parent, label, href) {
+  const a = document.createElement('a');
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  markInline(a, label, true);
+  parent.appendChild(a);
+}
+
+// markInline appends text to parent with **bold**, `code`, [text](address)
+// and bare http(s) addresses marked. A marker that is not closed on the line
+// is text; nothing inside code is marked. noLinks keeps a link's own text
+// from holding another link.
+function markInline(parent, text, noLinks) {
   let plain = '', at = 0;
   const flush = () => { if (plain) { parent.appendChild(document.createTextNode(plain)); plain = ''; } };
   while (at < text.length) {
@@ -4446,9 +4547,30 @@ function markInline(parent, text) {
       if (end > at + 2) {
         flush();
         const strong = document.createElement('strong');
-        markInline(strong, text.slice(at + 2, end));
+        markInline(strong, text.slice(at + 2, end), noLinks);
         parent.appendChild(strong);
         at = end + 2;
+        continue;
+      }
+    }
+    if (!noLinks && text[at] === '[') {
+      const m = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(text.slice(at));
+      if (m) {
+        const href = noteLinkURL(m[2]);
+        flush();
+        if (href) noteLink(parent, m[1], href);
+        else markInline(parent, m[1], true);
+        at += m[0].length;
+        continue;
+      }
+    }
+    if (!noLinks && (text.startsWith('http://', at) || text.startsWith('https://', at)) && !/[\w/]/.test(text[at - 1] || '')) {
+      let url = /^[^\s<>"'`]+/.exec(text.slice(at))[0].replace(/[.,;:!?)\]]+$/, '');
+      const href = noteLinkURL(url);
+      if (href) {
+        flush();
+        noteLink(parent, url, href);
+        at += url.length;
         continue;
       }
     }
