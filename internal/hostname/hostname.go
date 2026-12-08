@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"html"
@@ -169,7 +170,7 @@ func ResolveHostnames(ips []string) []models.HostnameEntry {
 // (so common services surface quickly for all hosts), then the second-pass ports
 // on every host. This stops late hosts from waiting hours behind the slower sweep
 // of earlier ones. All connections share the global port-scan rate limiter.
-func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, note string), onHostDone func()) {
+func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, note, name string), onHostDone func()) {
 	if len(ips) == 0 {
 		return
 	}
@@ -200,8 +201,8 @@ func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, 
 			continue
 		}
 		scanAndProbe(ip, topPorts, svc[ip], sem, stopCh)
-		if note := svc[ip].note(); note != "" {
-			onResult(ip, note)
+		if note := svc[ip].note(); note != "" || svc[ip].name != "" {
+			onResult(ip, note, svc[ip].name)
 		}
 	}
 
@@ -217,8 +218,8 @@ func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, 
 			continue
 		}
 		scanAndProbe(ip, remainingPorts, svc[ip], sem, stopCh)
-		if note := svc[ip].note(); note != "" {
-			onResult(ip, note)
+		if note := svc[ip].note(); note != "" || svc[ip].name != "" {
+			onResult(ip, note, svc[ip].name)
 		}
 		if onHostDone != nil {
 			onHostDone()
@@ -485,11 +486,14 @@ func resolveTLS(ip string) string {
 		return ""
 	}
 
-	certs := tlsConn.ConnectionState().PeerCertificates
+	return certHostOf(tlsConn.ConnectionState().PeerCertificates, ip)
+}
+
+// certHostOf returns the host name the leaf of certs gives for ip, or "".
+func certHostOf(certs []*x509.Certificate, ip string) string {
 	if len(certs) == 0 {
 		return ""
 	}
-
 	cert := certs[0]
 
 	// Try SAN DNS names first (more specific)
@@ -572,6 +576,15 @@ type hostServices struct {
 	http, https []webProbeResult
 	db          []dbProbeResult
 	probed      map[int]bool
+	name        string
+}
+
+// certName keeps the first host name a TLS certificate on one of the ports
+// gave, for a host no other lookup names.
+func (hs *hostServices) certName(name string) {
+	if hs.name == "" {
+		hs.name = name
+	}
 }
 
 func (hs *hostServices) note() string {
@@ -580,10 +593,11 @@ func (hs *hostServices) note() string {
 
 // ProbeServices identifies HTTP/HTTPS and database services on a host's already
 // discovered open ports (e.g. from a SYN scan) and returns the formatted note,
-// or "" if none are found. No port scanning is done here - only service probing.
-func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) string {
+// or "" if none are found, and the host name the TLS certificate of one of
+// the ports gives, or "". No port scanning is done here - only service probing.
+func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) (note, name string) {
 	if len(openPorts) == 0 || netutil.ExcludedString(ip) {
-		return ""
+		return "", ""
 	}
 	openPorts = probeablePorts(openPorts)
 	hs := &hostServices{probed: make(map[int]bool)}
@@ -591,7 +605,7 @@ func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) string {
 	for _, p := range openPorts {
 		select {
 		case <-stopCh:
-			return hs.note()
+			return hs.note(), hs.name
 		default:
 		}
 		if hs.probed[p] {
@@ -600,7 +614,7 @@ func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) string {
 		hs.probed[p] = true
 		probePort(ip, p, hs)
 	}
-	return hs.note()
+	return hs.note(), hs.name
 }
 
 // bannerWait is how long an open port is listened to before anything is
@@ -649,7 +663,7 @@ func probeService(ip, port string, hint int, hs *hostServices) {
 			return
 		}
 	}
-	if r := tryHTTP(ip, port); r != nil {
+	if r := tryHTTP(ip, port, hs.certName); r != nil {
 		if r.isTLS {
 			hs.https = append(hs.https, *r)
 		} else {
@@ -1178,7 +1192,10 @@ func isPrintableASCII(s string) bool {
 }
 
 // tryHTTP attempts an HTTP(S) request on a port, follows redirects, and returns title + TLS status.
-func tryHTTP(ip, port string) *webProbeResult {
+// tryHTTP probes ip:port for a web server. A TLS port's certificate name is
+// passed to certName (when it is not nil and the certificate names the
+// host), whether or not HTTP answers inside the TLS.
+func tryHTTP(ip, port string, certName func(string)) *webProbeResult {
 	conn, err := net.DialTimeout("tcp", dialTarget(ip, port), 1*time.Second)
 	if err != nil {
 		return nil
@@ -1191,6 +1208,9 @@ func tryHTTP(ip, port string) *webProbeResult {
 	if err := tlsConn.Handshake(); err == nil {
 		isTLS = true
 		conn = tlsConn
+		if name := certHostOf(tlsConn.ConnectionState().PeerCertificates, ip); name != "" && certName != nil {
+			certName(name)
+		}
 	} else {
 		tlsConn.Close()
 		conn, err = net.DialTimeout("tcp", dialTarget(ip, port), 1*time.Second)

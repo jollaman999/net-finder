@@ -253,3 +253,26 @@ func TestProbeFindsHTTPOnAPortNumberedForRDP(t *testing.T) {
 		t.Fatalf("http = %+v, want the web server found", hs.http)
 	}
 }
+
+// The certificate name of a TLS port names the host even when no web server
+// answers inside the TLS (LDAPS, a TLS-wrapped database, an agent).
+func TestProbeServicesTakesTheCertificateNameOfAnyTLSPort(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"ldap01.corp.local"}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	f := startFake(t, func(conn net.Conn, rec io.Writer) {
+		tlsConn := tls.Server(conn, cfg)
+		if tlsConn.Handshake() == nil {
+			io.Copy(io.Discard, tlsConn) // never answers HTTP
+		}
+	})
+	hs := &hostServices{probed: map[int]bool{}}
+	probeService("127.0.0.1", f.port, 0, hs)
+	if hs.name != "ldap01.corp.local" {
+		t.Fatalf("name = %q, want the certificate's", hs.name)
+	}
+}

@@ -76,6 +76,10 @@ type Scanner struct {
 	arpResult   *protocol.ARPResult
 	hostnameMap map[string]string
 	hostnameMu  sync.RWMutex
+	// certNames holds the host name the TLS certificate on one of a host's
+	// ports gave in the service scan. It names a host only when no lookup
+	// in hostnameMap does. Under hostnameMu.
+	certNames map[string]string
 	// hostnameMiss records when a lookup for an IP came back empty. Such an
 	// IP is not asked again until hostnameRetry has passed: every new host
 	// used to re-query all unnamed ones (PTR, NetBIOS, mDNS, TLS, SMTP), which
@@ -165,6 +169,7 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 			IPMode: ipMode,
 		},
 		hostnameMap:         make(map[string]string),
+		certNames:           make(map[string]string),
 		hostnameMiss:        make(map[string]time.Time),
 		emailedARPKeys:      make(map[string]time.Time),
 		emailedNDPKeys:      make(map[string]time.Time),
@@ -629,6 +634,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	// device that has since left an address to another.
 	s.hostnameMu.Lock()
 	s.hostnameMap = make(map[string]string)
+	s.certNames = make(map[string]string)
 	s.hostnameMiss = make(map[string]time.Time)
 	s.hostnameMu.Unlock()
 	s.hostMissMu.Lock()
@@ -1222,6 +1228,8 @@ func (s *Scanner) resolveHostnames() {
 	for i := range s.state.Hosts {
 		if hn, ok := s.hostnameMap[s.state.Hosts[i].IP]; ok {
 			s.state.Hosts[i].Hostname = hn
+		} else if s.state.Hosts[i].Hostname == "" {
+			s.state.Hosts[i].Hostname = s.certNames[s.state.Hosts[i].IP]
 		}
 	}
 	for i := range s.state.Conflicts {
@@ -1406,7 +1414,9 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	s.noteScanMu.Unlock()
 
 	// Lock order state.Mu, then noteScanMu, as GetStatus takes them.
-	setNote := func(ip, note string) {
+	// A certificate name names the host only while no lookup has (lock
+	// order state.Mu, then hostnameMu, as resolveHostnames takes them).
+	setNote := func(ip, note, name string) {
 		s.state.Mu.Lock()
 		s.noteScanMu.RLock()
 		current := s.noteScanGen == gen
@@ -1415,9 +1425,22 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		if !current {
 			return
 		}
+		if name != "" {
+			s.hostnameMu.Lock()
+			s.certNames[ip] = name
+			if _, named := s.hostnameMap[ip]; named {
+				name = ""
+			}
+			s.hostnameMu.Unlock()
+		}
 		for i := range s.state.Hosts {
 			if s.state.Hosts[i].IP == ip {
-				s.state.Hosts[i].Note = note
+				if note != "" {
+					s.state.Hosts[i].Note = note
+				}
+				if name != "" && s.state.Hosts[i].Hostname == "" {
+					s.state.Hosts[i].Hostname = name
+				}
 				break
 			}
 		}
@@ -1462,8 +1485,8 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 				if bgStopped() {
 					break
 				}
-				if note := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" {
-					setNote(ipStr, note)
+				if note, name := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" || name != "" {
+					setNote(ipStr, note, name)
 				}
 				incDone()
 			}
@@ -1493,8 +1516,8 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 				if bgStopped() {
 					break
 				}
-				if note := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" {
-					setNote(ipStr, note)
+				if note, name := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" || name != "" {
+					setNote(ipStr, note, name)
 				}
 				incDone()
 			}

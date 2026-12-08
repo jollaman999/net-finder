@@ -41,7 +41,7 @@ func TestTryHTTPClosesConnAfterRedirectLimit(t *testing.T) {
 		}
 	}()
 	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
-	if r := tryHTTP("127.0.0.1", port); r != nil {
+	if r := tryHTTP("127.0.0.1", port, nil); r != nil {
 		t.Fatalf("tryHTTP = %+v, want nil", r)
 	}
 	deadline := time.Now().Add(2 * time.Second)
