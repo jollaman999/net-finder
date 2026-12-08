@@ -17,6 +17,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
 - **Hostname resolution** - Resolves hostnames via DNS PTR, NetBIOS, mDNS, the NTLM answer of SMB (445) and RDP (3389) - the computer name Windows and Samba give before any account is asked for, which reaches across a router where NetBIOS does not - TLS certificates (port 443, and for a host none of these name, any TLS port the service scan finds), SMTP banners, and passive LLDP/CDP cross-reference. The names of a certificate a server makes up when it has none of its own (Traefik's random `*.traefik.default`, ingress-nginx's `ingress.local`) are not taken. In IPv6-only mode, uses internal ARP to share hostnames via MAC address matching
 - **Service detection** - After the initial scan, a background SYN scan sweeps all 65535 TCP ports on every host except the gateways and the machine Net Finder runs on, over IPv4 and IPv6 alike, sending from a raw socket and reading the replies off AF_PACKET so no port costs a connection timeout. Each open port is first listened to: a server that greets on connect (SSH, FTP, SMTP, POP3, IMAP, VNC, MySQL) is told by its greeting and sent nothing. A silent one is asked in the protocol its port number suggests (RDP on 3389, SMB on 445, the NetBIOS session service on 139), so these servers get no stray TLS or HTTP request to log as an error; when that protocol does not answer, the port serves something else and the probes below go on. Open ports are probed for HTTP/HTTPS (identified via HTML titles, `X-*-Version`/`Server` headers, JSON API responses, following redirects up to 3 hops) and for common databases (MySQL/MariaDB, PostgreSQL, Redis, MongoDB, Memcached, MSSQL, Oracle). Hosts that turn up after the initial scan (passive ARP/NDP, the sweep of a newly seen subnet) are scanned the same way a few seconds after they appear, and so is an address that has passed to another device. A host showing more than 256 open ports (a SYN proxy answers every port) has only the well-known ones probed. Results are displayed incrementally with real-time progress tracking
 - **Scan exclusion list** - Addresses, IPv4 and IPv6 subnets, MACs and vendor prefixes no probe is aimed at, set in the settings and in effect at once; such hosts are still listed, marked (see [Scan exclusion list](#scan-exclusion-list))
+- **SSH collection** - Net Finder stays logged in over SSH to the Linux servers and network devices registered in the settings and lists the hosts each one sees on its own links, with their MACs and vendors and, from a Linux server, the names heard there. Hosts behind a router get a MAC this way (see [SSH collection](#ssh-collection))
 - **OUI vendor lookup** - Maps MAC addresses to hardware vendors using the IEEE OUI database
 - **Network protocol listeners**
   - **HSRP** (Hot Standby Router Protocol) - Detects Cisco HSRP v1/v2 advertisements
@@ -29,10 +30,10 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
 - **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
 - **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
-- **Settings screen** - Settings in the header menu opens tabs for the General options (the command-line values below), logs, email alerts, HTTPS, your own account, the users, the settings backup, updates and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs. Each role sees only the tabs it may use
+- **Settings screen** - Settings in the header menu opens tabs for the General options (the command-line values below), logs, email alerts, SSH collection, HTTPS, your own account, the users, the settings backup, updates and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs. Each role sees only the tabs it may use
 - **HTTPS** - The web UI is served over HTTPS by default with a self-signed certificate made on first start; `http://` on the same port redirects to it. The certificate can be renewed or replaced with your own from the settings screen without a restart
 - **Login** - The web UI and API need a login. Several users, each an admin, operator or viewer (see [Users and roles](#users-and-roles)); on first start a random initial password is written to a file only root can read, and the first login with it sets up the first administrator. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
-- **One database** - Users, settings, email alert rules and the HTTPS certificate are kept in one SQLite file, the secrets in it encrypted with a key file of its own (see [Stored data](#stored-data)). The settings and the alert rules can be exported to a password-protected file and imported on another machine
+- **One database** - Users, settings, email alert rules, SSH targets and the HTTPS certificate are kept in one SQLite file, the secrets in it encrypted with a key file of its own (see [Stored data](#stored-data)). The settings, the alert rules and the SSH targets can be exported to a password-protected file and imported on another machine
 - **Updates** - The Update tab checks GitHub for a newer release on a timer and shows its release notes; where Net Finder runs as the systemd service registered with `-install`, it installs a signed release and restarts the service (see [Update](#update))
 - **Export and compare** - Export / Compare in the header menu opens a page of its own, from the dashboard or the settings screen. Export JSON saves every list (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; for CSV you pick one list, whatever tab is open, and hosts and IP conflicts follow the dashboard's IPv4/IPv6 view, subnet checkboxes and search. Drag a JSON export onto the compare box (or click it to choose the file) and the page lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
 
@@ -54,10 +55,13 @@ make build
 
 `CGO_ENABLED=0` is set by default in the Makefile, producing a fully static binary.
 
+`make build` first builds nf-agent, the collector Net Finder runs on Linux SSH targets (see [SSH collection](#ssh-collection)), for amd64, arm64 and armv7 into `internal/agentbin/bin/`, and the binary embeds the three, which makes it about 10 MB larger (about 3.3 MB each). `make release` and the Docker image build them the same way. A plain `go build ./cmd/net-finder` without them gives a Net Finder with no collector: on Linux targets it only reads the neighbour tables.
+
 Other targets:
 
 ```bash
-make clean       # Remove the binary and the release files
+make agents      # Build only the collectors for Linux SSH targets
+make clean       # Remove the binary, the release files and the collectors
 make deps        # Download and tidy Go modules
 make update      # Upgrade Go modules to their latest versions
 make fmt         # Format source code
@@ -175,7 +179,7 @@ Net Finder keeps up to 100 users, each with one role:
 
 | Role | May |
 |------|-----|
-| Admin | Everything, including the settings, logs, HTTPS, restarting, the users, the [settings export and import](#settings-export-and-import) and the [updates](#update) |
+| Admin | Everything, including the settings, logs, the [SSH targets](#ssh-collection), HTTPS, restarting, the users, the [settings export and import](#settings-export-and-import) and the [updates](#update) |
 | Operator | What a viewer may, and also start and stop scans, switch the IP mode the scan runs in, and manage the email alert rules |
 | Viewer | Read the scan results only. Switching the dashboard between IPv4 and IPv6 changes only the view in that user's own browser |
 
@@ -201,8 +205,84 @@ aa:bb:cc              # a vendor prefix (the first 3 bytes of a MAC)
 
 - Nothing it covers gets an ARP request (scan, re-check, ICMP fallback, harvest), an L3 probe, a SYN or connect port scan, or a name or service query (PTR, NetBIOS, mDNS, SMB, RDP, TLS, SMTP, HTTP, databases), nor is a DNS server it covers asked in the DNS spoofing check. Each send checks the list, so a change reaches a scan that is running; the list takes effect on save, without a restart, and goes into a settings export.
 - A host it covers stays listed as it was found before it was excluded (address, MAC, name), marked Scan excluded, through later scans and a new scan, for as long as its subnet is scanned; one never found before is listed once it shows itself (its own ARP or NDP). No name is asked of it either; with no name from before, its name column reads Scan excluded host. IP conflict and ARP/NDP spoofing detection go on for it.
-- A MAC or vendor rule covers an address once that address has answered from the MAC, so each scan sends one ARP request to it first; list the address too to avoid that. Hosts behind a router have no MAC to match. The IPv6 NDP sweep is one multicast to all nodes and cannot leave a host out.
+- A MAC or vendor rule covers an address once that address has answered from the MAC, so each scan sends one ARP request to it first; list the address too to avoid that. Hosts behind a router have no MAC to match, unless an SSH target sees them. The IPv6 NDP sweep is one multicast to all nodes and cannot leave a host out.
+- The list covers [SSH collection](#ssh-collection) too: an SSH target or jump host whose address it covers is not connected to, and the collector on a Linux target sends nothing to what it covers.
 - At most 1024 rules; a line that is none of these is refused with its line number.
+
+### SSH collection
+
+The scan from this machine learns MACs only on its own links: ARP does not cross a router, so a host behind one is listed by its address alone. SSH collection fills that in. Admins register Linux servers and network devices as SSH targets in the SSH collection tab of the settings; while a scan runs, Net Finder stays logged in to each target that is turned on and lists the hosts the target sees on its own links, with their MACs and, from a Linux target, often their names.
+
+**Registering a target.** The SSH collection tab (admins only) lists the targets with their status and edits them with these fields:
+
+| Field | Description |
+|-------|-------------|
+| Name | How the target is shown, in the tab and in the hosts list. Unique, at most 64 characters |
+| Address | A host name or an IP address, without a port (the port has its own field). Brackets around an IPv6 address are taken off; a space, `/`, `@` or a leading `-` is refused |
+| Port | 22 when left empty |
+| Account | The account to log in with |
+| Password, Private key (PEM), Key passphrase | A password, a private key, or both. The key is read in PEM or OpenSSH form, and a key protected by a passphrase is refused without the passphrase that opens it. The key is tried first, then the password, also as the answer to keyboard-interactive prompts |
+| Kind | Detect automatically, Linux or Network device. Detect runs `uname -sm`: a target that answers `Linux <machine>` is Linux, and one that answers anything else or refuses the command is a network device |
+| Jump hosts | Other registered targets to go through, in order (see below) |
+| Collect from this target | On or off |
+| Description | Free text, at most 500 characters |
+
+- The password, the private key and the key passphrase are stored encrypted (see [Stored data](#stored-data)) and are never shown again: the tab says only whether each is stored. Leaving one empty keeps it, and Remove the stored one deletes it.
+- Changing the address, port, account, a secret, the kind or the jump route of a target, or the address, port, account, a secret or the host key of a target on its jump route, starts its connection over at once. Turning a target off or deleting it disconnects it and takes it out of the hosts it was seeing.
+- A target on the jump route of another one cannot be deleted.
+- A Linux target needs `cat` and `uname` on the account's shell.
+
+**Host keys.** A host key is never trusted on first use. A target with no approved key is not logged in to: the key its server presents on the first connection waits in the tab with its SHA256 fingerprint, and nothing is collected until an admin approves it. Compare the fingerprint with the one on the server itself (`ssh-keygen -lf` on its host key file) before approving. A server that later presents another key is refused, and the new key waits for approval the same way. The key is checked in the handshake before the login, so a server that fails the check is never sent the password or the private key. Forget the key drops the approved and the waiting key. Every jump host is checked the same way, against its own approved key.
+
+**Jump hosts.** A target can be reached through up to 8 other registered targets, in the order given: the first is connected to from here and each one after it from the one before.
+
+- The jump route of a target is its whole path: the jump hosts of the targets on it are not followed. A target cannot be on its own route, or on one twice.
+- The host name of a hop after the first is looked up on the hop before it (`getent ahosts`), so the names of a network behind a jump host work. When that gives nothing, it is looked up here.
+- A login a jump host refuses is shown as that jump host's, `jump host <name>: ...`.
+
+**Linux targets.** Net Finder copies nf-agent, its own static collector, to `/tmp/nf-agent.<16 random hex digits>` (mode 0700, through `cat`, so neither scp nor sftp is needed) and runs it for as long as the connection holds. It is built for amd64, arm64 and armv7, which `uname -m` reports as `x86_64`, `aarch64` or `arm64`, and `armv7...` or `armv8l`.
+
+- The collector removes its own file as soon as it starts and ends when the SSH connection closes, so it leaves nothing in `/tmp`. A copy cut off before it ran (the connection dropped during the upload) is removed at the next connection: a file of that name the account owns that has not changed for 10 minutes.
+- It runs as root when the account is root or may run `sudo -n` without a password, and as the account otherwise.
+- As root it:
+  - reads the ARP and IPv6 neighbour tables every 30 seconds;
+  - listens on every interface for ARP (also from senders of other subnets on the same wire), IPv6 neighbour discovery, DHCP requests with the host name in them (option 12), and the names in mDNS, NetBIOS and LLMNR answers and announcements. It joins the multicast traffic of the interfaces and does not turn on promiscuous mode, so it hears what is broadcast or multicast on the link and what is sent to the target itself, not unicast between other hosts;
+  - sends an ARP request to every address of its own IPv4 subnets every 10 minutes, at the ARP rate Net Finder runs with (`-arp-rate`). A subnet wider than /16 is only listened on;
+  - asks each host it finds on its own subnets, when no name was heard for it, for its name with a NetBIOS node status query and an mDNS reverse lookup (mDNS only for IPv6), under the same rate and at most once in 30 minutes a host.
+- Without root it only reads the neighbour tables, and the status says so.
+- On an architecture the collector is not built for, and with a Net Finder built without the collectors (see [Build](#build)), Net Finder reads `/proc/net/arp` and `ip -6 neigh show` every 30 seconds instead.
+- Root in the status of a target is whether the collector runs as root. Test connection tells about the account instead: root, sudo without a password, or neither.
+
+**Network devices.** Net Finder opens an interactive shell, tells the family of the device from its prompt and its version output (`show version`, `display version`, `/system resource print`), turns the pager off once and reads the ARP and IPv6 neighbour tables every minute over the same shell:
+
+| Family | Pager off | Commands |
+|--------|-----------|----------|
+| Cisco IOS, IOS-XE, NX-OS and CLIs that copy them, such as Arista EOS | `terminal length 0` | `show ip arp`, `show ipv6 neighbors` |
+| Juniper Junos | `set cli screen-length 0` | `show arp no-resolve`, `show ipv6 neighbors` |
+| Huawei VRP | `screen-length 0 temporary` | `display arp`, `display ipv6 neighbors` |
+| H3C / HPE Comware | `screen-length disable` | `display arp`, `display ipv6 neighbors all` |
+| HPE ArubaOS-Switch (ProCurve) | `no page` | `show arp` |
+| MikroTik RouterOS | | `/ip arp print terse without-paging`, `/ipv6 neighbor print terse without-paging` |
+
+- Entries without a MAC or marked incomplete are left out, and so are IPv6 link-local (fe80::/10) neighbours: a device prints them without the interface, so the same fe80 address on two VLANs would look like one address with two MACs.
+- A device gives no host names.
+- A device of another family is shown as an unsupported device with the first line of its banner, and is tried again after 10 minutes.
+- The parsers follow the published output formats of these commands and have not been tried on every device and release; report a device whose tables are not read.
+
+**While a scan runs.** Targets are connected to only while a scan is running, from Start until Stop, background monitoring included; Stop disconnects them. A connection that fails or drops is tried again after 5 seconds, doubling up to 5 minutes, and a refused login after 1 minute, doubling up to 30 minutes, so a wrong password does not lock the account out. Once a connection collects, the waits start over. A target waiting for a host key is connected to again as soon as the key is approved.
+
+**In the hosts list.**
+
+- A host a target sees is listed with `[SSH: <target name>]` beside it (the names of all the targets that see it). A host not listed yet is added, as one the scan finds; a listed host without a MAC gets the MAC the target saw and its vendor, and with it the MAC and vendor rules of the [scan exclusion list](#scan-exclusion-list).
+- A name heard on the target (DHCP, mDNS, NetBIOS, LLMNR) is used only when Net Finder's own lookups find no name for the host.
+- A new host is mailed as one the scan finds. Two devices' MACs seen for one IPv4 address within 2 minutes open an IP conflict, sorted out like those of the ARP scan; IPv6 opens none, as with the NDP scan.
+- Net Finder looks up the names of these hosts and runs the service detection on them as on every host it lists, so these probes go from this machine across the router. Hosts on the scan exclusion list are left out.
+- A host a target has not reported for 30 minutes is no longer that target's; one no target sees and the scan has not found leaves the list. The collector on a Linux target reports a host it still sees again every 10 minutes.
+- Nothing from SSH targets is stored: after a restart the hosts come back as the targets report them.
+
+**The scan exclusion list.** A target or jump host whose address is on the [scan exclusion list](#scan-exclusion-list) is not connected to, and the status says which. A host name is looked up first (on the hop before it, as above); one that cannot be looked up is not connected to, since the list cannot be checked. The collector on a Linux target is given the list and sends nothing, neither ARP requests nor name queries, to an address it covers, or to a MAC or vendor it covers once the MAC is known. A change to the list reaches every running collector within a few seconds, and a target that comes onto the list is disconnected.
+
+**Status and test.** Each target in the tab shows its state (Connecting, Collecting, Waiting for host key approval, Login failed, Error, On the scan exclusion list, Unsupported device, Stopped) with the reason, whether the collector runs as root on a Linux target, how many addresses the target reported in the last 30 minutes and when it was last heard from. Test connection logs in once with the stored values, without copying the collector, and tells the kind, the OS (`uname -sr`) or the version line of the device, the architecture and whether this Net Finder holds a collector for it, and whether the account is root or may run sudo without a password. A host key it meets that is not approved waits for approval, as with the collection.
 
 ### Logs
 
@@ -236,10 +316,11 @@ The web UI is served over HTTPS by default, so the password and the session cook
 
 ### Stored data
 
-Users, settings, email alert rules and the HTTPS certificate are kept in one SQLite database, `~/.config/net-finder/net-finder.db` (`./config/net-finder.db` with `docker compose`), mode 0600. The secrets in it, the SMTP passwords and the certificate's private key, are encrypted with AES-256-GCM under a random key in `~/.config/net-finder/keys/net-finder.key` (mode 0600, folder 0700), made at the first start. A key file that others can read is refused, and Net Finder does not start until it is made 0600.
+Users, settings, email alert rules, SSH targets and the HTTPS certificate are kept in one SQLite database, `~/.config/net-finder/net-finder.db` (`./config/net-finder.db` with `docker compose`), mode 0600. The secrets in it, the SMTP passwords, the passwords, private keys and key passphrases of the SSH targets, and the certificate's private key, are encrypted with AES-256-GCM under a random key in `~/.config/net-finder/keys/net-finder.key` (mode 0600, folder 0700), made at the first start. A key file that others can read is refused, and Net Finder does not start until it is made 0600.
 
-- A copy of the database alone does not give away the SMTP passwords or the private key. Back up the key file together with the database.
-- If the key file is lost, a new one is made at the next start: the SMTP passwords have to be entered again, and a new self-signed certificate is made (a certificate you installed has to be installed again).
+- A copy of the database alone does not give away the SMTP passwords, the secrets of the SSH targets or the private key. Back up the key file together with the database.
+- If the key file is lost, a new one is made at the next start: the SMTP passwords and the secrets of the SSH targets have to be entered again, and a new self-signed certificate is made (a certificate you installed has to be installed again).
+- The SSH targets are in the tables `ssh_targets`, which also holds each target's approved host key and the one waiting for approval, and `ssh_target_jumps`, the jump routes. The hosts the targets see are not stored (see [SSH collection](#ssh-collection)).
 - `/etc/machine-id` is no longer used for encryption. It is read only to move what 4.x encrypted with it.
 
 ### Upgrading from 4.x
@@ -257,9 +338,10 @@ After the move these files are no longer read and can be removed by hand (`tls/k
 
 ### Settings export and import
 
-In the Backup tab of the settings screen, admins can export the settings and the email alert rules, SMTP passwords included, as a file encrypted with a password they choose, at least 8 characters (saved as `net-finder-settings-<date>-<time>.nfsettings`), and import that file on another machine by choosing it or dropping it on the tab. After an import the tab lists the settings it changed and the ones it skipped, and offers a restart when a changed setting needs one. The file is encrypted with scrypt (N=2^15, r=8, p=1) and AES-256-GCM, and starts with `nfpwenc:v1:`. Both export and import ask for the account password again.
+In the Backup tab of the settings screen, admins can export the settings, the email alert rules and the SSH targets, SMTP passwords and the targets' passwords, private keys and key passphrases included, as a file encrypted with a password they choose, at least 8 characters (saved as `net-finder-settings-<date>-<time>.nfsettings`), and import that file on another machine by choosing it or dropping it on the tab. After an import the tab lists the settings it changed and the ones it skipped, and offers a restart when a changed setting needs one. The file is encrypted with scrypt (N=2^15, r=8, p=1) and AES-256-GCM, and starts with `nfpwenc:v1:`. Both export and import ask for the account password again.
 
 - Import replaces the email alert rules with those in the file and applies the settings, except those set on the command line and a network interface this machine does not have. Those are reported as skipped.
+- Import also replaces every SSH target with those in the file, each with its approved host key and its jump route. A file exported before there were SSH targets leaves them as they are. A secret that the key file did not decrypt at the export is not in the file and has to be entered again.
 - Users and the HTTPS certificate are not in the file.
 - See `/api/export/settings` and `/api/import/settings` under [API Endpoints](#api-endpoints).
 
@@ -301,6 +383,7 @@ The time and the result of every check, Check now or the timer, failed or not, a
    - NDP traffic anomalies indicating potential spoofing (IPv6)
    - Newly-appeared subnets and hosts, folded in automatically (rate-limited)
 4. **Background service scan** - SYN scan of all 65535 TCP ports on each host, IPv4 hosts first and then IPv6, probing the open ports for HTTP/HTTPS and database services. Hosts found later are added to it as they appear. Results update incrementally in the web UI. If the interface has no address of the family being scanned, that family falls back to a latency-adaptive connect scan, which covers the same ports but has to wait on each one
+5. **SSH collection** - While the scan runs, stays logged in to the SSH targets that are turned on and adds the hosts they see on their own links (see [SSH collection](#ssh-collection))
 
 Packet capture uses Linux `AF_PACKET` raw sockets with kernel-level BPF filters, bypassing the need for libpcap. Packet parsing is handled by `gopacket/layers` (pure Go).
 
@@ -348,13 +431,18 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/users` | POST | Add a user with `{current, username, password, role}` |
 | `/api/users` | PUT | Change a user's role, set a new password, or both, with `{current, username, role, password}`; leave out what stays |
 | `/api/users` | DELETE | Delete a user with `{current, username}` |
-| `/api/export/settings` | POST | Export the settings and the email alert rules with `{password, accountPassword}`; returns `{kind, file, exportedAt, alerts}`, `file` being the encrypted text |
-| `/api/import/settings` | POST | Import a file with `{password, file, accountPassword}`; returns `{status, changes, skipped, alerts, restartRequired, exportedAt, exportedBy}` |
+| `/api/ssh-targets` | GET | The SSH targets: `[{id, name, address, port, user, kind, enabled, description, passwordSet, keySet, passphraseSet, hostKeyFingerprint, pendingHostKeyFingerprint, jumps, status, createdAt, updatedAt}]`, `jumps` being target IDs in order and `status` where the connection stands |
+| `/api/ssh-targets` | POST | Add a target with `{name, address, port, user, kind, enabled, description, password, privateKey, keyPassphrase, jumps}` |
+| `/api/ssh-targets/{id}` | GET/PUT/DELETE | One target. PUT takes the same fields as POST; an empty secret keeps the stored one, and `clearPassword`, `clearPrivateKey`, `clearKeyPassphrase` remove it |
+| `/api/ssh-targets/{id}/host-key` | POST/DELETE | POST `{fingerprint}` approves the host key waiting for approval, when the fingerprint is its own; DELETE forgets the approved and the waiting key |
+| `/api/ssh-targets/{id}/test` | POST | Test connection: `{state, message, kind, os, vendor, version, root, sudo, arch, collector, fingerprint, hop}` |
+| `/api/export/settings` | POST | Export the settings, the email alert rules and the SSH targets with `{password, accountPassword}`; returns `{kind, file, exportedAt, alerts, sshTargets}`, `file` being the encrypted text |
+| `/api/import/settings` | POST | Import a file with `{password, file, accountPassword}`; returns `{status, changes, skipped, alerts, sshTargets, restartRequired, exportedAt, exportedBy}`, `sshTargets` only when the file holds them |
 | `/api/update` | GET | What the last check found: `{version, devBuild, latest, newer, comparable, checkedAt, problem, notes: [{tag, publishedAt, body, url}], installable, installProblem, installRunning}`; `checkedAt` is null before the first check |
 | `/api/update/check` | POST | Check now; returns the same as `GET /api/update`, or 502 with `code: "check_failed"` and the reason |
 | `/api/update/install` | POST | Install the newer release with `{accountPassword}`; returns the same as `GET /api/update` once the install has started (it ends by restarting the service) |
 
-`/api/users` is for admins only; `current` is the admin's own password. It answers 400 for a bad value, 403 with `code: "bad_credentials"` for a wrong current password, 404 for a user that does not exist, and 409 for a name already taken or a change that would leave no admin. In the export and import, `password` is the file's password and `accountPassword` is your own account password.
+`/api/users` is for admins only; `current` is the admin's own password. It answers 400 for a bad value, 403 with `code: "bad_credentials"` for a wrong current password, 404 for a user that does not exist, and 409 for a name already taken or a change that would leave no admin. `/api/ssh-targets` is for admins only and never returns a password, private key or key passphrase. It answers 400 with `field` for a bad value, 404 for a target that does not exist, and 409 for deleting a target on another one's jump route and for approving when no key waits or with another key's fingerprint. In the export and import, `password` is the file's password and `accountPassword` is your own account password.
 
 `/api/update/install` answers 409 with `code` `not_installable` (not the registered service), `nothing_newer` (the last check found no newer release) or `install_running`, 400 with `code: "reauth_required"` without `accountPassword`, 403 with `code: "bad_credentials"` for a wrong one, 429 after too many wrong ones, and 500 with `code: "install_failed"` when the install could not be started.
 
