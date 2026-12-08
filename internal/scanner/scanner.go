@@ -1414,8 +1414,6 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	s.noteScanMu.Unlock()
 
 	// Lock order state.Mu, then noteScanMu, as GetStatus takes them.
-	// A certificate name names the host only while no lookup has (lock
-	// order state.Mu, then hostnameMu, as resolveHostnames takes them).
 	setNote := func(ip, note, name string) {
 		s.state.Mu.Lock()
 		s.noteScanMu.RLock()
@@ -1425,25 +1423,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		if !current {
 			return
 		}
-		if name != "" {
-			s.hostnameMu.Lock()
-			s.certNames[ip] = name
-			if _, named := s.hostnameMap[ip]; named {
-				name = ""
-			}
-			s.hostnameMu.Unlock()
-		}
-		for i := range s.state.Hosts {
-			if s.state.Hosts[i].IP == ip {
-				if note != "" {
-					s.state.Hosts[i].Note = note
-				}
-				if name != "" && s.state.Hosts[i].Hostname == "" {
-					s.state.Hosts[i].Hostname = name
-				}
-				break
-			}
-		}
+		s.setNoteLocked(ip, note, name)
 	}
 	incDone := func() {
 		s.noteScanMu.Lock()
@@ -1531,6 +1511,32 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		s.noteScanRunning = false
 	}
 	s.noteScanMu.Unlock()
+}
+
+// setNoteLocked records the note and the certificate name the service scan
+// found for ip. A certificate name names the host only while no lookup has
+// (lock order state.Mu, then hostnameMu, as resolveHostnames takes them).
+// The caller holds s.state.Mu.
+func (s *Scanner) setNoteLocked(ip, note, name string) {
+	if name != "" {
+		s.hostnameMu.Lock()
+		s.certNames[ip] = name
+		if _, named := s.hostnameMap[ip]; named {
+			name = ""
+		}
+		s.hostnameMu.Unlock()
+	}
+	for i := range s.state.Hosts {
+		if s.state.Hosts[i].IP == ip {
+			if note != "" {
+				s.state.Hosts[i].Note = note
+			}
+			if name != "" && s.state.Hosts[i].Hostname == "" {
+				s.state.Hosts[i].Hostname = name
+			}
+			break
+		}
+	}
 }
 
 // allTCPPorts returns the full 1-65535 TCP port list for a SYN scan.
@@ -2267,7 +2273,11 @@ func (s *Scanner) addHosts(gen uint64, hosts []models.HostEntry) []models.HostEn
 	if gen != s.dataGen {
 		return nil
 	}
+	return s.addHostsLocked(hosts)
+}
 
+// addHostsLocked is addHosts for a caller that holds s.state.Mu.
+func (s *Scanner) addHostsLocked(hosts []models.HostEntry) []models.HostEntry {
 	existing := make(map[string]bool, len(s.state.Hosts))
 	for _, h := range s.state.Hosts {
 		existing[h.IP] = true
@@ -2677,6 +2687,32 @@ func (s *Scanner) reverifyHostsAndConflicts(gen uint64) {
 	}
 }
 
+// missedLocked counts a missed re-check for each host of IP version version
+// that alive says did not answer, and returns those that have now missed
+// maxHostMisses in a row. The caller holds s.state.Mu.
+func (s *Scanner) missedLocked(version int, alive func(ip string) bool) map[string]bool {
+	s.hostMissMu.Lock()
+	defer s.hostMissMu.Unlock()
+	rm := make(map[string]bool)
+	for _, h := range s.state.Hosts {
+		if h.IPVersion != version {
+			continue
+		}
+		// The scanner never answers its own ARP or NDP; it is alive.
+		// Nothing is sent to an excluded host, so its silence says nothing.
+		if alive(h.IP) || s.isSelf(h.IP) || netutil.ExcludedHost(h.IP, h.MAC) {
+			delete(s.hostMissCount, h.IP)
+			continue
+		}
+		s.hostMissCount[h.IP]++
+		if s.hostMissCount[h.IP] >= maxHostMisses {
+			rm[h.IP] = true
+			delete(s.hostMissCount, h.IP)
+		}
+	}
+	return rm
+}
+
 func (s *Scanner) reverifyIPv6(gen uint64) {
 	// Send NDP multicast and collect responses. The echo goes out from both
 	// the link-local and the global address: nodes answer from the address
@@ -2716,25 +2752,7 @@ func (s *Scanner) reverifyIPv6(gen uint64) {
 		return
 	}
 
-	s.hostMissMu.Lock()
-	rm := make(map[string]bool)
-	for _, h := range s.state.Hosts {
-		if h.IPVersion != 6 {
-			continue
-		}
-		// The scanner never answers its own NDP; it is alive. Nothing is
-		// sent to an excluded host, so its silence says nothing.
-		if aliveV6[h.IP] || s.isSelf(h.IP) || netutil.ExcludedHost(h.IP, h.MAC) {
-			delete(s.hostMissCount, h.IP)
-			continue
-		}
-		s.hostMissCount[h.IP]++
-		if s.hostMissCount[h.IP] >= maxHostMisses {
-			rm[h.IP] = true
-			delete(s.hostMissCount, h.IP)
-		}
-	}
-	s.hostMissMu.Unlock()
+	rm := s.missedLocked(6, func(ip string) bool { return aliveV6[ip] })
 
 	if len(rm) > 0 {
 		var kept []models.HostEntry
@@ -2888,75 +2906,10 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 	}
 
 	// Update miss counts for IPv4 hosts and decide removals
-	s.hostMissMu.Lock()
-	removeHost := make(map[string]bool)
-	for _, h := range s.state.Hosts {
-		if h.IPVersion != 4 {
-			continue
-		}
-		// The scanner never answers its own ARP; it is alive. Nothing is
-		// sent to an excluded host, so its silence says nothing.
-		if isLive(h.IP) || s.isSelf(h.IP) || netutil.ExcludedHost(h.IP, h.MAC) {
-			delete(s.hostMissCount, h.IP)
-			continue
-		}
-		s.hostMissCount[h.IP]++
-		if s.hostMissCount[h.IP] >= maxHostMisses {
-			removeHost[h.IP] = true
-			delete(s.hostMissCount, h.IP)
-		}
-	}
-	s.hostMissMu.Unlock()
+	removeHost := s.missedLocked(4, isLive)
 
 	// Resolve conflicts: keep if multiple MACs still respond, or if we got no response at all
-	resolved := make(map[string]bool)
-	var keptConflicts []models.ConflictEntry
-	var resolvedEntries []models.ConflictResolvedEntry
-	for _, c := range s.state.Conflicts {
-		set, probed := currentMACs[c.IP]
-		if !probed || len(set) >= 2 {
-			keptConflicts = append(keptConflicts, c)
-			continue
-		}
-		resolved[c.IP] = true
-
-		// Build resolved entry with current MAC info
-		var curMAC, curVendor string
-		for m := range set {
-			curMAC = m
-			if db := s.ouiDB(); db != nil {
-				curVendor = vendors[m]
-			}
-			break
-		}
-		// Find where removed MACs went (new IP from host list)
-		removedNewIPs := make(map[string]string)
-		curLower := strings.ToLower(curMAC)
-		for _, m := range c.MACs {
-			if strings.ToLower(m) == curLower {
-				continue
-			}
-			// Look up this MAC in host list for its current IP
-			mLower := strings.ToLower(m)
-			for _, h := range s.state.Hosts {
-				if strings.ToLower(h.MAC) == mLower && h.IP != c.IP {
-					removedNewIPs[m] = h.IP
-					break
-				}
-			}
-		}
-
-		resolvedEntries = append(resolvedEntries, models.ConflictResolvedEntry{
-			IP:            c.IP,
-			Hostname:      c.Hostname,
-			PrevMACs:      c.MACs,
-			PrevVendors:   c.Vendors,
-			CurrentMAC:    curMAC,
-			CurrentVendor: curVendor,
-			RemovedNewIPs: removedNewIPs,
-			Subnet:        c.Subnet,
-		})
-	}
+	resolved, keptConflicts, resolvedEntries := s.resolveConflictsLocked(currentMACs, vendors)
 
 	// Apply host removals
 	if len(removeHost) > 0 {
@@ -3015,6 +2968,59 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 	if len(resolved) > 0 && s.alertMgr != nil && len(mailResolved) > 0 {
 		go s.alertMgr.SendConflictResolvedAlerts(mailResolved)
 	}
+}
+
+// resolveConflictsLocked sorts the conflicts by what the re-check found:
+// those to keep, and those resolved, with the resolved entries to mail.
+// The caller holds s.state.Mu.
+func (s *Scanner) resolveConflictsLocked(currentMACs map[string]map[string]bool, vendors map[string]string) (resolved map[string]bool, keptConflicts []models.ConflictEntry, resolvedEntries []models.ConflictResolvedEntry) {
+	resolved = make(map[string]bool)
+	for _, c := range s.state.Conflicts {
+		set, probed := currentMACs[c.IP]
+		if !probed || len(set) >= 2 {
+			keptConflicts = append(keptConflicts, c)
+			continue
+		}
+		resolved[c.IP] = true
+
+		// Build resolved entry with current MAC info
+		var curMAC, curVendor string
+		for m := range set {
+			curMAC = m
+			if db := s.ouiDB(); db != nil {
+				curVendor = vendors[m]
+			}
+			break
+		}
+		// Find where removed MACs went (new IP from host list)
+		removedNewIPs := make(map[string]string)
+		curLower := strings.ToLower(curMAC)
+		for _, m := range c.MACs {
+			if strings.ToLower(m) == curLower {
+				continue
+			}
+			// Look up this MAC in host list for its current IP
+			mLower := strings.ToLower(m)
+			for _, h := range s.state.Hosts {
+				if strings.ToLower(h.MAC) == mLower && h.IP != c.IP {
+					removedNewIPs[m] = h.IP
+					break
+				}
+			}
+		}
+
+		resolvedEntries = append(resolvedEntries, models.ConflictResolvedEntry{
+			IP:            c.IP,
+			Hostname:      c.Hostname,
+			PrevMACs:      c.MACs,
+			PrevVendors:   c.Vendors,
+			CurrentMAC:    curMAC,
+			CurrentVendor: curVendor,
+			RemovedNewIPs: removedNewIPs,
+			Subnet:        c.Subnet,
+		})
+	}
+	return resolved, keptConflicts, resolvedEntries
 }
 
 // repeatMailWindow is how long the same alert is not mailed again.
