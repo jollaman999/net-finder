@@ -407,7 +407,7 @@ func TestAssetName(t *testing.T) {
 	}
 }
 
-// The key in the program is tunnel-manager's published release key.
+// The key in the program is the published release key.
 func TestReleaseKeyIsTheOnePublished(t *testing.T) {
 	const published = "MCowBQYDK2VwAyEA57QsNFJidOS2ncMcnBU4nAiWvuw+M1+M9UKsIjdsvLw="
 
