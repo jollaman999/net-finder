@@ -65,6 +65,13 @@ type fakeHost struct {
 	// writes an event of a type nobody knows, then an alive event every
 	// aliveEvery until its input ends.
 	aliveOnly bool
+	// home is the home directory of the account. noexecTmp and noexecHome
+	// make nf-agent copied to /tmp or to the home directory fail to run, as
+	// on a mount with noexec: from a shell with status 126, through sudo
+	// with status 1 and a message naming the file.
+	home       string
+	noexecTmp  bool
+	noexecHome bool
 
 	mu        sync.Mutex
 	logins    int
@@ -77,6 +84,7 @@ type fakeHost struct {
 	shellCmds []string
 	shells    int
 	directs   []string
+	removed   []string
 }
 
 func newFakeHost(t *testing.T, kind string) *fakeHost {
@@ -93,7 +101,7 @@ func newFakeHost(t *testing.T, kind string) *fakeHost {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &fakeHost{t: t, addr: ln.Addr().String(), signer: signer, kind: kind, machine: "x86_64", uploads: map[string][]byte{}}
+	h := &fakeHost{t: t, addr: ln.Addr().String(), signer: signer, kind: kind, machine: "x86_64", home: "/home/ops", uploads: map[string][]byte{}}
 	config := &ssh.ServerConfig{
 		PasswordCallback: func(_ ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
 			h.mu.Lock()
@@ -141,6 +149,7 @@ func (h *fakeHost) snapshot() fakeHost {
 		shellCmds: slices.Clone(h.shellCmds),
 		shells:    h.shells,
 		directs:   slices.Clone(h.directs),
+		removed:   slices.Clone(h.removed),
 		uploads:   h.uploadsCopy(),
 	}
 }
@@ -340,6 +349,13 @@ func (h *fakeHost) exec(ch ssh.Channel, cmd string) {
 		reply(fakeIPNeigh, 0)
 	case cmd == cleanupCmd:
 		reply("", 0)
+	case cmd == homeCmd:
+		reply(h.home+"\n", 0)
+	case strings.HasPrefix(cmd, "rm -f '"):
+		h.mu.Lock()
+		h.removed = append(h.removed, strings.Trim(strings.TrimPrefix(cmd, "rm -f "), "'"))
+		h.mu.Unlock()
+		reply("", 0)
 	case strings.HasPrefix(cmd, "umask 077; cat > "):
 		path := strings.Trim(strings.Fields(cmd)[4], "'")
 		data, _ := io.ReadAll(ch)
@@ -351,11 +367,23 @@ func (h *fakeHost) exec(ch ssh.Channel, cmd string) {
 			return
 		}
 		reply("", 0)
-	case strings.Contains(cmd, "/tmp/nf-agent."):
+	case strings.Contains(cmd, "/tmp/nf-agent.") || strings.Contains(cmd, h.home+"/.nf-agent."):
 		h.mu.Lock()
 		h.agentCmds = append(h.agentCmds, cmd)
 		h.mu.Unlock()
-		h.agent(ch, strings.HasPrefix(cmd, "sudo -n ") || h.root)
+		sudo := strings.HasPrefix(cmd, "sudo -n ")
+		path := strings.Trim(strings.TrimPrefix(cmd, "sudo -n "), "'")
+		if strings.HasPrefix(path, "/tmp/") && h.noexecTmp || strings.HasPrefix(path, h.home+"/") && h.noexecHome {
+			if sudo {
+				_, _ = io.WriteString(ch.Stderr(), "sudo: unable to execute "+path+": Permission denied\n")
+				exitWith(ch, 1)
+				return
+			}
+			_, _ = io.WriteString(ch.Stderr(), "sh: "+path+": Permission denied\n")
+			exitWith(ch, 126)
+			return
+		}
+		h.agent(ch, sudo || h.root)
 	default:
 		_, _ = io.WriteString(ch.Stderr(), "unknown command\n")
 		exitWith(ch, 127)

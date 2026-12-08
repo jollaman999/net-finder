@@ -62,11 +62,16 @@ func TestLinuxTargetRunsTheCollector(t *testing.T) {
 	if clean < 0 || upload < 0 || clean > upload {
 		t.Errorf("the leftover copies were not removed before the upload: %q", s.execs)
 	}
-	if want := `find /tmp -maxdepth 1 -type f -user "$(id -u)" -name 'nf-agent.` + strings.Repeat("[0-9a-f]", 16) + `' -mmin +10 -exec rm -f {} +`; cleanupCmd != want {
+	hex16 := strings.Repeat("[0-9a-f]", 16)
+	if want := `find /tmp -maxdepth 1 -type f -user "$(id -u)" -name 'nf-agent.` + hex16 + `' -mmin +10 -exec rm -f {} +; ` +
+		`[ -d "$HOME" ] && find "$HOME/" -maxdepth 1 -type f -user "$(id -u)" -name '.nf-agent.` + hex16 + `' -mmin +10 -exec rm -f {} +`; cleanupCmd != want {
 		t.Errorf("cleanup command %q", cleanupCmd)
 	}
 	if want := []string{"sudo -n '" + path + "'"}; !slices.Equal(s.agentCmds, want) {
 		t.Errorf("agent started with %q, want %q", s.agentCmds, want)
+	}
+	if slices.Contains(s.execs, homeCmd) || len(s.removed) != 0 {
+		t.Errorf("a collector that runs from /tmp: asked the home %v, removed %q", slices.Contains(s.execs, homeCmd), s.removed)
 	}
 	if len(s.configs) != 1 {
 		t.Fatalf("configs: %+v", s.configs)
@@ -113,6 +118,128 @@ func TestCollectorWithoutSudo(t *testing.T) {
 		st, _ = r.m.Status(id)
 		if st.Root != tc.wantRoot {
 			t.Errorf("root %v: status %+v", tc.root, st)
+		}
+	}
+}
+
+// Where /tmp does not let programs run, nf-agent that could not be run from
+// there is removed and copied to the home directory under a hidden name,
+// and runs from there: through sudo, which ends with status 1 and names the
+// file, and as root from a shell, which ends with status 126.
+func TestNoExecTmpRunsFromHome(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root bool
+		sudo bool
+	}{{name: "sudo", sudo: true}, {name: "root", root: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeHost(t, fakeLinux)
+			h.root, h.sudo, h.noexecTmp = tc.root, tc.sudo, true
+			r := newRig(t)
+			id := r.add("lin", h, sshtarget.KindLinux, true)
+			r.run()
+
+			eventually(t, "two hosts from lin", func() bool { return len(r.sink.seen("lin")) >= 2 }, nil)
+			st := r.waitState(id, StateCollecting)
+			if st.Message != "" || !st.Root {
+				t.Errorf("status: %+v", st)
+			}
+			s := h.snapshot()
+			if len(s.agentCmds) != 2 || len(s.uploads) != 2 {
+				t.Fatalf("started %q, uploads %d", s.agentCmds, len(s.uploads))
+			}
+			prefix := ""
+			if tc.sudo {
+				prefix = "sudo -n "
+			}
+			tmp := regexp.MustCompile(`^` + prefix + `'(/tmp/nf-agent\.[0-9a-f]{16})'$`).FindStringSubmatch(s.agentCmds[0])
+			home := regexp.MustCompile(`^` + prefix + `'(/home/ops/\.nf-agent\.[0-9a-f]{16})'$`).FindStringSubmatch(s.agentCmds[1])
+			if tmp == nil || home == nil {
+				t.Fatalf("started %q", s.agentCmds)
+			}
+			if string(s.uploads[home[1]]) != fakeAgent {
+				t.Errorf("uploads: %v", s.uploads)
+			}
+			if !slices.Equal(s.removed, []string{tmp[1]}) {
+				t.Errorf("removed %q, want %q", s.removed, tmp[1])
+			}
+			if s.conns != 1 || len(s.configs) != 1 {
+				t.Errorf("connections %d, configs %d", s.conns, len(s.configs))
+			}
+		})
+	}
+}
+
+// Where neither /tmp nor the home directory lets programs run, or the home
+// directory is not known, both copies are removed and the neighbour tables
+// are read with plain commands, saying why.
+func TestNoExecAnywhereReadsTheNeighbourTables(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		home    string
+		started int
+		msg     string
+	}{
+		{name: "home noexec", home: "/home/ops", started: 2, msg: "the collector cannot run from /tmp nor from the home directory (programs may not run there): reading the neighbour tables only"},
+		{name: "no home", home: "", started: 1, msg: "the collector cannot run from /tmp (programs may not run there) and the home directory is not known: reading the neighbour tables only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeHost(t, fakeLinux)
+			h.sudo, h.noexecTmp, h.noexecHome, h.home = true, true, true, tc.home
+			r := newRig(t)
+			id := r.add("lin", h, sshtarget.KindLinux, true)
+			r.run()
+
+			st := r.waitState(id, StateCollecting)
+			if st.Message != tc.msg || st.Kind != "linux" {
+				t.Errorf("status: %+v", st)
+			}
+			eventually(t, "the tables read twice", func() bool {
+				return strings.Count(strings.Join(h.snapshot().execs, "\n"), "cat /proc/net/arp") >= 2
+			}, nil)
+			if got := r.sink.seen("lin"); len(got) == 0 || got[0].IP != "192.0.2.1" {
+				t.Errorf("observations: %+v", got)
+			}
+			s := h.snapshot()
+			if len(s.agentCmds) != tc.started || len(s.uploads) != tc.started || s.conns != 1 {
+				t.Errorf("started %q, uploads %d, connections %d", s.agentCmds, len(s.uploads), s.conns)
+			}
+			var copies []string
+			for p := range s.uploads {
+				copies = append(copies, p)
+			}
+			slices.Sort(copies)
+			removed := slices.Sorted(slices.Values(s.removed))
+			if !slices.Equal(removed, copies) {
+				t.Errorf("removed %q, copied %q", removed, copies)
+			}
+		})
+	}
+}
+
+// noExec tells a collector that never ran because its file could not be run
+// from one that ran and ended, or ended without saying anything for another
+// reason.
+func TestNoExec(t *testing.T) {
+	const path = "/tmp/nf-agent.0123456789abcdef"
+	for _, tc := range []struct {
+		said   bool
+		status int
+		stderr string
+		want   bool
+	}{
+		{false, 126, "sh: " + path + ": Permission denied\n", true},
+		{false, 126, "", true},
+		{false, 1, "sudo: unable to execute " + path + ": Permission denied\n", true},
+		{false, 1, "sudo: " + path + "을(를) 실행할 수 없습니다: 허가 거부\n", true},
+		{true, 126, "", false},
+		{true, 1, "sudo: unable to execute " + path + ": Permission denied\n", false},
+		{false, 1, "nf-agent runs on Linux only\n", false},
+		{false, 2, "", false},
+		{false, -1, "", false},
+	} {
+		if got := noExec(tc.said, tc.status, tc.stderr, path); got != tc.want {
+			t.Errorf("noExec(%v, %d, %q) = %v, want %v", tc.said, tc.status, tc.stderr, got, tc.want)
 		}
 	}
 }

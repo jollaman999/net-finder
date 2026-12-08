@@ -387,35 +387,105 @@ func (w *worker) linux(ctx context.Context, c *ssh.Client, machine string) error
 	return w.agent(ctx, c, data, root)
 }
 
-// agentGlob matches the names nf-agent is copied to: "nf-agent." and 16
-// lower case hex digits.
+// agentGlob matches the names nf-agent is copied to in /tmp: "nf-agent."
+// and 16 lower case hex digits. In the home directory the name starts with
+// a dot as well, so that it stays out of the account's way.
 var agentGlob = "nf-agent." + strings.Repeat("[0-9a-f]", 16)
 
-// cleanupCmd removes the copies of nf-agent the account left in /tmp. A
-// running nf-agent removes its own file at once, so one still there is a
-// copy cut off before it ran. A file written to in the last 10 minutes is
-// left alone, since it may be an upload of another connection in progress
-// (an upload gives up after 5).
-var cleanupCmd = "find /tmp -maxdepth 1 -type f -user \"$(id -u)\" -name '" + agentGlob + "' -mmin +10 -exec rm -f {} +"
+// cleanupCmd removes the copies of nf-agent the account left in /tmp and in
+// its home directory. A running nf-agent removes its own file at once, so
+// one still there is a copy cut off before it ran. A file written to in the
+// last 10 minutes is left alone, since it may be an upload of another
+// connection in progress (an upload gives up after 5). "$HOME/" ends in a
+// slash so that find also looks into a home directory that is a symbolic
+// link.
+var cleanupCmd = "find /tmp -maxdepth 1 -type f -user \"$(id -u)\" -name '" + agentGlob + "' -mmin +10 -exec rm -f {} +; " +
+	"[ -d \"$HOME\" ] && find \"$HOME/\" -maxdepth 1 -type f -user \"$(id -u)\" -name '." + agentGlob + "' -mmin +10 -exec rm -f {} +"
+
+// homeCmd prints the home directory of the account.
+const homeCmd = `printf '%s\n' "$HOME"`
+
+// errNoExec is nf-agent copied to a directory it could not be run from.
+var errNoExec = errors.New("the collector could not be run")
 
 // agent copies nf-agent to the target, runs it (with sudo when that works
 // without a password) and hands on what it reports until it ends.
+//
+// nf-agent goes to /tmp first: any account may write there, and it leaves
+// the account's own files alone. Hardened servers often mount /tmp noexec,
+// and a program there then cannot run, so where it could not be run from
+// /tmp it is copied to the home directory, under a name that starts with a
+// dot, and run from there. Where it cannot run from either, the neighbour
+// tables are read with plain commands instead.
 func (w *worker) agent(ctx context.Context, c *ssh.Client, data []byte, root bool) error {
-	m, tm := w.m, w.m.timing
+	tm := w.m.timing
 	_, _ = sshconn.Output(c, cleanupCmd, tm.command)
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	path := "/tmp/nf-agent." + hex.EncodeToString(rnd[:])
-	if err := sshconn.Upload(c, path, 0o700, data, tm.upload); err != nil {
-		logx.Warnf("SSH target %q: copying the collector (%d bytes) to /tmp failed%s", w.name, len(data), howFailed(err))
-		_, _ = sshconn.Output(c, "rm -f "+sshconn.Quote(path), tm.command)
+	sudo := false
+	if !root {
+		_, err := sshconn.Output(c, "sudo -n true", tm.command)
+		sudo = err == nil
+	}
+	path, err := w.upload(c, "/tmp/nf-agent.", "/tmp", data)
+	if err != nil {
 		return errors.New("could not copy the collector to /tmp")
 	}
+	if err := w.runAgent(ctx, c, path, sudo); !errors.Is(err, errNoExec) {
+		return err
+	}
+	logx.Infof("SSH target %q: the collector could not be run from /tmp (is it mounted noexec?); trying the home directory", w.name)
+
+	out, err := sshconn.Output(c, homeCmd, tm.command)
+	home := strings.TrimSuffix(string(out), "\n")
+	if err != nil || !strings.HasPrefix(home, "/") || strings.Contains(home, "\n") {
+		return w.neighbours(ctx, c, "the collector cannot run from /tmp (programs may not run there) and the home directory is not known: reading the neighbour tables only")
+	}
+	path, err = w.upload(c, strings.TrimRight(home, "/")+"/.nf-agent.", "the home directory", data)
+	if err != nil {
+		return w.neighbours(ctx, c, "the collector cannot run from /tmp (programs may not run there) and could not be copied to the home directory: reading the neighbour tables only")
+	}
+	if err := w.runAgent(ctx, c, path, sudo); !errors.Is(err, errNoExec) {
+		return err
+	}
+	logx.Warnf("SSH target %q: the collector could not be run from /tmp nor from the home directory (are both mounted noexec?); reading the neighbour tables only", w.name)
+	return w.neighbours(ctx, c, "the collector cannot run from /tmp nor from the home directory (programs may not run there): reading the neighbour tables only")
+}
+
+// upload copies nf-agent to prefix followed by 16 random hex digits and
+// returns that path. where names the directory in the log.
+func (w *worker) upload(c *ssh.Client, prefix, where string, data []byte) (string, error) {
+	tm := w.m.timing
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	path := prefix + hex.EncodeToString(rnd[:])
+	if err := sshconn.Upload(c, path, 0o700, data, tm.upload); err != nil {
+		logx.Warnf("SSH target %q: copying the collector (%d bytes) to %s failed%s", w.name, len(data), where, howFailed(err))
+		_, _ = sshconn.Output(c, "rm -f "+sshconn.Quote(path), tm.command)
+		return "", err
+	}
+	return path, nil
+}
+
+// noExec reports whether nf-agent, started from path, ended without having
+// run at all because the file could not be run: it said nothing on its
+// standard output (nf-agent says hello first thing), and either it ended
+// with status 126, which a POSIX shell returns for a file it found but
+// could not run ("sh: <path>: Permission denied" on a noexec mount), or
+// its standard error names the file, as sudo does when it cannot run it
+// ("sudo: unable to execute <path>: Permission denied", status 1). sudo
+// words that in the language of the server, but the file is always named;
+// nf-agent itself never writes its own path to its standard error.
+func noExec(said bool, status int, stderr, path string) bool {
+	return !said && (status == 126 || strings.Contains(stderr, path))
+}
+
+// runAgent runs the nf-agent at path and hands on what it reports until it
+// ends. It returns errNoExec, with the file removed, when nf-agent could not
+// be run from there.
+func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo bool) error {
+	m, tm := w.m, w.m.timing
 	cmd := sshconn.Quote(path)
-	if !root {
-		if _, err := sshconn.Output(c, "sudo -n true", tm.command); err == nil {
-			cmd = "sudo -n " + cmd
-		}
+	if sudo {
+		cmd = "sudo -n " + cmd
 	}
 	p, err := sshconn.Start(c, cmd)
 	if err != nil {
@@ -423,7 +493,8 @@ func (w *worker) agent(ctx context.Context, c *ssh.Client, data []byte, root boo
 		return errors.New("could not start the collector")
 	}
 	defer p.Close()
-	go w.drainStderr(p.Stderr)
+	stderr := make(chan string, 1)
+	go func() { stderr <- w.drainStderr(p.Stderr) }()
 
 	done := make(chan struct{})
 	defer close(done)
@@ -444,12 +515,53 @@ func (w *worker) agent(ctx context.Context, c *ssh.Client, data []byte, root boo
 		}
 	}()
 
+	// The status says collecting once nf-agent is heard from, not when it
+	// is started: one that cannot run is never heard from.
+	said := false
+	// end tells how nf-agent ended, once its output has.
+	end := func() error {
+		err := p.Wait()
+		status := -1
+		var exit *ssh.ExitError
+		if errors.As(err, &exit) {
+			status = exit.ExitStatus()
+		}
+		if !said {
+			// A file that never ran is still there.
+			_, _ = sshconn.Output(c, "rm -f "+sshconn.Quote(path), tm.command)
+			var text string
+			select {
+			case text = <-stderr:
+			case <-time.After(tm.command):
+			}
+			if noExec(said, status, text, path) {
+				return errNoExec
+			}
+		}
+		if status >= 0 {
+			return fmt.Errorf("the collector ended with status %d", status)
+		}
+		return errors.New("the collector ended")
+	}
+
 	sent := w.lines
 	if err := agentproto.Write(p.Stdin, w.config()); err != nil {
-		return errors.New("could not send the settings to the collector")
+		// One that could not be run may have ended before the settings
+		// were written; how it ended tells why.
+		t := time.NewTimer(tm.command)
+		defer t.Stop()
+		for {
+			select {
+			case _, ok := <-events:
+				if !ok {
+					return end()
+				}
+				said = true
+			case <-t.C:
+				return errors.New("could not send the settings to the collector")
+			}
+		}
 	}
-	m.setState(w, StateCollecting, "")
-	w.collecting = true
 
 	var batch []models.SSHObservation
 	flush := func() {
@@ -480,12 +592,12 @@ func (w *worker) agent(ctx context.Context, c *ssh.Client, data []byte, root boo
 		case ev, ok := <-events:
 			if !ok {
 				flush()
-				err := p.Wait()
-				var exit *ssh.ExitError
-				if errors.As(err, &exit) {
-					return fmt.Errorf("the collector ended with status %d", exit.ExitStatus())
-				}
-				return errors.New("the collector ended")
+				return end()
+			}
+			if !said {
+				said = true
+				m.setState(w, StateCollecting, "")
+				w.collecting = true
 			}
 			if ev.Type != agentproto.TypeHost {
 				m.observe(w, nil)
@@ -543,12 +655,16 @@ func (w *worker) config() agentproto.Config {
 }
 
 // drainStderr reads what nf-agent writes to its standard error, which must
-// be read for it to go on. What it says is not logged, only how much.
-func (w *worker) drainStderr(r io.Reader) {
+// be read for it to go on, and returns the start of it once it ends. What it
+// says is not logged, only how much.
+func (w *worker) drainStderr(r io.Reader) string {
+	head := make([]byte, 1024)
+	k, _ := io.ReadFull(r, head)
 	n, _ := io.Copy(io.Discard, r)
-	if n > 0 {
+	if n += int64(k); n > 0 {
 		logx.Debugf("SSH target %q: the collector wrote %d bytes to its standard error", w.name, n)
 	}
+	return string(head[:k])
 }
 
 // neighbours reads the neighbour tables of a Linux target with plain

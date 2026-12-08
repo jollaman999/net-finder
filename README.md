@@ -243,6 +243,7 @@ The scan from this machine learns MACs only on its own links: ARP does not cross
 **Linux targets.** Net Finder copies nf-agent, its own static collector, to `/tmp/nf-agent.<16 random hex digits>` (mode 0700, through `cat`, so neither scp nor sftp is needed) and runs it for as long as the connection holds. It is built for amd64, arm64 and armv7, which `uname -m` reports as `x86_64`, `aarch64` or `arm64`, and `armv7...` or `armv8l`.
 
 - The collector removes its own file as soon as it starts and ends when the SSH connection closes, so it leaves nothing in `/tmp`. A copy cut off before it ran (the connection dropped during the upload) is removed at the next connection: a file of that name the account owns that has not changed for 10 minutes.
+- If `/tmp` does not allow running programs (mounted `noexec`), the collector is copied to the account's home directory as a hidden file, `~/.nf-agent.<16 random hex digits>`, and run from there, with the same clean-up. If the home directory does not allow it either, only the neighbour tables are read and the target's status says why.
 - It runs as root when the account is root or may run `sudo -n` without a password, and as the account otherwise.
 - As root it:
   - reads the ARP and IPv6 neighbour tables every 30 seconds;
