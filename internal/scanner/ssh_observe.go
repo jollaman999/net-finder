@@ -1,0 +1,848 @@
+package scanner
+
+import (
+	"maps"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"net-finder/internal/models"
+	"net-finder/internal/netutil"
+)
+
+// sshAge is how long a host stays credited to an SSH target that has stopped
+// reporting it. The collector on a target reports a host it still sees again
+// every 10 minutes.
+const sshAge = 30 * time.Minute
+
+// sshTogether is how recently two MACs must both have been seen for one
+// address to open a conflict, as two answers to one ARP scan do. A MAC seen
+// only before that is an address that moved to another device, not a
+// conflict.
+const sshTogether = 2 * time.Minute
+
+// sshAgeEvery is the least time ObserveSSH leaves between two aging passes;
+// the re-check loop runs one every reverifyInterval as well.
+const sshAgeEvery = time.Minute
+
+// maxSSHHostsPerTarget bounds the addresses kept for one target. Its
+// collector hears ARP from any sender on its links, so a burst of forged
+// senders would otherwise list hosts without end.
+const maxSSHHostsPerTarget = 65536
+
+// sshMAC is one MAC a target saw for an address.
+type sshMAC struct {
+	at     time.Time
+	vendor string
+}
+
+// sshSighting is what one target saw of one address.
+type sshSighting struct {
+	at   time.Time
+	macs map[string]sshMAC // lower-case MAC -> when last seen
+	// name is the last name heard for the address, from the device with
+	// nameMAC (empty when the sighting had no MAC).
+	name    string
+	nameMAC string
+}
+
+// sshState is what the SSH targets see. All but the name lookup fields are
+// guarded by state.Mu.
+type sshState struct {
+	seen map[string]map[string]*sshSighting // target -> IP -> sighting
+	// only holds the IPs listed only because an SSH target sees them: this
+	// machine's own scan has not found them since they were listed.
+	only map[string]bool
+	// macs holds the MAC an SSH sighting wrote into a host's entry, for as
+	// long as the scan has not found the host with that MAC itself.
+	macs map[string]string
+	// opened holds the IPs whose conflict SSH sightings opened.
+	opened map[string]bool
+	// scanAt holds when the scan last had an answer from each MAC of an
+	// address (IP -> MAC -> time), to weigh against what the targets see.
+	scanAt map[string]map[string]time.Time
+	agedAt time.Time
+	now    func() time.Time // replaced in tests
+
+	// One name lookup runs at a time for the hosts SSH sightings add; a
+	// request while it runs makes it go round once more.
+	resolveMu sync.Mutex
+	resolving bool
+	again     bool
+}
+
+func (st *sshState) init() {
+	if st.seen == nil {
+		st.seen = make(map[string]map[string]*sshSighting)
+		st.only = make(map[string]bool)
+		st.macs = make(map[string]string)
+		st.opened = make(map[string]bool)
+		st.scanAt = make(map[string]map[string]time.Time)
+	}
+}
+
+// sshChanges is what an SSH update did that is acted on once state.Mu is
+// released.
+type sshChanges struct {
+	gen      uint64
+	added    []models.HostEntry
+	adopted  []models.HostEntry
+	opened   map[string]bool
+	resolved []models.ConflictResolvedEntry
+}
+
+// sshObs is an observation checked and put in canonical form.
+type sshObs struct {
+	ip      string
+	version int
+	mac     string
+	name    string
+	subnet  string
+}
+
+// sshAddr parses an observed address. It takes the addresses a host can be
+// reached at: no link-local, loopback, multicast or broadcast one. An IPv6
+// link-local address names nothing without the link it is on.
+func sshAddr(s string) (net.IP, int, bool) {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return nil, 0, false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4, 4, netutil.SweepableIPv4(v4)
+	}
+	return ip, 6, ip.IsGlobalUnicast()
+}
+
+// sshHWAddr returns mac in canonical form, or "" for one that names no
+// device: empty, malformed, all zeros (an incomplete neighbour entry) or
+// multicast.
+func sshHWAddr(mac string) string {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil || len(hw) != 6 || hw[0]&1 != 0 || slices.Equal(hw, make(net.HardwareAddr, 6)) {
+		return ""
+	}
+	return hw.String()
+}
+
+// ObserveSSH takes the hosts the SSH target named target sees now. A host
+// not listed yet is listed, as the scan lists a host it finds; a listed one
+// gets target among its sources, and its MAC, vendor and name when it has
+// none. MACs that differ for one address go through the conflict and bond
+// rules the ARP scan's do.
+func (s *Scanner) ObserveSSH(target string, obs []models.SSHObservation) {
+	if target == "" || len(obs) == 0 {
+		return
+	}
+	list := make([]sshObs, 0, len(obs))
+	var macs []string
+	for _, o := range obs {
+		ip, v, ok := sshAddr(o.IP)
+		if !ok {
+			continue
+		}
+		mac := sshHWAddr(o.MAC)
+		if mac != "" {
+			macs = append(macs, mac)
+		}
+		list = append(list, sshObs{ip: ip.String(), version: v, mac: mac, name: strings.TrimSpace(o.Name), subnet: s.findSubnet(ip)})
+	}
+	if len(list) == 0 {
+		return
+	}
+	// Vendors may be looked up online: not under state.Mu.
+	vendors := s.vendorsFor(macs)
+
+	s.state.Mu.Lock()
+	ch := s.observeSSHLocked(target, list, vendors)
+	s.state.Mu.Unlock()
+	s.sshAfter(ch)
+}
+
+func (s *Scanner) observeSSHLocked(target string, list []sshObs, vendors map[string]string) sshChanges {
+	st := &s.ssh
+	st.init()
+	now := s.sshClock()
+	seen := st.seen[target]
+	if seen == nil {
+		seen = make(map[string]*sshSighting)
+		st.seen[target] = seen
+	}
+	index := make(map[string]int, len(s.state.Hosts))
+	for i, h := range s.state.Hosts {
+		index[h.IP] = i
+	}
+	// A name the lookup or a certificate gave wins over a heard one (lock
+	// order state.Mu, then hostnameMu, as resolveHostnames takes them).
+	named := make(map[string]bool)
+	s.hostnameMu.RLock()
+	for _, o := range list {
+		_, looked := s.hostnameMap[o.ip]
+		named[o.ip] = looked || s.certNames[o.ip] != ""
+	}
+	s.hostnameMu.RUnlock()
+
+	touched := make(map[string]bool)
+	var fresh []models.HostEntry
+	freshAt := make(map[string]int)
+	for _, o := range list {
+		sg := seen[o.ip]
+		if sg == nil {
+			if len(seen) >= maxSSHHostsPerTarget {
+				continue
+			}
+			sg = &sshSighting{macs: make(map[string]sshMAC)}
+			seen[o.ip] = sg
+		}
+		sg.at = now
+		if o.mac != "" {
+			sg.macs[o.mac] = sshMAC{at: now, vendor: vendors[o.mac]}
+		}
+		if o.name != "" {
+			sg.name, sg.nameMAC = o.name, o.mac
+		}
+		touched[o.ip] = true
+
+		var h *models.HostEntry
+		if i, ok := index[o.ip]; ok {
+			h = &s.state.Hosts[i]
+			h.Sources = withSource(h.Sources, target)
+		} else if j, ok := freshAt[o.ip]; ok {
+			h = &fresh[j]
+		} else {
+			freshAt[o.ip] = len(fresh)
+			fresh = append(fresh, models.HostEntry{
+				IP:        o.ip,
+				Subnet:    o.subnet,
+				IPVersion: o.version,
+				Sources:   []string{target},
+			})
+			h = &fresh[len(fresh)-1]
+		}
+		if h.MAC == "" && o.mac != "" {
+			// A host behind a router, found with no MAC, gets one, and
+			// with it the MAC rules of the exclusion list.
+			h.MAC, h.Vendor = o.mac, vendors[o.mac]
+			st.macs[o.ip] = o.mac
+			if _, isNew := freshAt[o.ip]; !isNew {
+				noteMAC(o.ip, o.mac)
+			}
+		}
+		if o.name != "" && h.Hostname == "" && !named[o.ip] && (o.mac == "" || strings.EqualFold(o.mac, h.MAC)) {
+			h.Hostname = o.name
+		}
+	}
+
+	ch := sshChanges{gen: s.dataGen}
+	ch.added = s.addHostsLocked(fresh)
+	for _, h := range ch.added {
+		st.only[h.IP] = true
+	}
+	if now.Sub(st.agedAt) >= sshAgeEvery {
+		for ip := range s.sshAgeLocked(now) {
+			touched[ip] = true
+		}
+	}
+	s.sshReconcileLocked(touched, now, &ch)
+	return ch
+}
+
+// ForgetSSH takes target out of every host's sources, as when it is removed
+// or turned off. A host no other target sees and the scan has not found
+// leaves the list.
+func (s *Scanner) ForgetSSH(target string) {
+	s.state.Mu.Lock()
+	st := &s.ssh
+	st.init()
+	delete(st.seen, target)
+	drops := make(map[string][]string)
+	for _, h := range s.state.Hosts {
+		if slices.Contains(h.Sources, target) {
+			drops[h.IP] = append(drops[h.IP], target)
+		}
+	}
+	touched := s.sshDropLocked(drops)
+	ch := sshChanges{gen: s.dataGen}
+	s.sshReconcileLocked(touched, s.sshClock(), &ch)
+	s.state.Mu.Unlock()
+	s.sshAfter(ch)
+}
+
+// ageSSH runs an aging pass: see sshAgeLocked.
+func (s *Scanner) ageSSH() {
+	s.state.Mu.Lock()
+	s.ssh.init()
+	now := s.sshClock()
+	ch := sshChanges{gen: s.dataGen}
+	s.sshReconcileLocked(s.sshAgeLocked(now), now, &ch)
+	s.state.Mu.Unlock()
+	s.sshAfter(ch)
+}
+
+// sshAgeLocked forgets what a target has not seen for sshAge: a MAC it no
+// longer sees for an address, and an address it no longer sees at all, which
+// takes the target out of the host's sources. It returns the addresses
+// whose sightings changed. The caller holds state.Mu.
+func (s *Scanner) sshAgeLocked(now time.Time) map[string]bool {
+	st := &s.ssh
+	st.agedAt = now
+	touched := make(map[string]bool)
+	drops := make(map[string][]string)
+	for target, m := range st.seen {
+		for ip, sg := range m {
+			for mac, x := range sg.macs {
+				if now.Sub(x.at) >= sshAge {
+					delete(sg.macs, mac)
+					touched[ip] = true
+				}
+			}
+			if now.Sub(sg.at) >= sshAge {
+				delete(m, ip)
+				drops[ip] = append(drops[ip], target)
+			}
+		}
+		if len(m) == 0 {
+			delete(st.seen, target)
+		}
+	}
+	for ip, m := range st.scanAt {
+		for mac, at := range m {
+			if now.Sub(at) >= sshAge {
+				delete(m, mac)
+			}
+		}
+		if len(m) == 0 {
+			delete(st.scanAt, ip)
+		}
+	}
+	for ip := range s.sshDropLocked(drops) {
+		touched[ip] = true
+	}
+	return touched
+}
+
+// sshDropLocked takes the targets in drops (IP -> targets) out of the hosts'
+// sources. A host left with none that the scan has not found itself leaves
+// the list. It returns the addresses it changed. The caller holds state.Mu.
+func (s *Scanner) sshDropLocked(drops map[string][]string) map[string]bool {
+	touched := make(map[string]bool, len(drops))
+	if len(drops) == 0 {
+		return touched
+	}
+	st := &s.ssh
+	var removed []string
+	kept := s.state.Hosts[:0:0]
+	for _, h := range s.state.Hosts {
+		if targets, ok := drops[h.IP]; ok {
+			touched[h.IP] = true
+			for _, t := range targets {
+				h.Sources = withoutSource(h.Sources, t)
+			}
+			// A host on the exclusion list stays as it was found.
+			if len(h.Sources) == 0 && st.only[h.IP] && !netutil.ExcludedHost(h.IP, h.MAC) {
+				removed = append(removed, h.IP)
+				continue
+			}
+		}
+		kept = append(kept, h)
+	}
+	s.state.Hosts = kept
+	for _, ip := range removed {
+		delete(st.only, ip)
+		delete(st.macs, ip)
+	}
+	s.forgetHosts(removed)
+	return touched
+}
+
+// sshReconcileLocked brings the hosts and conflicts at ips (and at the
+// conflicts SSH sightings opened) in line with the MACs the targets and the
+// scan itself have seen there:
+//   - MACs of more than one device (GroupMACsByDevice) seen within
+//     sshTogether of now open an IPv4 conflict, classified by
+//     classifyConflicts; IPv6 opens none, as for the NDP scan;
+//   - one device's MACs seen within sshTogether mark the host a bond, as
+//     the ARP scan does;
+//   - a conflict they opened is resolved once the MACs seen within sshAge
+//     are one device's, and dropped silently once there are none;
+//   - a MAC an SSH sighting wrote into a host gives way to the one MAC every
+//     target that still sees the address saw last, as adoptReprobedMACs does
+//     for a re-probe.
+//
+// The caller holds state.Mu.
+func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *sshChanges) {
+	st := &s.ssh
+	check := make(map[string]bool, len(ips)+len(st.opened))
+	for ip := range ips {
+		check[ip] = true
+	}
+	for ip := range st.opened {
+		check[ip] = true
+	}
+	if len(check) == 0 {
+		return
+	}
+	index := make(map[string]int, len(s.state.Hosts))
+	for i, h := range s.state.Hosts {
+		index[h.IP] = i
+	}
+	conflictAt := func(ip string) int {
+		return slices.IndexFunc(s.state.Conflicts, func(c models.ConflictEntry) bool { return c.IP == ip })
+	}
+	var resolvedRaw []models.ConflictResolvedEntry
+	for _, ip := range sortedKeys(check) {
+		var h *models.HostEntry
+		if i, ok := index[ip]; ok {
+			h = &s.state.Hosts[i]
+		}
+		recent, recentVendors := s.seenMACsLocked(ip, h, now, sshTogether)
+		devices := macDevices(recent)
+		switch {
+		case devices > 1:
+			if net.ParseIP(ip).To4() != nil && conflictAt(ip) < 0 {
+				c := models.ConflictEntry{IP: ip, MACs: recent, Vendors: recentVendors}
+				if h != nil {
+					c.Hostname, c.Subnet = h.Hostname, h.Subnet
+				}
+				s.state.Conflicts = append(s.state.Conflicts, c)
+				st.opened[ip] = true
+				if ch.opened == nil {
+					ch.opened = make(map[string]bool)
+				}
+				ch.opened[ip] = true
+			}
+		default:
+			if len(recent) > 1 && h != nil {
+				s.sshBondLocked(h, recent, recentVendors)
+			}
+			if e, ok := s.sshResolveLocked(ip, h, now); ok {
+				resolvedRaw = append(resolvedRaw, e)
+			}
+		}
+
+		if h != nil && devices <= 1 && conflictAt(ip) < 0 && h.MAC != "" && strings.EqualFold(h.MAC, st.macs[ip]) {
+			if m, v, ok := s.sshLatestLocked(ip, now); ok && !strings.EqualFold(h.MAC, m) &&
+				!slices.ContainsFunc(h.BondMACs, func(b string) bool { return strings.EqualFold(b, m) }) {
+				s.sshAdoptLocked(h, m, v)
+				ch.adopted = append(ch.adopted, *h)
+			}
+		}
+	}
+	if len(ch.opened) > 0 {
+		classifyConflicts(s.state.Conflicts, s.state.Hosts)
+	}
+	if len(ch.adopted) > 0 {
+		ips := make([]string, len(ch.adopted))
+		for i, h := range ch.adopted {
+			ips[i] = h.IP
+		}
+		s.forgetHosts(ips)
+		s.queueNoteScan(ch.adopted)
+	}
+	pruneMailed(s.emailedResolvedKeys, now)
+	for _, e := range resolvedRaw {
+		if mailDue(s.emailedResolvedKeys, resolvedMailKey(e), now) {
+			ch.resolved = append(ch.resolved, e)
+		}
+	}
+}
+
+// sshResolveLocked ends the conflict SSH sightings opened at ip once the
+// MACs seen there within sshAge are one device's. It returns the resolved
+// entry to mail, or false when it ended none or no MAC is seen any more. h
+// is the host at ip, or nil. The caller holds state.Mu.
+func (s *Scanner) sshResolveLocked(ip string, h *models.HostEntry, now time.Time) (models.ConflictResolvedEntry, bool) {
+	st := &s.ssh
+	if !st.opened[ip] {
+		return models.ConflictResolvedEntry{}, false
+	}
+	held, heldVendors := s.seenMACsLocked(ip, h, now, sshAge)
+	if macDevices(held) > 1 {
+		return models.ConflictResolvedEntry{}, false
+	}
+	delete(st.opened, ip)
+	k := slices.IndexFunc(s.state.Conflicts, func(c models.ConflictEntry) bool { return c.IP == ip })
+	if k < 0 {
+		return models.ConflictResolvedEntry{}, false
+	}
+	c := s.state.Conflicts[k]
+	s.state.Conflicts = slices.Delete(slices.Clone(s.state.Conflicts), k, k+1)
+	if len(held) == 0 {
+		return models.ConflictResolvedEntry{}, false
+	}
+	e := models.ConflictResolvedEntry{
+		IP:            c.IP,
+		Hostname:      c.Hostname,
+		PrevMACs:      c.MACs,
+		PrevVendors:   c.Vendors,
+		CurrentMAC:    held[0],
+		CurrentVendor: heldVendors[0],
+		RemovedNewIPs: make(map[string]string),
+		Subnet:        c.Subnet,
+	}
+	for _, m := range c.MACs {
+		if strings.EqualFold(m, e.CurrentMAC) {
+			continue
+		}
+		for _, o := range s.state.Hosts {
+			if strings.EqualFold(o.MAC, m) && o.IP != c.IP {
+				e.RemovedNewIPs[m] = o.IP
+				break
+			}
+		}
+	}
+	return e, true
+}
+
+// keepSSHConflictsLocked puts back the conflicts of prev that SSH sightings
+// opened and the conflict list no longer holds: the ARP scan rebuilds the
+// list from its own answers, and a conflict it dropped would be opened, and
+// mailed, again at the next sighting. The caller holds state.Mu.
+func (s *Scanner) keepSSHConflictsLocked(prev []models.ConflictEntry) {
+	carried := false
+	for _, c := range prev {
+		if s.ssh.opened[c.IP] && !slices.ContainsFunc(s.state.Conflicts, func(x models.ConflictEntry) bool { return x.IP == c.IP }) {
+			s.state.Conflicts = append(s.state.Conflicts, c)
+			carried = true
+		}
+	}
+	if carried {
+		classifyConflicts(s.state.Conflicts, s.state.Hosts)
+	}
+}
+
+// sshAdoptLocked gives h the MAC mac in place of the one an SSH sighting
+// wrote in before. The name and services were the old device's.
+func (s *Scanner) sshAdoptLocked(h *models.HostEntry, mac, vendor string) {
+	h.MAC = mac
+	h.Vendor = vendor
+	if h.Vendor == "" {
+		h.Vendor = "Unknown"
+	}
+	h.IsBond, h.BondMACs, h.BondVendors = false, nil, nil
+	h.Hostname, h.Note = "", ""
+	s.ssh.macs[h.IP] = mac
+	noteMAC(h.IP, mac)
+}
+
+// seenMACsLocked returns the MACs the targets saw for ip, and those the scan
+// had an answer from, within within of now, with their vendors. The host's
+// own MAC comes first, as the ARP scan lists a conflict; the rest are sorted.
+// h is the host at ip, or nil. The caller holds state.Mu.
+func (s *Scanner) seenMACsLocked(ip string, h *models.HostEntry, now time.Time, within time.Duration) (macs, vendors []string) {
+	vendorOf := make(map[string]string)
+	for _, m := range s.ssh.seen {
+		if sg := m[ip]; sg != nil {
+			for mac, x := range sg.macs {
+				if now.Sub(x.at) < within {
+					vendorOf[mac] = x.vendor
+				}
+			}
+		}
+	}
+	for mac, at := range s.ssh.scanAt[ip] {
+		if now.Sub(at) < within {
+			if _, ok := vendorOf[mac]; !ok {
+				vendorOf[mac] = ""
+			}
+		}
+	}
+	if h != nil {
+		if mac := strings.ToLower(h.MAC); vendorOf[mac] == "" {
+			if _, ok := vendorOf[mac]; ok {
+				vendorOf[mac] = h.Vendor
+			}
+		}
+		for k, b := range h.BondMACs {
+			if b = strings.ToLower(b); k < len(h.BondVendors) && vendorOf[b] == "" {
+				if _, ok := vendorOf[b]; ok {
+					vendorOf[b] = h.BondVendors[k]
+				}
+			}
+		}
+	}
+	macs = sortedKeys(vendorOf)
+	if h != nil {
+		if k := slices.Index(macs, strings.ToLower(h.MAC)); k > 0 {
+			macs = append(append([]string{macs[k]}, macs[:k]...), macs[k+1:]...)
+		}
+	}
+	vendors = make([]string, len(macs))
+	for k, m := range macs {
+		vendors[k] = vendorOf[m]
+	}
+	return macs, vendors
+}
+
+// sshLatestLocked returns the MAC each target that has seen ip within
+// sshAge saw it with last, when that is one MAC for all of them. The caller
+// holds state.Mu.
+func (s *Scanner) sshLatestLocked(ip string, now time.Time) (mac, vendor string, ok bool) {
+	for _, m := range s.ssh.seen {
+		sg := m[ip]
+		if sg == nil || now.Sub(sg.at) >= sshAge {
+			continue
+		}
+		var last string
+		var lastAt time.Time
+		for mm, x := range sg.macs {
+			if x.at.After(lastAt) || (x.at.Equal(lastAt) && mm < last) {
+				last, lastAt, vendor = mm, x.at, x.vendor
+			}
+		}
+		if last == "" {
+			continue
+		}
+		if mac != "" && mac != last {
+			return "", "", false
+		}
+		mac = last
+	}
+	return mac, vendor, mac != ""
+}
+
+// scanSawLocked records that the scan itself found the host h: it stays
+// when no SSH target sees it any more, its MACs answered now, and a MAC the
+// scan found the same as an SSH sighting's is the scan's own. The caller
+// holds state.Mu.
+func (s *Scanner) scanSawLocked(h models.HostEntry) {
+	delete(s.ssh.only, h.IP)
+	if h.MAC != "" && strings.EqualFold(s.ssh.macs[h.IP], h.MAC) {
+		delete(s.ssh.macs, h.IP)
+	}
+	s.scanAnsweredLocked(h.IP, append([]string{h.MAC}, h.BondMACs...))
+}
+
+// scanAnsweredSetLocked records the answers of a re-check (IP -> MACs).
+// The caller holds state.Mu.
+func (s *Scanner) scanAnsweredSetLocked(current map[string]map[string]bool) {
+	for ip, set := range current {
+		s.scanAnsweredLocked(ip, slices.Collect(maps.Keys(set)))
+	}
+}
+
+// scanAnsweredLocked records that the scan had an answer from each of macs
+// for ip now. The caller holds state.Mu.
+func (s *Scanner) scanAnsweredLocked(ip string, macs []string) {
+	st := &s.ssh
+	st.init()
+	now := s.sshClock()
+	for _, m := range macs {
+		if m = sshHWAddr(m); m == "" {
+			continue
+		}
+		if st.scanAt[ip] == nil {
+			st.scanAt[ip] = make(map[string]time.Time)
+		}
+		st.scanAt[ip][m] = now
+	}
+}
+
+func macDevices(macs []string) int {
+	var hws []net.HardwareAddr
+	for _, m := range macs {
+		if hw, err := net.ParseMAC(m); err == nil {
+			hws = append(hws, hw)
+		}
+	}
+	return len(netutil.GroupMACsByDevice(hws))
+}
+
+// sshAfter does what an SSH update leaves for after state.Mu: the name
+// lookup and the mails, as the scan does for the hosts and conflicts it
+// adds.
+func (s *Scanner) sshAfter(ch sshChanges) {
+	if len(ch.added) > 0 || len(ch.adopted) > 0 {
+		s.resolveSSHNames()
+	}
+	if len(ch.added) > 0 && s.alertMgr != nil {
+		go s.alertMgr.SendHostAlerts(ch.added)
+	}
+	if len(ch.opened) > 0 {
+		s.reclassifyAndAlert(ch.gen, ch.opened)
+	}
+	if len(ch.resolved) > 0 && s.alertMgr != nil {
+		go s.alertMgr.SendConflictResolvedAlerts(ch.resolved)
+	}
+}
+
+// resolveSSHNames looks up the names of the hosts SSH sightings added, in
+// the background: the lookups can take minutes on many silent hosts, and the
+// collector that reports them must not wait for that.
+func (s *Scanner) resolveSSHNames() {
+	st := &s.ssh
+	st.resolveMu.Lock()
+	if st.resolving {
+		st.again = true
+		st.resolveMu.Unlock()
+		return
+	}
+	st.resolving = true
+	st.resolveMu.Unlock()
+	go func() {
+		for {
+			s.resolveHostnames()
+			st.resolveMu.Lock()
+			if !st.again {
+				st.resolving = false
+				st.resolveMu.Unlock()
+				return
+			}
+			st.again = false
+			st.resolveMu.Unlock()
+		}
+	}()
+}
+
+// sshNameLocked returns a name one of h's sources heard for its address
+// from the device listed there. The caller holds state.Mu.
+func (s *Scanner) sshNameLocked(h models.HostEntry) string {
+	for _, t := range h.Sources {
+		sg := s.ssh.seen[t][h.IP]
+		if sg != nil && sg.name != "" && (sg.nameMAC == "" || h.MAC == "" || strings.EqualFold(sg.nameMAC, h.MAC)) {
+			return sg.name
+		}
+	}
+	return ""
+}
+
+// carrySourcesLocked gives the entries of a scan's rebuilt list the sources
+// the hosts at their addresses had, and records that the scan found them.
+// The caller holds state.Mu.
+func (s *Scanner) carrySourcesLocked(entries []models.HostEntry) {
+	sources := make(map[string][]string)
+	for _, h := range s.state.Hosts {
+		if len(h.Sources) > 0 {
+			sources[h.IP] = h.Sources
+		}
+	}
+	for i := range entries {
+		s.scanSawLocked(entries[i])
+		if src, ok := sources[entries[i].IP]; ok {
+			entries[i].Sources = src
+		}
+	}
+}
+
+// keptSSHLocked adds to kept, the hosts a new scan keeps from list, those
+// an SSH target sees: the collectors go on reporting them, and the new scan
+// has not found any of them yet, so they leave once no target sees them. A
+// host kept for the exclusion list stays as it was found. It returns the
+// list sorted. The caller holds state.Mu.
+func (s *Scanner) keptSSHLocked(list, kept []models.HostEntry) []models.HostEntry {
+	st := &s.ssh
+	st.init()
+	in := make(map[string]bool, len(kept))
+	for _, h := range kept {
+		in[h.IP] = true
+	}
+	only := make(map[string]bool)
+	seen := make(map[string]bool)
+	for _, h := range list {
+		if len(h.Sources) == 0 {
+			continue
+		}
+		seen[h.IP] = true
+		if !in[h.IP] {
+			only[h.IP] = true
+			kept = append(kept, h)
+		}
+	}
+	st.only = only
+	for ip := range st.macs {
+		if !seen[ip] {
+			delete(st.macs, ip)
+		}
+	}
+	// The new scan starts with no conflicts.
+	st.opened = make(map[string]bool)
+	sortHostsByIP(kept)
+	return kept
+}
+
+func (s *Scanner) sshClock() time.Time {
+	if s.ssh.now != nil {
+		return s.ssh.now()
+	}
+	return time.Now()
+}
+
+func noteMAC(ip, mac string) {
+	if hw, err := net.ParseMAC(mac); err == nil {
+		netutil.NoteMAC(net.ParseIP(ip), hw)
+	}
+}
+
+// withSource returns sources with target added, sorted. It never writes
+// into sources: GetHosts hands out copies that share it.
+func withSource(sources []string, target string) []string {
+	i, found := slices.BinarySearch(sources, target)
+	if found {
+		return sources
+	}
+	out := make([]string, 0, len(sources)+1)
+	out = append(out, sources[:i]...)
+	out = append(out, target)
+	return append(out, sources[i:]...)
+}
+
+// withoutSource returns sources without target, never writing into it.
+func withoutSource(sources []string, target string) []string {
+	i := slices.Index(sources, target)
+	if i < 0 {
+		return sources
+	}
+	if len(sources) == 1 {
+		return nil
+	}
+	out := make([]string, 0, len(sources)-1)
+	out = append(out, sources[:i]...)
+	return append(out, sources[i+1:]...)
+}
+
+// sshBondLocked marks h a bond of macs, one device's MACs, keeping the bond
+// MACs it already has. It never writes into the slices it replaces: GetHosts
+// hands out copies that share them. The caller holds state.Mu.
+func (s *Scanner) sshBondLocked(h *models.HostEntry, macs, vendors []string) {
+	bond, bondVendors := slices.Clone(h.BondMACs), slices.Clone(h.BondVendors)
+	if len(bond) == 0 && h.MAC != "" {
+		bond, bondVendors = []string{strings.ToLower(h.MAC)}, []string{h.Vendor}
+	}
+	for len(bondVendors) < len(bond) {
+		bondVendors = append(bondVendors, "")
+	}
+	grew := false
+	for k, m := range macs {
+		if !slices.ContainsFunc(bond, func(b string) bool { return strings.EqualFold(b, m) }) {
+			bond = append(bond, m)
+			bondVendors = append(bondVendors, vendors[k])
+			grew = true
+		}
+	}
+	if grew || !h.IsBond {
+		h.IsBond, h.BondMACs, h.BondVendors = true, bond, bondVendors
+	}
+}
+
+func sameMACs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, m := range a {
+		if !slices.ContainsFunc(b, func(x string) bool { return strings.EqualFold(x, m) }) {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}

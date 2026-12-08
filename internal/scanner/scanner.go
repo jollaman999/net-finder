@@ -126,6 +126,9 @@ type Scanner struct {
 	// remote (non-attached) subnets are ARP-scanned from a stable per-subnet
 	// synthetic identity to recover real MACs.
 	subnetIDs *protocol.SubnetIdentityStore
+
+	// What the SSH targets see (ssh_observe.go), guarded by state.Mu.
+	ssh sshState
 }
 
 // bgScanBegin/bgScanEnd bracket a background scan task; bgScanning reports
@@ -650,7 +653,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 
 	subs := append(s.snapshotSubnets(), s.snapshotSubnetsV6()...)
 	s.state.Mu.Lock()
-	s.state.Hosts = keptExcluded(s.state.Hosts, subs)
+	s.state.Hosts = s.keptSSHLocked(s.state.Hosts, keptExcluded(s.state.Hosts, subs))
 	s.state.Conflicts = nil
 	s.state.DHCPServers = nil
 	s.state.DHCPv6Servers = nil
@@ -1007,16 +1010,20 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		s.arpResult = result
 		// Preserve hosts from other IP versions (e.g. IPv6 from NDP), and
 		// the hosts of routed subnets the L3 probe has listed meanwhile: it
-		// runs beside the ARP scan, and those have no MAC to scan for.
+		// runs beside the ARP scan, and those have no MAC to scan for. A
+		// host an SSH target sees stays too, and keeps its sources.
 		var keep []models.HostEntry
 		for _, h := range s.state.Hosts {
-			if _, scanned := result.Entries[h.IP]; h.IPVersion != 4 || (!scanned && (h.MAC == "" || netutil.ExcludedHost(h.IP, h.MAC))) {
+			if _, scanned := result.Entries[h.IP]; h.IPVersion != 4 || (!scanned && (h.MAC == "" || netutil.ExcludedHost(h.IP, h.MAC) || len(h.Sources) > 0)) {
 				keep = append(keep, h)
 			}
 		}
+		s.carrySourcesLocked(sorted)
 		s.state.Hosts = append(keep, sorted...)
 		sortHostsByIP(s.state.Hosts)
+		prev := s.state.Conflicts
 		s.state.Conflicts = conflicts
+		s.keepSSHConflictsLocked(prev)
 	}) {
 		return
 	}
@@ -1228,8 +1235,13 @@ func (s *Scanner) resolveHostnames() {
 	for i := range s.state.Hosts {
 		if hn, ok := s.hostnameMap[s.state.Hosts[i].IP]; ok {
 			s.state.Hosts[i].Hostname = hn
-		} else if s.state.Hosts[i].Hostname == "" {
-			s.state.Hosts[i].Hostname = s.certNames[s.state.Hosts[i].IP]
+		} else if cur := s.state.Hosts[i].Hostname; cur == "" || cur == s.sshNameLocked(s.state.Hosts[i]) {
+			// A certificate name, then a name an SSH target heard.
+			if cert := s.certNames[s.state.Hosts[i].IP]; cert != "" {
+				s.state.Hosts[i].Hostname = cert
+			} else if cur == "" {
+				s.state.Hosts[i].Hostname = s.sshNameLocked(s.state.Hosts[i])
+			}
 		}
 	}
 	for i := range s.state.Conflicts {
@@ -1531,7 +1543,7 @@ func (s *Scanner) setNoteLocked(ip, note, name string) {
 			if note != "" {
 				s.state.Hosts[i].Note = note
 			}
-			if name != "" && s.state.Hosts[i].Hostname == "" {
+			if cur := s.state.Hosts[i].Hostname; name != "" && (cur == "" || cur == s.sshNameLocked(s.state.Hosts[i])) {
 				s.state.Hosts[i].Hostname = name
 			}
 			break
@@ -2287,6 +2299,9 @@ func (s *Scanner) addHostsLocked(hosts []models.HostEntry) []models.HostEntry {
 		if hw, err := net.ParseMAC(h.MAC); err == nil {
 			netutil.NoteMAC(net.ParseIP(h.IP), hw) // passive sightings too
 		}
+		if len(h.Sources) == 0 {
+			s.scanSawLocked(h)
+		}
 		if existing[h.IP] {
 			continue
 		}
@@ -2669,6 +2684,7 @@ func (s *Scanner) reverifyLoop(gen uint64, bg <-chan struct{}) {
 			return
 		case <-t.C:
 			s.reverifyHostsAndConflicts(gen)
+			s.ageSSH()
 		}
 	}
 }
@@ -2700,7 +2716,8 @@ func (s *Scanner) missedLocked(version int, alive func(ip string) bool) map[stri
 		}
 		// The scanner never answers its own ARP or NDP; it is alive.
 		// Nothing is sent to an excluded host, so its silence says nothing.
-		if alive(h.IP) || s.isSelf(h.IP) || netutil.ExcludedHost(h.IP, h.MAC) {
+		// A host an SSH target sees leaves when the target stops seeing it.
+		if alive(h.IP) || s.isSelf(h.IP) || netutil.ExcludedHost(h.IP, h.MAC) || len(h.Sources) > 0 {
 			delete(s.hostMissCount, h.IP)
 			continue
 		}
@@ -2751,6 +2768,7 @@ func (s *Scanner) reverifyIPv6(gen uint64) {
 	if gen != s.dataGen {
 		return
 	}
+	s.scanAnsweredSetLocked(currentMACs)
 
 	rm := s.missedLocked(6, func(ip string) bool { return aliveV6[ip] })
 
@@ -2904,11 +2922,13 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 	if gen != s.dataGen {
 		return
 	}
+	s.scanAnsweredSetLocked(currentMACs)
 
 	// Update miss counts for IPv4 hosts and decide removals
 	removeHost := s.missedLocked(4, isLive)
 
-	// Resolve conflicts: keep if multiple MACs still respond, or if we got no response at all
+	// Resolve conflicts: keep if multiple MACs still respond, or if we got no
+	// response at all, or while an SSH target still sees the other MAC.
 	resolved, keptConflicts, resolvedEntries := s.resolveConflictsLocked(currentMACs, vendors)
 
 	// Apply host removals
@@ -2977,7 +2997,7 @@ func (s *Scanner) resolveConflictsLocked(currentMACs map[string]map[string]bool,
 	resolved = make(map[string]bool)
 	for _, c := range s.state.Conflicts {
 		set, probed := currentMACs[c.IP]
-		if !probed || len(set) >= 2 {
+		if !probed || len(set) >= 2 || s.ssh.opened[c.IP] {
 			keptConflicts = append(keptConflicts, c)
 			continue
 		}
@@ -3427,10 +3447,11 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 		// the excluded hosts found before: nothing is sent to them now.
 		var keep []models.HostEntry
 		for _, h := range s.state.Hosts {
-			if _, scanned := result.Entries[h.IP]; h.IPVersion != 6 || (!scanned && netutil.ExcludedHost(h.IP, h.MAC)) {
+			if _, scanned := result.Entries[h.IP]; h.IPVersion != 6 || (!scanned && (netutil.ExcludedHost(h.IP, h.MAC) || len(h.Sources) > 0)) {
 				keep = append(keep, h)
 			}
 		}
+		s.carrySourcesLocked(sorted)
 		s.state.Hosts = append(keep, sorted...)
 	})
 }
