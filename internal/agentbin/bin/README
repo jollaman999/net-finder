@@ -1,0 +1,4 @@
+`make agents` builds nf-agent into this folder as nf-agent-linux-amd64,
+nf-agent-linux-arm64 and nf-agent-linux-arm, and internal/agentbin embeds
+them into net-finder. The programs are not kept in git (.gitignore); this
+file is, so the folder exists and the embed works with none built.

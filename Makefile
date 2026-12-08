@@ -7,20 +7,35 @@ IMAGE     := jollaman999/net-finder
 VERSION   := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build clean install uninstall run dev deps fmt vet \
+.PHONY: all build agents clean install uninstall run dev deps fmt vet \
         update release docker-build docker-push docker-run docker-up docker-down
 
 all: build
 
-build:
+# AGENT_DIR is where agents puts nf-agent, the collector net-finder runs on
+# Linux SSH targets, for internal/agentbin to embed into net-finder. A
+# net-finder built without running agents first holds no collector.
+AGENT_DIR    := internal/agentbin/bin
+AGENT_ARCHES := amd64 arm64 arm
+
+build: agents
 	$(GO) build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/net-finder
 
+# agents builds nf-agent static for each of AGENT_ARCHES (arm is ARMv7).
+# The Dockerfile does the same.
+agents:
+	@for a in $(AGENT_ARCHES); do \
+		echo "GOOS=linux GOARCH=$$a go build -o $(AGENT_DIR)/nf-agent-linux-$$a ./cmd/nf-agent"; \
+		GOOS=linux GOARCH=$$a GOARM=7 $(GO) build $(GOFLAGS) -trimpath -ldflags '-s -w' -o $(AGENT_DIR)/nf-agent-linux-$$a ./cmd/nf-agent || exit 1; \
+	done
+
 clean:
-	rm -f $(BINARY) $(BINARY)-linux-* SHA256SUMS SHA256SUMS.sig
+	rm -f $(BINARY) $(BINARY)-linux-* SHA256SUMS SHA256SUMS.sig $(AGENT_DIR)/nf-agent-linux-*
 
 # RELEASE_PLATFORMS is what a release is built for. net-finder runs on Linux
 # only. Each entry becomes net-finder-<os>-<arch>, the name the update on the
-# Settings page downloads (internal/install, assetName).
+# Settings page downloads (internal/install, assetName). Each holds nf-agent
+# for all of AGENT_ARCHES, whatever its own platform.
 RELEASE_PLATFORMS := linux/amd64 linux/arm64
 
 # RELEASE_SIGNING_KEY is the private half of the release key, the PKCS#8 PEM
@@ -62,6 +77,7 @@ release: clean
 	fi; \
 	tag=$$tags; \
 	echo "signing the release as $$tag"; \
+	$(MAKE) --no-print-directory agents || exit 1; \
 	files=; \
 	for p in $(RELEASE_PLATFORMS); do \
 		os=$${p%%/*}; arch=$${p##*/}; \
