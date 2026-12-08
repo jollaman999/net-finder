@@ -1487,35 +1487,38 @@ tr.subnet-header:hover { background: var(--control-hover); }
         <button type="button" id="alertTabV4" class="btn-sm btn-primary" onclick="setAlertTab('v4')">IPv4</button>
         <button type="button" id="alertTabV6" class="btn-sm" onclick="setAlertTab('v6')">IPv6</button>
       </div>
-      <div class="form-group">
-        <label class="form-label" data-i18n="alert_subnets">Subnets to monitor</label>
-        <div class="subnet-select" id="alertSubnetListV4"></div>
-        <div class="subnet-select" id="alertSubnetListV6" style="display:none"></div>
-      </div>
-      <div class="form-group">
-        <label class="form-label" data-i18n="alert_events">Alert Events</label>
-        <div class="subnet-select" id="alertEventListV4"></div>
-        <div class="subnet-select" id="alertEventListV6" style="display:none"></div>
-      </div>
-      <div class="form-group"><label class="form-label required" data-i18n="alert_smtp_from">From (Sender)</label><input class="form-input" id="alertSmtpFrom" placeholder="alert@example.com" required></div>
-      <div class="form-group"><label class="form-label required" data-i18n="alert_smtp_to">Recipient</label><input class="form-input" id="alertSmtpTo" placeholder="admin@example.com" required></div>
-      <div class="form-group"><label class="form-label required" data-i18n="alert_smtp_host">SMTP Host</label><input class="form-input" id="alertSmtpHost" placeholder="smtp.example.com" required></div>
-      <div class="form-group"><label class="form-label" data-i18n="alert_smtp_port">SMTP Port</label><input class="form-input" id="alertSmtpPort" type="number" value="465"></div>
-      <div class="form-group">
-        <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="alertSmtpSSL" checked onchange="onSSLChange()"> <span data-i18n="alert_smtp_ssl">SSL/TLS</span></label>
-      </div>
-      <div class="form-group">
-        <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="alertSmtpAuth" checked onchange="onAuthChange()"> <span data-i18n="alert_smtp_auth">Authentication</span></label>
-      </div>
-      <div id="alertFieldsAuth">
-        <div class="form-group"><label class="form-label" data-i18n="alert_smtp_user">Username</label><input class="form-input" id="alertSmtpUser" placeholder="user@example.com"></div>
-        <div class="form-group"><label class="form-label" data-i18n="alert_smtp_pass">Password</label><input class="form-input" id="alertSmtpPass" type="password"></div>
-      </div>
-      <div class="settings-actions">
-        <button class="btn" id="btnAlertTest" onclick="testAlert()" data-i18n="btn_test">Test</button>
-        <button class="btn" id="btnAlertCancel" onclick="cancelEditAlert()" style="display:none" data-i18n="btn_cancel">Cancel</button>
-        <button class="btn btn-primary" id="btnAlertSave" onclick="saveAlert()" data-i18n="btn_save">Save</button>
-      </div>
+      <!-- A form, so that Enter in a box of the rule saves it the way it does on the other tabs. -->
+      <form id="alertForm" novalidate onsubmit="event.preventDefault(); saveAlert()">
+        <div class="form-group">
+          <label class="form-label" data-i18n="alert_subnets">Subnets to monitor</label>
+          <div class="subnet-select" id="alertSubnetListV4"></div>
+          <div class="subnet-select" id="alertSubnetListV6" style="display:none"></div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" data-i18n="alert_events">Alert Events</label>
+          <div class="subnet-select" id="alertEventListV4"></div>
+          <div class="subnet-select" id="alertEventListV6" style="display:none"></div>
+        </div>
+        <div class="form-group"><label class="form-label required" data-i18n="alert_smtp_from">From (Sender)</label><input class="form-input" id="alertSmtpFrom" placeholder="alert@example.com" required></div>
+        <div class="form-group"><label class="form-label required" data-i18n="alert_smtp_to">Recipient</label><input class="form-input" id="alertSmtpTo" placeholder="admin@example.com" required></div>
+        <div class="form-group"><label class="form-label required" data-i18n="alert_smtp_host">SMTP Host</label><input class="form-input" id="alertSmtpHost" placeholder="smtp.example.com" required></div>
+        <div class="form-group"><label class="form-label" data-i18n="alert_smtp_port">SMTP Port</label><input class="form-input" id="alertSmtpPort" type="number" value="465"></div>
+        <div class="form-group">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="alertSmtpSSL" checked onchange="onSSLChange()"> <span data-i18n="alert_smtp_ssl">SSL/TLS</span></label>
+        </div>
+        <div class="form-group">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="alertSmtpAuth" checked onchange="onAuthChange()"> <span data-i18n="alert_smtp_auth">Authentication</span></label>
+        </div>
+        <div id="alertFieldsAuth">
+          <div class="form-group"><label class="form-label" data-i18n="alert_smtp_user">Username</label><input class="form-input" id="alertSmtpUser" placeholder="user@example.com"></div>
+          <div class="form-group"><label class="form-label" data-i18n="alert_smtp_pass">Password</label><input class="form-input" id="alertSmtpPass" type="password"></div>
+        </div>
+        <div class="settings-actions">
+          <button class="btn" type="button" id="btnAlertTest" onclick="testAlert()" data-i18n="btn_test">Test</button>
+          <button class="btn" type="button" id="btnAlertCancel" onclick="cancelEditAlert()" style="display:none" data-i18n="btn_cancel">Cancel</button>
+          <button class="btn btn-primary" type="submit" id="btnAlertSave" data-i18n="btn_save">Save</button>
+        </div>
+      </form>
       <div id="alertMsg"></div>
       <div class="alert-list" id="alertList" style="margin-top:16px;padding:12px 0 0"></div>
     </div>
@@ -6537,8 +6540,13 @@ function showAlertMsg(ok, text) {
 }
 
 async function saveAlert() {
+  const btn = document.getElementById('btnAlertSave');
+  // A save already on its way is not sent again: a second Enter or click
+  // while it runs would otherwise add the same new rule twice.
+  if (btn.disabled) return;
   const cfg = getAlertFormData();
   if (!cfg) return;
+  btn.disabled = true;
   try {
     const method = editingAlertId ? 'PUT' : 'POST';
     if (editingAlertId) cfg.id = editingAlertId;
@@ -6560,6 +6568,8 @@ async function saveAlert() {
     loadAlertConfigs();
   } catch(e) {
     showAlertMsg(false, e.message);
+  } finally {
+    btn.disabled = false;
   }
 }
 
