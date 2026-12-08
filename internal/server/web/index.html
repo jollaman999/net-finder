@@ -789,6 +789,9 @@ tr.subnet-header:hover { background: var(--control-hover); }
   box-shadow: 0 1px 1px var(--glass-edge) inset, 0 24px 64px var(--glass-cast);
 }
 .auth-overlay .modal-header { border-bottom-color: var(--border-soft); }
+/* Until /api/session answers the overlay covers the page with no form on it,
+   so neither the empty dashboard nor a login form flashes before the other. */
+.auth-overlay.pending .modal { visibility: hidden; }
 .auth-overlay .btn-primary { margin-top: 4px; }
 .auth-hint { font-size: 12px; color: var(--text-muted); margin: 0 0 12px; line-height: 1.5; word-break: break-word; }
 .cmp-section { margin-bottom: 16px; }
@@ -1349,7 +1352,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
 </div>
 
 <!-- Login / first setup -->
-<div class="modal-overlay auth-overlay" id="authOverlay" style="display:none">
+<div class="modal-overlay auth-overlay pending" id="authOverlay">
   <div class="modal">
     <div class="modal-header">
       <h3 id="authTitle" data-i18n="auth_login_title">Log in</h3>
@@ -3840,6 +3843,7 @@ function showLogin(setupPending) {
   document.getElementById('authInitialHint').style.display = setupPending ? '' : 'none';
   document.getElementById('loginForm').style.display = '';
   document.getElementById('setupForm').style.display = 'none';
+  document.getElementById('authOverlay').classList.remove('pending');
   document.getElementById('authOverlay').style.display = '';
   document.getElementById('loginPass').value = '';
   document.getElementById(setupPending ? 'loginPass' : 'loginUser').focus();
@@ -3850,6 +3854,7 @@ function showSetup() {
   document.getElementById('authTitle').setAttribute('data-i18n', 'auth_setup_title');
   document.getElementById('loginForm').style.display = 'none';
   document.getElementById('setupForm').style.display = '';
+  document.getElementById('authOverlay').classList.remove('pending');
   document.getElementById('authOverlay').style.display = '';
   document.getElementById('setupUser').focus();
 }
@@ -3860,6 +3865,7 @@ function enterApp(sess) {
   currentRole = ['admin', 'operator', 'viewer'].includes(sess.role) ? sess.role : 'viewer';
   applyRole();
   document.getElementById('authOverlay').style.display = 'none';
+  document.getElementById('authOverlay').classList.remove('pending');
   document.getElementById('btnLogout').style.display = '';
   loggedIn = true;
   api('/api/version').then(r => r.json()).then(d => { document.getElementById('versionTag').textContent = d.version; }).catch(() => {});
