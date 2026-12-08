@@ -152,6 +152,15 @@ func marshalKey(key ssh.PublicKey) string {
 // Closing the client handed back closes every connection it was made
 // through, and a hop that drops ends every hop after it.
 func Dial(ctx context.Context, route []Hop, timeout time.Duration) (*ssh.Client, error) {
+	return DialWith(ctx, route, timeout, nil)
+}
+
+// DialWith is Dial with before called ahead of each hop: with the index of
+// the hop and the client of the hop before it, nil for the first. It is
+// where the caller looks at a hop through what will reach it, before
+// anything is sent to the hop. An error from before stops the dial: what was
+// opened is closed and the error is returned as it is. before may be nil.
+func DialWith(ctx context.Context, route []Hop, timeout time.Duration, before func(i int, through *ssh.Client) error) (*ssh.Client, error) {
 	if len(route) == 0 {
 		return nil, errors.New("ssh: the route has no hop")
 	}
@@ -159,6 +168,16 @@ func Dial(ctx context.Context, route []Hop, timeout time.Duration) (*ssh.Client,
 	var client *ssh.Client
 
 	for i, hop := range route {
+		if before != nil {
+			if err := before(i, client); err != nil {
+				if client != nil {
+					_ = client.Close()
+				}
+
+				return nil, err
+			}
+		}
+
 		next, err := dialHop(ctx, client, i, hop, timeout)
 		if err != nil {
 			if client != nil {
