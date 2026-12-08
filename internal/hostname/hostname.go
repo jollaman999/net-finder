@@ -80,8 +80,10 @@ func dialTarget(ip, port string) string {
 // 1. DNS PTR (reverse DNS)
 // 2. NetBIOS Name Service (UDP 137) - Windows/Samba hosts
 // 3. mDNS (UDP 5353) - Linux (Avahi) / macOS hosts
-// 4. TLS Certificate CN/SAN (TCP 443) - HTTPS servers, ESXi, etc.
-// 5. SMTP Banner (TCP 25) - mail servers
+// 4. NTLM over SMB (TCP 445) - Windows/Samba, also behind a router
+// 5. NTLM over RDP (TCP 3389) - Windows with Remote Desktop and NLA
+// 6. TLS Certificate CN/SAN (TCP 443) - HTTPS servers, ESXi, etc.
+// 7. SMTP Banner (TCP 25) - mail servers
 //
 // Network infrastructure (switches/routers/APs) is named from LLDP SysName /
 // CDP DeviceID collected passively by the scanner - see scanner.resolveHostnames
@@ -123,6 +125,12 @@ func ResolveHostnames(ips []string) []models.HostnameEntry {
 				}
 				if hostname == "" {
 					hostname = resolveMDNS(ip)
+				}
+				if hostname == "" {
+					hostname = smbName(ip, "445")
+				}
+				if hostname == "" {
+					hostname = rdpName(ip, "3389")
 				}
 				if hostname == "" {
 					hostname = resolveTLS(ip)
