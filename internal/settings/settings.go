@@ -22,6 +22,7 @@ import (
 	"net-finder/internal/db"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
+	"net-finder/internal/netutil"
 )
 
 // FileName is the settings file inside the config directory that older
@@ -39,6 +40,9 @@ type General struct {
 	ProbeRate    int    `json:"probeRate"`
 	PortscanRate int    `json:"portscanRate"`
 	SYNRate      int    `json:"synRate"`
+	// ScanExclude is the scan exclusion list, one rule a line (see
+	// netutil.ParseExcludeRules).
+	ScanExclude string `json:"scanExclude"`
 }
 
 // LogFile is where the log is also written and how that file rotates.
@@ -91,6 +95,7 @@ type GeneralPatch struct {
 	ProbeRate    *int    `json:"probeRate,omitempty"`
 	PortscanRate *int    `json:"portscanRate,omitempty"`
 	SYNRate      *int    `json:"synRate,omitempty"`
+	ScanExclude  *string `json:"scanExclude,omitempty"`
 }
 
 // LogFilePatch is a partial update of LogFile.
@@ -242,6 +247,10 @@ var fields = []field{
 		func(s *Settings) any { return s.SYNRate },
 		func(d, s *Settings) { d.SYNRate = s.SYNRate },
 		func(p *Patch, s *Settings) bool { return patchOne(p.SYNRate, &s.SYNRate) }},
+	{"scanExclude", "", AppliedNow,
+		func(s *Settings) any { return s.ScanExclude },
+		func(d, s *Settings) { d.ScanExclude = s.ScanExclude },
+		func(p *Patch, s *Settings) bool { return patchOne(p.ScanExclude, &s.ScanExclude) }},
 	{"log.level", "", AppliedNow,
 		func(s *Settings) any { return s.Log.Level },
 		func(d, s *Settings) { d.Log.Level = s.Log.Level },
@@ -331,6 +340,14 @@ type FieldError struct {
 
 func (e *FieldError) Error() string { return e.Field + ": " + e.Msg }
 
+// maxScanExcludeBytes bounds the scan exclusion list as stored.
+const maxScanExcludeBytes = 64 << 10
+
+// ScanExcludeRules parses the scan exclusion list of s.
+func ScanExcludeRules(s Settings) (*netutil.ExcludeRules, error) {
+	return netutil.ParseExcludeRules(strings.Split(s.ScanExclude, "\n"))
+}
+
 // Validate checks every value. ifaceExists reports whether a network
 // interface of that name is present; nil skips that check.
 func Validate(s Settings, ifaceExists func(string) bool) error {
@@ -346,6 +363,12 @@ func Validate(s Settings, ifaceExists func(string) bool) error {
 				return &FieldError{Field: "subnets", Msg: fmt.Sprintf("%q is not a CIDR such as 192.0.2.0/24", strings.TrimSpace(part))}
 			}
 		}
+	}
+	if len(s.ScanExclude) > maxScanExcludeBytes {
+		return &FieldError{Field: "scanExclude", Msg: fmt.Sprintf("must be at most %d bytes", maxScanExcludeBytes)}
+	}
+	if _, err := ScanExcludeRules(s); err != nil {
+		return &FieldError{Field: "scanExclude", Msg: err.Error()}
 	}
 	switch models.IPMode(s.Mode) {
 	case models.IPModeIPv4, models.IPModeIPv6, models.IPModeBoth:

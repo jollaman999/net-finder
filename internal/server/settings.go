@@ -109,6 +109,7 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 					}
 				}
 			}
+			applyScanExclude(changes, stored)
 			if len(changes) > 0 {
 				logx.Infof("Settings changed from %s: %v", clientIP(r), changes)
 			}
@@ -158,5 +159,23 @@ func (a *settingsAPI) restart() {
 	if err := a.exec(exe, os.Args, os.Environ()); err != nil {
 		logx.Errorf("Restart failed: exec %s: %v (the SYN scan is no longer exempt from conntrack until net-finder is restarted)", exe, err)
 		a.restarting.Store(false)
+	}
+}
+
+// applyScanExclude puts a changed scan exclusion list in effect at once. The
+// stored list has been validated, so it parses.
+func applyScanExclude(changes []settings.Change, stored settings.Settings) {
+	for _, c := range changes {
+		if c.Name != "scanExclude" {
+			continue
+		}
+		rules, err := settings.ScanExcludeRules(stored)
+		if err != nil {
+			logx.Errorf("Scan exclusion list not put in effect: %v", err)
+			return
+		}
+		netutil.SetExcludeRules(rules)
+		logx.Infof("Scan exclusion list now holds %d rule(s)", rules.Len())
+		return
 	}
 }

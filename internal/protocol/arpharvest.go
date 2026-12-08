@@ -167,7 +167,7 @@ func HarvestRemoteMACs(iface *net.Interface, subnets []*net.IPNet, localIP net.I
 		synthMACs[mac.String()] = true
 
 		srcIP := store.SrcIP(key)
-		if srcIP != nil && !stillFree(sock, iface, mac, srcIP, result, timeout) {
+		if srcIP != nil && (netutil.Excluded(srcIP) || !stillFree(sock, iface, mac, srcIP, result, timeout)) {
 			// The address was free when it was picked, but a device has
 			// taken it since. Requests sent from it now would make every
 			// host that hears them map it to our synthetic MAC and cut that
@@ -185,7 +185,7 @@ func HarvestRemoteMACs(iface *net.Interface, subnets []*net.IPNet, localIP net.I
 			store.SetSrcIP(key, srcIP)
 		}
 
-		targets := netutil.ExpandCIDR(sn)
+		targets := netutil.FilterExcluded(netutil.ExpandCIDR(sn))
 
 		send := func(ips []net.IP) {
 			for _, t := range ips {
@@ -279,6 +279,9 @@ func pickFreeIP(sock *netutil.RawSocket, iface *net.Interface, mac net.HardwareA
 	for i := len(hosts) - 1; i >= 0 && len(cands) < 8; i-- {
 		if last := hosts[i].To4()[3]; last == 1 || last == 254 || netutil.IsGateway(hosts[i]) {
 			continue // skip gateway addresses
+		}
+		if netutil.Excluded(hosts[i]) {
+			continue // neither probed nor taken as our source
 		}
 		cands = append(cands, hosts[i])
 	}

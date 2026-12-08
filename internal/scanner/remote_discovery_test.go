@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"net-finder/internal/models"
+	"net-finder/internal/netutil"
 	"net-finder/internal/protocol"
 )
 
@@ -109,5 +110,39 @@ func TestARPRebuildKeepsHostsTheL3ProbeListed(t *testing.T) {
 	}
 	if !got[routed] || !got[answered.String()] || got[stale] {
 		t.Fatalf("hosts after the ARP rebuild = %v, want %s kept, %s added and %s dropped", got, routed, answered, stale)
+	}
+}
+
+// A host the scan exclusion list covers is listed, marked, and the mark
+// follows the list as it changes.
+func TestHostsMarkedExcluded(t *testing.T) {
+	s := loopbackScanner(t)
+	covered := net.IPv4(192, 0, 2, 20).String()
+	byVendor := net.IPv4(192, 0, 2, 21).String()
+	free := net.IPv4(192, 0, 2, 22).String()
+	s.addHosts(0, []models.HostEntry{
+		{IP: covered, MAC: "02:00:00:00:00:20", IPVersion: 4},
+		{IP: byVendor, MAC: "0a:00:00:00:00:21", IPVersion: 4},
+		{IP: free, MAC: "02:00:00:00:00:22", IPVersion: 4},
+	})
+	r, err := netutil.ParseExcludeRules([]string{covered, "0a:00:00"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netutil.SetExcludeRules(r)
+	t.Cleanup(func() { netutil.SetExcludeRules(nil) })
+	marked := func() map[string]bool {
+		out := map[string]bool{}
+		for _, h := range s.GetHosts() {
+			out[h.IP] = h.Excluded
+		}
+		return out
+	}
+	if got := marked(); !got[covered] || !got[byVendor] || got[free] {
+		t.Fatalf("marks = %v, want %s and %s marked", got, covered, byVendor)
+	}
+	netutil.SetExcludeRules(nil)
+	if got := marked(); got[covered] || got[byVendor] {
+		t.Fatalf("marks after the list was emptied = %v, want none", got)
 	}
 }

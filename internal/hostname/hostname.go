@@ -108,6 +108,11 @@ func ResolveHostnames(ips []string) []models.HostnameEntry {
 			defer wg.Done()
 			resolver := &net.Resolver{}
 			for ip := range ch {
+				// Nothing is asked about an address on the scan exclusion
+				// list, not even its PTR record.
+				if netutil.ExcludedString(ip) {
+					continue
+				}
 				hostname := ""
 
 				hostname = resolveDNSPTR(resolver, ip)
@@ -183,6 +188,9 @@ func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, 
 		if stopped() {
 			return
 		}
+		if netutil.ExcludedString(ip) {
+			continue
+		}
 		scanAndProbe(ip, topPorts, svc[ip], sem, stopCh)
 		if note := svc[ip].note(); note != "" {
 			onResult(ip, note)
@@ -193,6 +201,12 @@ func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, 
 	for _, ip := range ips {
 		if stopped() {
 			return
+		}
+		if netutil.ExcludedString(ip) {
+			if onHostDone != nil {
+				onHostDone()
+			}
+			continue
 		}
 		scanAndProbe(ip, remainingPorts, svc[ip], sem, stopCh)
 		if note := svc[ip].note(); note != "" {
@@ -560,7 +574,7 @@ func (hs *hostServices) note() string {
 // discovered open ports (e.g. from a SYN scan) and returns the formatted note,
 // or "" if none are found. No port scanning is done here - only service probing.
 func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) string {
-	if len(openPorts) == 0 {
+	if len(openPorts) == 0 || netutil.ExcludedString(ip) {
 		return ""
 	}
 	openPorts = probeablePorts(openPorts)
@@ -664,6 +678,9 @@ func scanPorts(ip string, ports []int, sem chan struct{}, stopCh <-chan struct{}
 			scanWg.Add(1)
 			go func(p int) {
 				defer func() { <-sem; scanWg.Done() }()
+				if netutil.ExcludedString(ip) {
+					return
+				}
 				netutil.PortScanAcquire()
 				start := time.Now()
 				conn, err := net.DialTimeout("tcp", dialTarget(ip, strconv.Itoa(p)), 200*time.Millisecond)

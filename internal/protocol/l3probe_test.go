@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"net-finder/internal/netutil"
 )
 
 // onAlive hears of each live address once, as it answers: the loopback
@@ -41,5 +43,21 @@ func TestL3ProbeTriesThePortsOfAnAddressAtOnce(t *testing.T) {
 	}
 	if alive[quiet.String()] {
 		t.Fatalf("alive = %v, want nothing", alive)
+	}
+}
+
+// An address on the scan exclusion list gets no probe: the loopback, which
+// refuses every probe port and so always counts as alive, is not reached.
+func TestL3ProbeSkipsExcludedAddresses(t *testing.T) {
+	r, err := netutil.ParseExcludeRules([]string{"127.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netutil.SetExcludeRules(r)
+	t.Cleanup(func() { netutil.SetExcludeRules(nil) })
+	called := false
+	alive := l3Probe([]net.IP{net.IPv4(127, 0, 0, 1)}, 10*time.Millisecond, func(string) { called = true })
+	if len(alive) != 0 || called {
+		t.Fatalf("alive = %v, onAlive called %v; want the excluded loopback left alone", alive, called)
 	}
 }

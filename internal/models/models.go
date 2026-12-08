@@ -46,6 +46,9 @@ type HostEntry struct {
 	IsBond      bool     `json:"isBond,omitempty"`
 	BondMACs    []string `json:"bondMACs,omitempty"`
 	BondVendors []string `json:"bondVendors,omitempty"`
+	// Excluded is set on a host the scan exclusion list covers: it is shown,
+	// but no probe is aimed at it.
+	Excluded bool `json:"excluded,omitempty"`
 }
 
 // ConflictEntry represents an IP conflict

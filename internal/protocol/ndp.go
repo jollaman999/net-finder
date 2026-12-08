@@ -27,6 +27,7 @@ func NewNDPResult() *NDPResult {
 }
 
 func (r *NDPResult) Add(ip net.IP, mac net.HardwareAddr) {
+	netutil.NoteMAC(ip, mac) // for the MAC rules of the scan exclusion list
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
 

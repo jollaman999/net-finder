@@ -684,3 +684,39 @@ func TestUnchangedMissingInterfaceIsNotChecked(t *testing.T) {
 		t.Fatal("a missing interface named anew was accepted")
 	}
 }
+
+// The scan exclusion list is checked line by line on save, takes effect at
+// once rather than on a restart, and a bad line names its number.
+func TestScanExcludeSaved(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "net-finder")
+	d, err := db.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(d, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bad Patch
+	bad.ScanExclude = ptr("192.0.2.10\n# a note\nnot-an-address")
+	var fe *FieldError
+	if _, _, err := st.Update(bad, nil, nil); !errors.As(err, &fe) || fe.Field != "scanExclude" || !strings.Contains(fe.Msg, "line 3") {
+		t.Fatalf("saving a bad list: %v, want a scanExclude error naming line 3", err)
+	}
+	var good Patch
+	list := "192.0.2.10  # printer\n2001:db8:1::/64\naa:bb:cc"
+	good.ScanExclude = ptr(list)
+	got, changes, err := st.Update(good, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ScanExclude != list || len(changes) != 1 || changes[0].Applied != AppliedNow {
+		t.Fatalf("saved %q with changes %v, want the list applied now", got.ScanExclude, changes)
+	}
+	if rules, err := ScanExcludeRules(got); err != nil || rules.Len() != 3 {
+		t.Fatalf("rules of the saved list: %v, %v; want 3", rules, err)
+	}
+	if p := PendingRestart(got, got, nil); len(p) != 0 {
+		t.Fatalf("pending restart %v, want none", p)
+	}
+}

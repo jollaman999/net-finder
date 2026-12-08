@@ -16,6 +16,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
 - **DHCP/DHCPv6 server detection** - Discovers DHCP and DHCPv6 servers on the network and reports offered IPs, subnet masks, routers, and DNS servers
 - **Hostname resolution** - Resolves hostnames via DNS PTR, NetBIOS, mDNS, TLS certificates, SMTP banners, and passive LLDP/CDP cross-reference. The names of a certificate a server makes up when it has none of its own (Traefik's random `*.traefik.default`, ingress-nginx's `ingress.local`) are not taken. In IPv6-only mode, uses internal ARP to share hostnames via MAC address matching
 - **Service detection** - After the initial scan, a background SYN scan sweeps all 65535 TCP ports on every host except the gateways and the machine Net Finder runs on, over IPv4 and IPv6 alike, sending from a raw socket and reading the replies off AF_PACKET so no port costs a connection timeout. Open ports are probed for HTTP/HTTPS (identified via HTML titles, `X-*-Version`/`Server` headers, JSON API responses, following redirects up to 3 hops) and for common databases (MySQL/MariaDB, PostgreSQL, Redis, MongoDB, Memcached, MSSQL, Oracle). Hosts that turn up after the initial scan (passive ARP/NDP, the sweep of a newly seen subnet) are scanned the same way a few seconds after they appear, and so is an address that has passed to another device. A host showing more than 256 open ports (a SYN proxy answers every port) has only the well-known ones probed. Results are displayed incrementally with real-time progress tracking
+- **Scan exclusion list** - Addresses, IPv4 and IPv6 subnets, MACs and vendor prefixes no probe is aimed at, set in the settings and in effect at once; such hosts are still listed, marked (see [Scan exclusion list](#scan-exclusion-list))
 - **OUI vendor lookup** - Maps MAC addresses to hardware vendors using the IEEE OUI database
 - **Network protocol listeners**
   - **HSRP** (Hot Standby Router Protocol) - Detects Cisco HSRP v1/v2 advertisements
@@ -184,6 +185,24 @@ Net Finder keeps up to 100 users, each with one role:
 - When a user is changed or deleted, that user's sessions end.
 - Passwords are at least 8 characters and at most 72 bytes (bcrypt reads no further).
 - The settings screen shows each role only the tabs it may use (a viewer sees Account, an operator also the email alerts), and the server answers 403 to a request the role may not make.
+
+### Scan exclusion list
+
+The General tab of the settings (admins) holds a list of what no probe is aimed at, one rule a line, with anything after `#` a note:
+
+```
+192.0.2.10            # an IPv4 address
+192.0.2.64/28         # an IPv4 subnet
+2001:db8:1::/64       # an IPv6 prefix
+fd00::25              # an IPv6 address
+aa:bb:cc:dd:ee:ff     # a MAC
+aa:bb:cc              # a vendor prefix (the first 3 bytes of a MAC)
+```
+
+- Nothing it covers gets an ARP request (scan, re-check, ICMP fallback, harvest), an L3 probe, a SYN or connect port scan, or a name or service query (PTR, NetBIOS, mDNS, TLS, SMTP, HTTP, databases), nor is a DNS server it covers asked in the DNS spoofing check. Each send checks the list, so a change reaches a scan that is running; the list takes effect on save, without a restart, and goes into a settings export.
+- A host it covers is still listed, marked Scan excluded, when it shows itself (its own ARP or NDP), and IP conflict and ARP/NDP spoofing detection go on for it.
+- A MAC or vendor rule covers an address once that address has answered from the MAC, so each scan sends one ARP request to it first; list the address too to avoid that. Hosts behind a router have no MAC to match. The IPv6 NDP sweep is one multicast to all nodes and cannot leave a host out.
+- At most 1024 rules; a line that is none of these is refused with its line number.
 
 ### Logs
 

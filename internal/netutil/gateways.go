@@ -263,6 +263,9 @@ func ResolveViaKernel(ip net.IP, dev string) net.HardwareAddr {
 	if mac := KernelNeighbor(ip, dev); mac != nil {
 		return mac
 	}
+	if Excluded(ip) {
+		return nil
+	}
 	if c, err := net.DialTimeout("udp4", net.JoinHostPort(ip.String(), "9"), time.Second); err == nil {
 		_, _ = c.Write([]byte{0})
 		c.Close()

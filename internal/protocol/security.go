@@ -386,7 +386,8 @@ func CheckDNSSpoofing(dnsServers []string) []models.DNSSpoofAlert {
 	serverSet := make(map[string]bool)
 	var servers []string
 	for _, s := range dnsServers {
-		if !serverSet[s] {
+		// A DNS server on the scan exclusion list is not asked either.
+		if !serverSet[s] && !netutil.ExcludedString(s) {
 			serverSet[s] = true
 			servers = append(servers, s)
 		}

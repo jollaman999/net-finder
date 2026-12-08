@@ -579,6 +579,8 @@ header h1 { font-size: 18px; font-weight: 700; white-space: nowrap; }
 .badge-danger { background: var(--danger); }
 .badge-warning { background: var(--warn); }
 .badge-info { background: var(--accent); }
+.excluded-badge { font-size: 11px; font-weight: 600; color: var(--text-dim); }
+textarea.scan-exclude { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; resize: vertical; max-width: 520px; }
 .tab.active .badge-info { background: var(--text-on-accent); color: var(--accent-active); }
 .tabs.subtabs {
   gap: 2px;
@@ -1426,6 +1428,11 @@ tr.subnet-header:hover { background: var(--control-hover); }
           <div class="form-group"><label class="form-label" for="set-portscanRate" data-i18n="set_portscanRate">Connect scan rate</label><input class="form-input" id="set-portscanRate" inputmode="numeric"><div class="field-hint" data-i18n="set_portscanRate_hint"></div><div class="field-locked" id="lock-portscanRate"></div></div>
         </div>
         <div class="form-group">
+          <label class="form-label" for="set-scanExclude" data-i18n="set_scanExclude">Scan exclusion list</label>
+          <textarea class="form-input scan-exclude" id="set-scanExclude" rows="6" spellcheck="false" placeholder="192.0.2.10&#10;192.0.2.64/28&#10;2001:db8:1::/64&#10;aa:bb:cc:dd:ee:ff&#10;aa:bb:cc  # vendor prefix"></textarea>
+          <div class="field-hint" data-i18n="set_scanExclude_hint"></div><div class="field-locked" id="lock-scanExclude"></div>
+        </div>
+        <div class="form-group">
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="set-autoScan"> <span data-i18n="set_autoScan">Scan automatically on start</span></label>
           <div class="field-hint" data-i18n="set_autoScan_hint"></div><div class="field-locked" id="lock-autoScan"></div>
         </div>
@@ -2211,6 +2218,10 @@ const i18n = {
     set_synRate_hint: 'Packets per second of the background SYN port scan (-syn-rate).',
     set_portscanRate: 'Connect scan rate',
     set_portscanRate_hint: 'Ceiling of the connect scan in connections per second, used when the interface has no address of the family being scanned (-portscan-rate).',
+    set_scanExclude: 'Scan exclusion list',
+    set_scanExclude_hint: 'One a line: an IPv4 or IPv6 address, a subnet such as 192.0.2.0/28 or 2001:db8::/64, a MAC, or a vendor prefix (the first 3 bytes of a MAC). Anything after # is a note. No ARP request, L3 probe, port scan or name and service query is aimed at what it covers; a host it covers is still listed from what it sends on its own. A MAC rule takes effect once the host has answered once. Applies at once.',
+    host_excluded: 'Scan excluded',
+    host_excluded_title: 'On the scan exclusion list: listed from what it sends on its own, never probed',
     set_on: 'On',
     set_off: 'Off',
     set_auto: 'Auto',
@@ -2666,6 +2677,10 @@ const i18n = {
     set_synRate_hint: '백그라운드 SYN 포트 스캔의 초당 패킷 수 (-syn-rate).',
     set_portscanRate: '연결 스캔 속도',
     set_portscanRate_hint: '인터페이스에 스캔할 주소 계열의 주소가 없을 때 쓰는 연결 스캔의 초당 연결 수 상한 (-portscan-rate).',
+    set_scanExclude: '스캔 제외 목록',
+    set_scanExclude_hint: '한 줄에 하나: IPv4·IPv6 주소, 192.0.2.0/28 이나 2001:db8::/64 같은 대역, MAC, 제조사 접두(MAC 앞 3바이트). # 뒤는 메모입니다. 여기에 걸린 곳으로는 ARP 요청, L3 탐색, 포트 스캔, 이름·서비스 조회를 보내지 않고, 스스로 보낸 패킷으로 알게 되면 목록에는 나옵니다. MAC 규칙은 그 호스트가 한 번 응답한 뒤부터 걸립니다. 저장하면 바로 적용됩니다.',
+    host_excluded: '스캔 제외',
+    host_excluded_title: '스캔 제외 목록에 있음: 스스로 보낸 패킷으로 목록에 나오고, 스캔은 하지 않음',
     set_on: '켬',
     set_off: '끔',
     set_auto: '자동',
@@ -3121,6 +3136,10 @@ const i18n = {
     set_synRate_hint: 'バックグラウンド SYN ポートスキャンの 1 秒あたりのパケット数 (-syn-rate)。',
     set_portscanRate: '接続スキャンレート',
     set_portscanRate_hint: 'スキャン対象のアドレスファミリーのアドレスがインターフェースにないときに使う接続スキャンの 1 秒あたりの接続数の上限 (-portscan-rate)。',
+    set_scanExclude: 'スキャン除外リスト',
+    set_scanExclude_hint: '1 行に 1 つ: IPv4・IPv6 アドレス、192.0.2.0/28 や 2001:db8::/64 のようなサブネット、MAC、ベンダープレフィックス (MAC の先頭 3 バイト)。# 以降はメモです。対象には ARP 要求、L3 プローブ、ポートスキャン、名前・サービスの問い合わせを送りません。自分から送ったパケットで分かればリストには表示されます。MAC ルールはそのホストが一度応答してから有効になります。保存するとすぐに適用されます。',
+    host_excluded: 'スキャン除外',
+    host_excluded_title: 'スキャン除外リストにあります: 自分から送ったパケットで表示され、スキャンはしません',
     set_on: 'オン',
     set_off: 'オフ',
     set_auto: '自動',
@@ -3576,6 +3595,10 @@ const i18n = {
     set_synRate_hint: '后台 SYN 端口扫描每秒发送的包数 (-syn-rate)。',
     set_portscanRate: '连接扫描速率',
     set_portscanRate_hint: '网络接口没有所扫描地址族的地址时使用的连接扫描每秒连接数上限 (-portscan-rate)。',
+    set_scanExclude: '扫描排除列表',
+    set_scanExclude_hint: '每行一项: IPv4 或 IPv6 地址、192.0.2.0/28 或 2001:db8::/64 这样的子网、MAC、厂商前缀 (MAC 的前 3 个字节)。# 之后为备注。不会向其中的对象发送 ARP 请求、L3 探测、端口扫描或名称与服务查询；若它自己发送了数据包，仍会显示在列表中。MAC 规则在该主机应答一次之后生效。保存后立即生效。',
+    host_excluded: '扫描排除',
+    host_excluded_title: '在扫描排除列表中: 依据其自行发送的数据包显示，不进行扫描',
     set_on: '开',
     set_off: '关',
     set_auto: '自动',
@@ -4770,7 +4793,7 @@ function visibleSettingsTabs() {
   return settingsTabs.filter(tab => roleAtLeast(tab.role));
 }
 
-const generalFields = ['port', 'interface', 'subnets', 'mode', 'autoScan', 'arpRate', 'probeRate', 'synRate', 'portscanRate'];
+const generalFields = ['port', 'interface', 'subnets', 'mode', 'autoScan', 'arpRate', 'probeRate', 'synRate', 'portscanRate', 'scanExclude'];
 const intFields = ['port', 'arpRate', 'probeRate', 'synRate', 'portscanRate'];
 let settingsState = null;
 let settingsTabOpen = '';
@@ -5762,6 +5785,12 @@ const expandedNotes = new Set();
 // -- Hosts table (grouped) --
 const hostsFields = [null, 'ip', 'hostname', 'note', 'mac'];
 
+// excludedBadge marks a host on the scan exclusion list: listed from what it
+// sent on its own, never probed.
+function excludedBadge() {
+  return ' <span class="excluded-badge" title="' + escAttr(t('host_excluded_title')) + '">[' + esc(t('host_excluded')) + ']</span>';
+}
+
 function renderHostsTable() {
   const tbody = document.querySelector('#hosts-table tbody');
   const empty = document.getElementById('empty-hosts');
@@ -5832,6 +5861,7 @@ function renderHostsTable() {
             } else {
               mvCell = `<div class="mv-pair"><span class="mv-mac">${esc(h.mac)}</span><span>${esc(h.vendor)}</span></div>`;
             }
+            if (h.excluded) badge += excludedBadge();
             const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
             const hn = esc(h.hostname||'-');
             const nt = esc(h.note||'').replace(/\t/g, ' ').replace(/^(HTTPS?|DB)\s/gm, '<b>$1</b> ').replace(/\n/g, '<br>');
@@ -5853,6 +5883,7 @@ function renderHostsTable() {
           } else {
             mvCell = `<div class="mv-pair"><span class="mv-mac">${esc(h.mac)}</span><span>${esc(h.vendor)}</span></div>`;
           }
+          if (h.excluded) badge += excludedBadge();
           const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
           const hn = esc(h.hostname||'-');
           const nt = esc(h.note||'').replace(/\t/g, ' ').replace(/^(HTTPS?|DB)\s/gm, '<b>$1</b> ').replace(/\n/g, '<br>');

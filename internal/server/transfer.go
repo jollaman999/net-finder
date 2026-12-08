@@ -226,6 +226,7 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	applyScanExclude(changes, stored)
 	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts))
 	restart := len(settings.PendingRestart(a.running, stored, a.locked)) > 0
 	writeJSON(w, map[string]any{"status": "ok", "changes": changes, "skipped": skipped,

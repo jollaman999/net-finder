@@ -217,6 +217,15 @@ func main() {
 	// switch storm-control or Dynamic ARP Inspection.
 	netutil.SetARPRate(run.ARPRate)
 	netutil.SetProbeRate(run.ProbeRate)
+	// Addresses, subnets and MACs no probe is aimed at.
+	if rules, err := settings.ScanExcludeRules(run); err == nil {
+		netutil.SetExcludeRules(rules)
+		if !rules.Empty() {
+			logx.Infof("Scan exclusion list: %d rule(s)", rules.Len())
+		}
+	} else {
+		logx.Warnf("Scan exclusion list not used: %v", err)
+	}
 	// Port scan starts conservatively and adapts up/down within [50, ceiling]
 	// based on responsive-port latency.
 	portScanStart := 200

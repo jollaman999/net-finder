@@ -152,6 +152,11 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 			if stopped {
 				break
 			}
+			// Asked for every port: a host put on the exclusion list during
+			// its 65535 ports gets no more of them.
+			if netutil.Excluded(ip4) {
+				break
+			}
 			netutil.SYNScanAcquire()
 			seg := buildSYN(src4, ip4, synScanSrcPort, uint16(port), synSeq, tcp[:])
 			_ = syscall.Sendto(sendFD, seg, 0, &addr)
@@ -312,6 +317,9 @@ func sendSYNv6(g *v6SendGroup, ports []int, stopCh <-chan struct{}) {
 			case <-stopCh:
 				return
 			default:
+			}
+			if netutil.Excluded(dst) {
+				break
 			}
 			netutil.SYNScanAcquire()
 			seg := buildSYN6(g.src, dst, synScanSrcPort, uint16(port), synSeq, tcp[:])

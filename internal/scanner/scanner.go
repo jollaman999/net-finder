@@ -410,7 +410,12 @@ func (s *Scanner) GetHosts() []models.HostEntry {
 	if s.state.Hosts == nil {
 		return []models.HostEntry{}
 	}
-	return slices.Clone(s.state.Hosts)
+	out := slices.Clone(s.state.Hosts)
+	// Worked out on every read, so a change of the list shows at once.
+	for i := range out {
+		out[i].Excluded = netutil.ExcludedHost(out[i].IP, out[i].MAC)
+	}
+	return out
 }
 
 // GetConflicts returns conflict entries
@@ -2224,6 +2229,9 @@ func (s *Scanner) addHosts(gen uint64, hosts []models.HostEntry) []models.HostEn
 	}
 	var added []models.HostEntry
 	for _, h := range hosts {
+		if hw, err := net.ParseMAC(h.MAC); err == nil {
+			netutil.NoteMAC(net.ParseIP(h.IP), hw) // passive sightings too
+		}
 		if existing[h.IP] {
 			continue
 		}

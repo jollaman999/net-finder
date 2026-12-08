@@ -50,6 +50,7 @@ func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
 }
 
 func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
+	targets = netutil.FilterExcluded(targets)
 	alive := make(map[string]bool)
 	if len(targets) == 0 {
 		return alive
@@ -116,6 +117,9 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 			}()
 
 			for i, ip := range targets {
+				if netutil.Excluded(ip) {
+					continue
+				}
 				netutil.ProbeAcquire()
 				wm := icmp.Message{
 					Type: ipv4.ICMPTypeEcho, Code: 0,
@@ -170,7 +174,7 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 							return
 						}
 						netutil.ProbeAcquire()
-						if ctx.Err() != nil || isAlive(ipStr) {
+						if ctx.Err() != nil || isAlive(ipStr) || netutil.Excluded(ip) {
 							return
 						}
 						d := net.Dialer{Timeout: tcpTimeout}

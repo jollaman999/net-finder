@@ -25,6 +25,7 @@ func NewARPResult() *ARPResult {
 }
 
 func (r *ARPResult) Add(ip net.IP, mac net.HardwareAddr) {
+	netutil.NoteMAC(ip, mac) // for the MAC rules of the scan exclusion list
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
 
@@ -132,7 +133,7 @@ func ARPScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, su
 		}
 		targets = append(targets, netutil.ExpandCIDR(subnet)...)
 	}
-	targets = resolveGatewaysViaKernel(iface, targets, result)
+	targets = resolveGatewaysViaKernel(iface, netutil.FilterExcluded(targets), result)
 	if len(targets) == 0 {
 		close(done)
 		wg.Wait()
@@ -256,7 +257,7 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 			localIPs = append(localIPs, ip)
 		}
 	}
-	localIPs = resolveGatewaysViaKernel(iface, localIPs, result)
+	localIPs = resolveGatewaysViaKernel(iface, netutil.FilterExcluded(localIPs), result)
 	if len(localIPs) == 0 {
 		close(done)
 		wg.Wait()
@@ -316,6 +317,11 @@ func resolveGatewaysViaKernel(iface *net.Interface, targets []net.IP, result *AR
 }
 
 func sendARPRequest(sock *netutil.RawSocket, iface *net.Interface, srcIP net.IP, srcMAC net.HardwareAddr, dstIP net.IP) error {
+	// The last check before a request leaves: the scan exclusion list may
+	// have changed since the targets were picked.
+	if netutil.Excluded(dstIP) {
+		return nil
+	}
 	eth := layers.Ethernet{
 		SrcMAC:       srcMAC,
 		DstMAC:       net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
@@ -402,6 +408,7 @@ func readARPResponses(sock *netutil.RawSocket, result *ARPResult, done <-chan st
 // icmpFallbackScan sends ICMP echo requests to hosts that didn't respond to ARP
 // and captures any resulting traffic in promiscuous mode to extract their MACs.
 func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, subnets []*net.IPNet, missing []net.IP, result *ARPResult, gwMACs map[string]bool) {
+	missing = netutil.FilterExcluded(missing)
 	if len(missing) == 0 {
 		return
 	}
@@ -537,6 +544,9 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 
 // sendICMPEcho sends a raw ICMP echo request at the Ethernet level.
 func sendICMPEcho(sock *netutil.RawSocket, srcIP net.IP, srcMAC, dstMAC net.HardwareAddr, dstIP net.IP) error {
+	if netutil.Excluded(dstIP) {
+		return nil
+	}
 	eth := layers.Ethernet{
 		SrcMAC:       srcMAC,
 		DstMAC:       dstMAC,
