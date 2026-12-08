@@ -505,7 +505,9 @@ func GetInterfaceAddrV6(iface *net.Interface) (globalIP, linkLocalIP net.IP, mac
 	return globalIP, linkLocalIP, mac, nil
 }
 
-// ParseSubnetsV6 parses IPv6 CIDR subnets from a string or from interface addresses
+// ParseSubnetsV6 parses IPv6 CIDR subnets from a string or from interface
+// addresses. A subnet is listed once: an interface usually holds a stable and
+// a temporary address in the same /64, and -s may name one range twice.
 func ParseSubnetsV6(subnetStr string, iface *net.Interface) []*net.IPNet {
 	var subnets []*net.IPNet
 
@@ -517,7 +519,7 @@ func ParseSubnetsV6(subnetStr string, iface *net.Interface) []*net.IPNet {
 				continue
 			}
 			if ipnet.IP.To4() == nil { // only IPv6
-				subnets = append(subnets, ipnet)
+				subnets = appendSubnet(subnets, ipnet)
 			}
 		}
 		return subnets
@@ -527,7 +529,13 @@ func ParseSubnetsV6(subnetStr string, iface *net.Interface) []*net.IPNet {
 	if err != nil {
 		return subnets
 	}
+	return subnetsV6Of(addrs)
+}
 
+// subnetsV6Of lists the IPv6 subnets the interface addresses addrs are in,
+// each once.
+func subnetsV6Of(addrs []net.Addr) []*net.IPNet {
+	var subnets []*net.IPNet
 	for _, addr := range addrs {
 		ipnet, ok := addr.(*net.IPNet)
 		if !ok {
@@ -536,13 +544,22 @@ func ParseSubnetsV6(subnetStr string, iface *net.Interface) []*net.IPNet {
 		if ipnet.IP.To4() != nil {
 			continue // skip IPv4
 		}
-		subnets = append(subnets, &net.IPNet{
+		subnets = appendSubnet(subnets, &net.IPNet{
 			IP:   ipnet.IP.Mask(ipnet.Mask),
 			Mask: ipnet.Mask,
 		})
 	}
-
 	return subnets
+}
+
+// appendSubnet appends n to list unless list already holds the same subnet.
+func appendSubnet(list []*net.IPNet, n *net.IPNet) []*net.IPNet {
+	for _, have := range list {
+		if have.IP.Equal(n.IP) && bytes.Equal(have.Mask, n.Mask) {
+			return list
+		}
+	}
+	return append(list, n)
 }
 
 // GetDefaultGatewayV6 reads the default IPv6 gateway from /proc/net/ipv6_route
