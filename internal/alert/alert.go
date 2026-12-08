@@ -227,12 +227,24 @@ func (am *AlertManager) DeleteConfig(id string) error {
 }
 
 // CheckRule says what a rule lacks to be stored: the SMTP server, the
-// sender and the recipient are required, as the API requires them.
+// sender and the recipient are required, as the API requires them, and a
+// rule must leave something to send: an IP family with a subnet and an event.
 func CheckRule(cfg models.AlertConfig) error {
 	if cfg.SmtpHost == "" || cfg.SmtpTo == "" || cfg.SmtpFrom == "" {
 		return errors.New("smtpFrom, smtpTo and smtpHost are required")
 	}
+	v4Off := noneChosen(cfg.EventsV4) || noneChosen(cfg.SubnetsV4)
+	v6Off := noneChosen(cfg.EventsV6) || noneChosen(cfg.SubnetsV6)
+	if v4Off && v6Off {
+		return errors.New("no subnet or no event is chosen for IPv4 or for IPv6, so the rule would send nothing")
+	}
 	return nil
+}
+
+// noneChosen reports whether a subnet or event list is the one that stands
+// for none of them, models.AlertNone. An empty list stands for all.
+func noneChosen(list []string) bool {
+	return len(list) == 1 && list[0] == models.AlertNone
 }
 
 // SendConflictAlerts groups conflicts by subnet and sends one email per subnet per config

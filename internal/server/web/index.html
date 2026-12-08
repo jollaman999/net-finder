@@ -2265,6 +2265,8 @@ const i18n = {
     btn_delete: 'Delete',
     alert_events: 'Alert Events',
     alert_events_all: 'All events',
+    alert_none: 'None',
+    alert_nothing_chosen: 'Choose at least one subnet and one event for IPv4 or IPv6; as it is, the rule would send nothing',
     alert_event_hosts: 'Host Discovery',
     alert_event_conflicts: 'IP Conflicts',
     alert_event_conflict_resolved: 'IP Conflict Resolved',
@@ -2724,6 +2726,8 @@ const i18n = {
     btn_delete: '삭제',
     alert_events: '알림 대상',
     alert_events_all: '전체 이벤트',
+    alert_none: '없음',
+    alert_nothing_chosen: 'IPv4 나 IPv6 중 한쪽에서 서브넷과 이벤트를 하나 이상 고르세요. 지금대로면 이 규칙은 아무것도 보내지 않습니다',
     alert_event_hosts: '호스트 발견',
     alert_event_conflicts: 'IP 충돌',
     alert_event_conflict_resolved: 'IP 충돌 해소',
@@ -3183,6 +3187,8 @@ const i18n = {
     btn_delete: '削除',
     alert_events: 'アラート対象',
     alert_events_all: '全イベント',
+    alert_none: 'なし',
+    alert_nothing_chosen: 'IPv4 か IPv6 のどちらかでサブネットとイベントを 1 つ以上選んでください。このままではこのルールは何も送信しません',
     alert_event_hosts: 'ホスト検出',
     alert_event_conflicts: 'IP競合',
     alert_event_conflict_resolved: 'IP競合解消',
@@ -3642,6 +3648,8 @@ const i18n = {
     btn_delete: '删除',
     alert_events: '告警事件',
     alert_events_all: '所有事件',
+    alert_none: '无',
+    alert_nothing_chosen: '请在 IPv4 或 IPv6 中至少选择一个子网和一个事件，否则此规则不会发送任何内容',
     alert_event_hosts: '主机发现',
     alert_event_conflicts: 'IP冲突',
     alert_event_conflict_resolved: 'IP冲突已解决',
@@ -6388,6 +6396,10 @@ function updateAlertEventAllFor(ver) {
   }
 }
 
+// ALERT_NONE stands for no subnet or no event of a family. An empty list
+// means all of them, so unticking everything used to save "all".
+const ALERT_NONE = 'none';
+
 function getAlertFormData() {
   const smtpFrom = document.getElementById('alertSmtpFrom').value.trim();
   const smtpTo = document.getElementById('alertSmtpTo').value.trim();
@@ -6407,6 +6419,7 @@ function getAlertFormData() {
   if (!allV4) {
     document.querySelectorAll('.alert-subnet-cb-v4:checked').forEach(cb => subnetsV4.push(cb.value));
   }
+  if (cbsV4.length > 0 && checkedV4 === 0) subnetsV4 = [ALERT_NONE];
   // Collect IPv6 subnets
   const cbsV6 = document.querySelectorAll('.alert-subnet-cb-v6');
   const checkedV6 = document.querySelectorAll('.alert-subnet-cb-v6:checked').length;
@@ -6415,6 +6428,7 @@ function getAlertFormData() {
   if (!allV6) {
     document.querySelectorAll('.alert-subnet-cb-v6:checked').forEach(cb => subnetsV6.push(cb.value));
   }
+  if (cbsV6.length > 0 && checkedV6 === 0) subnetsV6 = [ALERT_NONE];
   // Collect IPv4 events
   const evCbsV4 = document.querySelectorAll('.alert-event-cb-v4');
   const evCheckedV4 = document.querySelectorAll('.alert-event-cb-v4:checked').length;
@@ -6423,6 +6437,7 @@ function getAlertFormData() {
   if (!evAllV4) {
     document.querySelectorAll('.alert-event-cb-v4:checked').forEach(cb => eventsV4.push(cb.value));
   }
+  if (evCbsV4.length > 0 && evCheckedV4 === 0) eventsV4 = [ALERT_NONE];
   // Collect IPv6 events
   const evCbsV6 = document.querySelectorAll('.alert-event-cb-v6');
   const evCheckedV6x = document.querySelectorAll('.alert-event-cb-v6:checked').length;
@@ -6431,6 +6446,7 @@ function getAlertFormData() {
   if (!evAllV6) {
     document.querySelectorAll('.alert-event-cb-v6:checked').forEach(cb => eventsV6.push(cb.value));
   }
+  if (evCbsV6.length > 0 && evCheckedV6x === 0) eventsV6 = [ALERT_NONE];
   // If a tab is hidden due to scan mode, preserve original values when editing
   if (scannerIPMode === 'ipv4' && editingOriginalCfg) {
     subnetsV6 = editingOriginalCfg.subnetsV6 || [];
@@ -6439,6 +6455,11 @@ function getAlertFormData() {
   if (scannerIPMode === 'ipv6' && editingOriginalCfg) {
     subnetsV4 = editingOriginalCfg.subnetsV4 || [];
     eventsV4 = editingOriginalCfg.eventsV4 || [];
+  }
+  const none = l => l.length === 1 && l[0] === ALERT_NONE;
+  if ((none(eventsV4) || none(subnetsV4)) && (none(eventsV6) || none(subnetsV6))) {
+    showAlertMsg(false, t('alert_nothing_chosen'));
+    return null;
   }
   const cfg = {
     subnetsV4: subnetsV4,
@@ -6558,10 +6579,11 @@ function renderAlertList(configs) {
   }
   let html = '';
   for (const c of configs) {
-    const v4Sub = c.subnetsV4 && c.subnetsV4.length > 0 ? c.subnetsV4.join(', ') : t('alert_subnets_all');
-    const v6Sub = c.subnetsV6 && c.subnetsV6.length > 0 ? c.subnetsV6.join(', ') : t('alert_subnets_all');
-    const v4Ev = c.eventsV4 && c.eventsV4.length > 0 ? c.eventsV4.map(e => t(alertEventI18n[e] || e)).join(', ') : t('alert_events_all');
-    const v6Ev = c.eventsV6 && c.eventsV6.length > 0 ? c.eventsV6.map(e => t(alertEventI18n[e] || e)).join(', ') : t('alert_events_all');
+    const listText = (l, allKey, name) => !l || l.length === 0 ? t(allKey) : l[0] === ALERT_NONE ? t('alert_none') : l.map(name).join(', ');
+    const v4Sub = listText(c.subnetsV4, 'alert_subnets_all', s => s);
+    const v6Sub = listText(c.subnetsV6, 'alert_subnets_all', s => s);
+    const v4Ev = listText(c.eventsV4, 'alert_events_all', e => t(alertEventI18n[e] || e));
+    const v6Ev = listText(c.eventsV6, 'alert_events_all', e => t(alertEventI18n[e] || e));
     const fromTo = esc(c.smtpFrom || '?') + ' &rarr; ' + esc(c.smtpTo || '?');
     const flags = [c.smtpHost + ':' + (c.smtpPort||465), c.smtpSSL ? 'SSL' : 'STARTTLS', c.smtpAuth ? 'AUTH' : ''].filter(Boolean).join(' | ');
     html += '<div class="alert-list-item"><div class="alert-info"><strong>EMAIL</strong> &mdash; ' + fromTo

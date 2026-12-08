@@ -244,8 +244,8 @@ func StartWebServer(cfg Config) error {
 				http.Error(w, "Invalid JSON", http.StatusBadRequest)
 				return
 			}
-			if cfg.SmtpHost == "" || cfg.SmtpTo == "" || cfg.SmtpFrom == "" {
-				writeJSON(w, map[string]interface{}{"status": "error", "message": "smtpFrom, smtpTo and smtpHost are required"})
+			if err := alert.CheckRule(cfg); err != nil {
+				writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
 				return
 			}
 			if err := alertMgr.AddConfig(cfg); err != nil {
@@ -266,8 +266,8 @@ func StartWebServer(cfg Config) error {
 				http.Error(w, "id required", http.StatusBadRequest)
 				return
 			}
-			if cfg.SmtpHost == "" || cfg.SmtpTo == "" || cfg.SmtpFrom == "" {
-				writeJSON(w, map[string]interface{}{"status": "error", "message": "smtpFrom, smtpTo and smtpHost are required"})
+			if err := alert.CheckRule(cfg); err != nil {
+				writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
 				return
 			}
 			switch err := alertMgr.UpdateConfig(cfg); {

@@ -256,13 +256,18 @@ type InterfaceInfo struct {
 }
 
 // AlertConfig represents a single alert rule
+// AlertNone, alone in a subnet or event list of an AlertConfig, stands for
+// none of them; an empty list stands for all. It matches no subnet and no
+// event, so the checks that look for one in the list send nothing for it.
+const AlertNone = "none"
+
 type AlertConfig struct {
 	ID        string   `json:"id"`
-	SubnetsV4 []string `json:"subnetsV4"`         // monitored IPv4 subnets (empty = all)
-	SubnetsV6 []string `json:"subnetsV6"`         // monitored IPv6 subnets (empty = all)
+	SubnetsV4 []string `json:"subnetsV4"`         // monitored IPv4 subnets (empty = all, [AlertNone] = none)
+	SubnetsV6 []string `json:"subnetsV6"`         // monitored IPv6 subnets (empty = all, [AlertNone] = none)
 	Subnets   []string `json:"subnets,omitempty"` // deprecated, migration only
-	EventsV4  []string `json:"eventsV4"`          // IPv4 events (empty = all)
-	EventsV6  []string `json:"eventsV6"`          // IPv6 events (empty = all)
+	EventsV4  []string `json:"eventsV4"`          // IPv4 events (empty = all, [AlertNone] = none)
+	EventsV6  []string `json:"eventsV6"`          // IPv6 events (empty = all, [AlertNone] = none)
 	Events    []string `json:"events,omitempty"`  // deprecated, migration only
 	Type      string   `json:"type"`              // "email"
 	SmtpHost  string   `json:"smtpHost,omitempty"`
