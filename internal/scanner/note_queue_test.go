@@ -25,9 +25,13 @@ func TestHostAddedAfterScanIsServiceScanned(t *testing.T) {
 	s.noteScanMu.Lock()
 	s.noteScanGen = 1
 	s.noteScanMu.Unlock()
-	// 2001:db8::/32 is not routed, so the connect scan sends nothing.
+	// A link-local address without a zone is refused by the kernel at once,
+	// so the connect scan sends nothing and takes no time on any network.
+	// A global one such as 2001:db8::1 goes out by the default route where
+	// there is one, and a router that rate-limits its unreachables leaves
+	// connects waiting out their timeout for longer than the test waits.
 	s.state.Mu.Lock()
-	s.state.Hosts = []models.HostEntry{{IP: "2001:db8::1", IPVersion: 6}}
+	s.state.Hosts = []models.HostEntry{{IP: "fe80::1", IPVersion: 6}}
 	s.state.Mu.Unlock()
 
 	bg := make(chan struct{})
@@ -58,10 +62,10 @@ func TestHostAddedAfterScanIsServiceScanned(t *testing.T) {
 	}
 	waitNote(1)
 
-	s.addHosts(0, []models.HostEntry{{IP: "2001:db8::2", IPVersion: 6}, {IP: "2001:db8::3", IPVersion: 6}})
+	s.addHosts(0, []models.HostEntry{{IP: "fe80::2", IPVersion: 6}, {IP: "fe80::3", IPVersion: 6}})
 	waitNote(3)
 	// A host already scanned, or added again, is not scanned twice.
-	s.addHosts(0, []models.HostEntry{{IP: "2001:db8::2", IPVersion: 6}})
+	s.addHosts(0, []models.HostEntry{{IP: "fe80::2", IPVersion: 6}})
 	time.Sleep(200 * time.Millisecond)
 	if total, _, running := noteCounts(s); total != 3 || running {
 		t.Fatalf("after a repeat: total=%d running=%v, want 3 false", total, running)
