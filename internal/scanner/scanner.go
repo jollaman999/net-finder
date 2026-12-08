@@ -403,6 +403,27 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 // place (hostnames, notes, an in-place sort), so returning the state's own
 // slice let the encoder read half-written entries.
 
+// keptExcluded returns the hosts of list that the scan exclusion list covers
+// and that are still in one of subs. A new scan starts the list afresh, but it
+// sends nothing to these, so it would not find them again: they stay as they
+// were found, with their MAC and name.
+func keptExcluded(list []models.HostEntry, subs []*net.IPNet) []models.HostEntry {
+	var out []models.HostEntry
+	for _, h := range list {
+		ip := net.ParseIP(h.IP)
+		if ip == nil || !netutil.ExcludedHost(h.IP, h.MAC) {
+			continue
+		}
+		for _, sn := range subs {
+			if sn.Contains(ip) {
+				out = append(out, h)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // GetHosts returns the host list
 func (s *Scanner) GetHosts() []models.HostEntry {
 	s.state.Mu.RLock()
@@ -621,8 +642,9 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.emailedFlipKeys = make(map[string]time.Time)
 	s.state.Mu.Unlock()
 
+	subs := append(s.snapshotSubnets(), s.snapshotSubnetsV6()...)
 	s.state.Mu.Lock()
-	s.state.Hosts = nil
+	s.state.Hosts = keptExcluded(s.state.Hosts, subs)
 	s.state.Conflicts = nil
 	s.state.DHCPServers = nil
 	s.state.DHCPv6Servers = nil
@@ -982,7 +1004,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		// runs beside the ARP scan, and those have no MAC to scan for.
 		var keep []models.HostEntry
 		for _, h := range s.state.Hosts {
-			if _, scanned := result.Entries[h.IP]; h.IPVersion != 4 || (h.MAC == "" && !scanned) {
+			if _, scanned := result.Entries[h.IP]; h.IPVersion != 4 || (!scanned && (h.MAC == "" || netutil.ExcludedHost(h.IP, h.MAC))) {
 				keep = append(keep, h)
 			}
 		}
@@ -2677,8 +2699,9 @@ func (s *Scanner) reverifyIPv6(gen uint64) {
 		if h.IPVersion != 6 {
 			continue
 		}
-		// The scanner never answers its own NDP; it is alive.
-		if aliveV6[h.IP] || s.isSelf(h.IP) {
+		// The scanner never answers its own NDP; it is alive. Nothing is
+		// sent to an excluded host, so its silence says nothing.
+		if aliveV6[h.IP] || s.isSelf(h.IP) || netutil.ExcludedHost(h.IP, h.MAC) {
 			delete(s.hostMissCount, h.IP)
 			continue
 		}
@@ -2848,8 +2871,9 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 		if h.IPVersion != 4 {
 			continue
 		}
-		// The scanner never answers its own ARP; it is alive.
-		if isLive(h.IP) || s.isSelf(h.IP) {
+		// The scanner never answers its own ARP; it is alive. Nothing is
+		// sent to an excluded host, so its silence says nothing.
+		if isLive(h.IP) || s.isSelf(h.IP) || netutil.ExcludedHost(h.IP, h.MAC) {
 			delete(s.hostMissCount, h.IP)
 			continue
 		}
@@ -3370,10 +3394,11 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 
 	s.writeResult(gen, func() {
 		s.ndpResult = result
-		// Preserve hosts from other IP versions (e.g. IPv4 from ARP)
+		// Preserve hosts from other IP versions (e.g. IPv4 from ARP), and
+		// the excluded hosts found before: nothing is sent to them now.
 		var keep []models.HostEntry
 		for _, h := range s.state.Hosts {
-			if h.IPVersion != 6 {
+			if _, scanned := result.Entries[h.IP]; h.IPVersion != 6 || (!scanned && netutil.ExcludedHost(h.IP, h.MAC)) {
 				keep = append(keep, h)
 			}
 		}

@@ -146,3 +146,41 @@ func TestHostsMarkedExcluded(t *testing.T) {
 		t.Fatalf("marks after the list was emptied = %v, want none", got)
 	}
 }
+
+// Nothing is sent to an excluded host, so no scan answers for it. It used to
+// drop out of the list at the next ARP rebuild; it stays as it was found,
+// with its MAC and name, through a rebuild and through the start of a new
+// scan, while a host that is not excluded and did not answer still goes.
+func TestExcludedHostStaysAsFound(t *testing.T) {
+	s := loopbackScanner(t)
+	excluded := net.IPv4(192, 0, 2, 26).String()
+	gone := net.IPv4(192, 0, 2, 27).String()
+	s.addHosts(0, []models.HostEntry{
+		{IP: excluded, MAC: "02:00:00:00:00:26", Hostname: "quiet-box", IPVersion: 4},
+		{IP: gone, MAC: "02:00:00:00:00:27", IPVersion: 4},
+	})
+	r, err := netutil.ParseExcludeRules([]string{excluded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netutil.SetExcludeRules(r)
+	t.Cleanup(func() { netutil.SetExcludeRules(nil) })
+
+	s.processARPResults(0, protocol.NewARPResult())
+	hosts := s.GetHosts()
+	if len(hosts) != 1 || hosts[0].IP != excluded || hosts[0].MAC != "02:00:00:00:00:26" || hosts[0].Hostname != "quiet-box" || !hosts[0].Excluded {
+		t.Fatalf("hosts after the ARP rebuild = %+v, want only %s, as found and marked", hosts, excluded)
+	}
+
+	subs := []*net.IPNet{cidr(t, net.IPv4(192, 0, 2, 0), 24)}
+	if got := keptExcluded(s.state.Hosts, subs); len(got) != 1 || got[0].Hostname != "quiet-box" {
+		t.Fatalf("keptExcluded = %+v, want the excluded host as found", got)
+	}
+	if got := keptExcluded(s.state.Hosts, []*net.IPNet{cidr(t, net.IPv4(198, 51, 100, 0), 24)}); len(got) != 0 {
+		t.Fatalf("keptExcluded outside the subnets = %+v, want none", got)
+	}
+	netutil.SetExcludeRules(nil)
+	if got := keptExcluded(s.state.Hosts, subs); len(got) != 0 {
+		t.Fatalf("keptExcluded once the rule is gone = %+v, want none", got)
+	}
+}

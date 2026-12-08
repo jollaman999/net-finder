@@ -200,7 +200,7 @@ aa:bb:cc              # a vendor prefix (the first 3 bytes of a MAC)
 ```
 
 - Nothing it covers gets an ARP request (scan, re-check, ICMP fallback, harvest), an L3 probe, a SYN or connect port scan, or a name or service query (PTR, NetBIOS, mDNS, TLS, SMTP, HTTP, databases), nor is a DNS server it covers asked in the DNS spoofing check. Each send checks the list, so a change reaches a scan that is running; the list takes effect on save, without a restart, and goes into a settings export.
-- A host it covers is still listed, marked Scan excluded, when it shows itself (its own ARP or NDP), and IP conflict and ARP/NDP spoofing detection go on for it.
+- A host it covers stays listed as it was found before it was excluded (address, MAC, name), marked Scan excluded, through later scans and a new scan, for as long as its subnet is scanned; one never found before is listed once it shows itself (its own ARP or NDP). IP conflict and ARP/NDP spoofing detection go on for it.
 - A MAC or vendor rule covers an address once that address has answered from the MAC, so each scan sends one ARP request to it first; list the address too to avoid that. Hosts behind a router have no MAC to match. The IPv6 NDP sweep is one multicast to all nodes and cannot leave a host out.
 - At most 1024 rules; a line that is none of these is refused with its line number.
 
