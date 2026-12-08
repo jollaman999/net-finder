@@ -4,6 +4,9 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"net-finder/internal/models"
+	"net-finder/internal/protocol"
 )
 
 func cidr(t *testing.T, ip net.IP, ones int) *net.IPNet {
@@ -68,5 +71,43 @@ func TestRemoteHostsListedWhileTheProbeRuns(t *testing.T) {
 	}
 	if !got[first] || !got[second] || len(got) != 2 {
 		t.Fatalf("hosts after the probe = %v, want %s and %s", got, first, second)
+	}
+}
+
+// The subnets without the scanner's address are split into those behind a
+// router, probed from the start beside the ARP scan, and those that may share
+// the link, harvested after it.
+func TestSplitRemote(t *testing.T) {
+	own := cidr(t, net.IPv4(203, 0, 113, 0), 24)
+	behind := cidr(t, net.IPv4(192, 0, 2, 0), 24)
+	onLink := cidr(t, net.IPv4(198, 51, 100, 0), 24)
+	gotBehind, gotOnLink := splitRemote([]*net.IPNet{own, behind, onLink}, net.IPv4(203, 0, 113, 7), []*net.IPNet{behind})
+	if len(gotBehind) != 1 || gotBehind[0] != behind || len(gotOnLink) != 1 || gotOnLink[0] != onLink {
+		t.Fatalf("splitRemote = %v, %v; want [%v], [%v]", gotBehind, gotOnLink, behind, onLink)
+	}
+}
+
+// The L3 probe of routed subnets now runs beside the ARP scan, so its hosts
+// can be listed before the ARP scan rebuilds the IPv4 list. The rebuild used
+// to keep only IPv6 hosts and drop them; it keeps the hosts with no MAC that
+// the ARP scan did not answer for.
+func TestARPRebuildKeepsHostsTheL3ProbeListed(t *testing.T) {
+	s := loopbackScanner(t)
+	routed := net.IPv4(192, 0, 2, 7).String()
+	stale := net.IPv4(198, 51, 100, 9).String()
+	answered := net.IPv4(198, 51, 100, 10)
+	s.addHosts(0, []models.HostEntry{
+		{IP: routed, IPVersion: 4},
+		{IP: stale, MAC: "02:00:00:00:00:09", IPVersion: 4},
+	})
+	res := protocol.NewARPResult()
+	res.Add(answered, net.HardwareAddr{2, 0, 0, 0, 0, 10})
+	s.processARPResults(0, res)
+	got := map[string]bool{}
+	for _, h := range s.GetHosts() {
+		got[h.IP] = true
+	}
+	if !got[routed] || !got[answered.String()] || got[stale] {
+		t.Fatalf("hosts after the ARP rebuild = %v, want %s kept, %s added and %s dropped", got, routed, answered, stale)
 	}
 }

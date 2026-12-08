@@ -667,14 +667,28 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		go func() {
 			defer scanWg.Done()
 			subs := s.snapshotSubnets()
+			// Subnets behind a router are probed at L3 from the start, beside
+			// the ARP scan: neither needs the other, and they used to wait
+			// minutes for it. Secondary ranges on this link wait for it, then
+			// have their MACs harvested before the same probe.
+			behindRouter, onLink := splitRemote(subs, s.localIP, routedSubnets(s.iface.Name))
+			var routedWg sync.WaitGroup
+			if len(behindRouter) > 0 {
+				routedWg.Add(1)
+				go func() {
+					defer routedWg.Done()
+					s.probeRemoteSubnets(gen, behindRouter)
+				}()
+			}
 			result, err := protocol.ARPScan(s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
 			if err != nil {
 				logx.Errorf("ARP scan failed: %v", err)
 			} else {
 				s.processARPResults(gen, result)
 			}
-			// Remote (routed) subnets: discover via L3 probes, never ARP spoofing.
-			s.probeRemoteSubnets(gen, subs)
+			// Remote subnets: discover via L3 probes, never ARP spoofing.
+			s.probeRemoteSubnets(gen, onLink)
+			routedWg.Wait()
 			s.setProgress(gen, "scan_arp_done", 30, len(s.GetHosts()))
 		}()
 	}
@@ -958,14 +972,17 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 	classifyConflicts(conflicts, sorted)
 	if !s.writeResult(gen, func() {
 		s.arpResult = result
-		// Preserve hosts from other IP versions (e.g. IPv6 from NDP)
+		// Preserve hosts from other IP versions (e.g. IPv6 from NDP), and
+		// the hosts of routed subnets the L3 probe has listed meanwhile: it
+		// runs beside the ARP scan, and those have no MAC to scan for.
 		var keep []models.HostEntry
 		for _, h := range s.state.Hosts {
-			if h.IPVersion != 4 {
+			if _, scanned := result.Entries[h.IP]; h.IPVersion != 4 || (h.MAC == "" && !scanned) {
 				keep = append(keep, h)
 			}
 		}
 		s.state.Hosts = append(keep, sorted...)
+		sortHostsByIP(s.state.Hosts)
 		s.state.Conflicts = conflicts
 	}) {
 		return
@@ -1858,6 +1875,29 @@ func (s *Scanner) discoverRemote(gen uint64, remote []*net.IPNet) {
 	if len(added) > 0 && s.alertMgr != nil {
 		go s.alertMgr.SendHostAlerts(added)
 	}
+}
+
+// splitRemote takes the subnets that do not hold localIP and splits them into
+// those a route in routed sends through a gateway and the rest, which may
+// share this link.
+func splitRemote(subnets []*net.IPNet, localIP net.IP, routed []*net.IPNet) (behindRouter, onLink []*net.IPNet) {
+	var remote []*net.IPNet
+	for _, sn := range subnets {
+		if localIP == nil || !sn.Contains(localIP) {
+			remote = append(remote, sn)
+		}
+	}
+	onLink = harvestTargets(remote, routed)
+	for _, sn := range remote {
+		kept := false
+		for _, o := range onLink {
+			kept = kept || o == sn
+		}
+		if !kept {
+			behindRouter = append(behindRouter, sn)
+		}
+	}
+	return behindRouter, onLink
 }
 
 // harvestTargets is the part of remote that may share this link: the subnets
