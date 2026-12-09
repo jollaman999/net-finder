@@ -990,6 +990,9 @@ tr.subnet-header:hover { background: var(--control-hover); }
 .ssh-jump-add .form-input { flex: 1; }
 .ssh-jump-row { display: flex; align-items: center; gap: 6px; font-size: 13px; padding: 3px 0; }
 .ssh-jump-row .ssh-jump-name { flex: 1; }
+.ssh-item { flex-wrap: wrap; gap: 8px; }
+.ssh-item .alert-info { min-width: 0; overflow-wrap: anywhere; }
+.ssh-item-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-left: auto; }
 .ssh-hk { padding: 8px 12px; margin: 0 0 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-control); background: var(--bg-raised); font-size: 13px; }
 .ssh-hk .settings-actions { margin-top: 6px; }
 .cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--bg-sunken); border: 1px solid var(--border-soft); border-radius: var(--radius-control); padding: 8px 12px; margin: 4px 0 10px; overflow-x: auto; white-space: pre; }
@@ -4634,11 +4637,11 @@ function renderSSHList() {
       + ' &middot; <span style="color:' + stateColor[st] + '">' + esc(t('ssh_hk_state_' + st)) + '</span>';
     if (tg.pendingHostKeyFingerprint) line2 += '<br><span class="cert-fp">' + esc(tg.pendingHostKeyFingerprint) + '</span>';
     const busy = sshTests[tg.id] && sshTests[tg.id].busy;
-    return '<div class="alert-list-item" data-ssh-id="' + tg.id + '"><div class="alert-info"><strong>' + esc(tg.name) + '</strong>'
+    return '<div class="alert-list-item ssh-item" data-ssh-id="' + tg.id + '"><div class="alert-info"><strong>' + esc(tg.name) + '</strong>'
       + (tg.description ? ' <span style="' + muted + '">' + esc(tg.description) + '</span>' : '')
       + '<br><span style="' + muted + '">' + line2 + '</span>'
       + sshStatusHTML(tg) + sshTestHTML(tg.id) + '</div>'
-      + '<div style="display:flex;gap:4px">'
+      + '<div class="ssh-item-actions">'
       + (tg.pendingHostKeyFingerprint ? '<button class="btn-sm btn-warning" onclick="approveSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_approve')) + '</button>' : '')
       + '<button class="btn-sm" onclick="testSSHTarget(' + tg.id + ')"' + (busy ? ' disabled' : '') + '>' + esc(t('ssh_test_btn')) + '</button>'
       + '<button class="btn-sm btn-primary" onclick="editSSHTarget(' + tg.id + ')">' + esc(t('btn_edit')) + '</button></div></div>';
