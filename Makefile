@@ -41,7 +41,7 @@ RELEASE_PLATFORMS := linux/amd64 linux/arm64
 # RELEASE_SIGNING_KEY is the private half of the release key, the PKCS#8 PEM
 # file `openssl genpkey -algorithm ed25519` writes. It is read by
 # tools/releasesign and nothing else, and never copied into the tree.
-RELEASE_SIGNING_KEY ?= $(HOME)/tunnel-manager/tm-jolla.key
+RELEASE_SIGNING_KEY ?= $(HOME)/net-finder/nf.key
 
 # release builds the binaries for RELEASE_PLATFORMS with CGO off, writes
 # SHA256SUMS and signs it into SHA256SUMS.sig. The four files go up on the

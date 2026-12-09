@@ -443,7 +443,7 @@ aa:bb:cc              # 제조사 접두 (MAC 앞 3바이트)
 
 ## 릴리즈
 
-관리자(메인테이너)용: 커밋에 `vX.Y.Z` 태그를 달고 변경 없는 워킹 트리에서 `make release` 를 실행합니다. CGO 를 끄고 `-X main.version=vX.Y.Z` 로 `net-finder-linux-amd64`, `net-finder-linux-arm64` 를 빌드하고, 첫 줄이 `# net-finder vX.Y.Z` 인 `SHA256SUMS` 를 쓴 뒤, `RELEASE_SIGNING_KEY` 가 가리키는 ed25519 개인 키(PKCS#8 PEM)로 `tools/releasesign` 이 `SHA256SUMS.sig` 를 만듭니다. Net Finder 가 확인하는 키가 아닌 키와 개발용 빌드(`-tags dev`, `GOFLAGS` 로 준 것 포함)는 거부합니다. 네 파일을 그 태그의 GitHub 릴리즈에 올리세요. 업데이트는 그 밖의 것을 받지 않습니다.
+관리자(메인테이너)용: 커밋에 `vX.Y.Z` 태그를 달고 변경 없는 워킹 트리에서 `make release` 를 실행합니다. CGO 를 끄고 `-X main.version=vX.Y.Z` 로 `net-finder-linux-amd64`, `net-finder-linux-arm64` 를 빌드하고, 첫 줄이 `# net-finder vX.Y.Z` 인 `SHA256SUMS` 를 쓴 뒤, `RELEASE_SIGNING_KEY` 가 가리키는 ed25519 개인 키(PKCS#8 PEM, 기본값은 repo 밖의 `~/net-finder/nf.key`)로 `tools/releasesign` 이 `SHA256SUMS.sig` 를 만듭니다. Net Finder 가 확인하는 키가 아닌 키와 개발용 빌드(`-tags dev`, `GOFLAGS` 로 준 것 포함)는 거부합니다. 네 파일을 그 태그의 GitHub 릴리즈에 올리세요. 업데이트는 그 밖의 것을 받지 않습니다.
 
 ## 라이선스
 

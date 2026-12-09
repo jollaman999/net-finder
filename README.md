@@ -449,7 +449,7 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 
 ## Releasing
 
-For maintainers: tag the commit `vX.Y.Z` and run `make release` in a clean working tree. It builds `net-finder-linux-amd64` and `net-finder-linux-arm64` with CGO off and `-X main.version=vX.Y.Z`, writes `SHA256SUMS` with `# net-finder vX.Y.Z` as its first line and signs it into `SHA256SUMS.sig` with `tools/releasesign`, using the ed25519 private key (PKCS#8 PEM) named by `RELEASE_SIGNING_KEY`. A key other than the one Net Finder checks against is refused, and so is a development build (`-tags dev`, also through `GOFLAGS`). Upload the four files to the GitHub release of that tag; updates take nothing else.
+For maintainers: tag the commit `vX.Y.Z` and run `make release` in a clean working tree. It builds `net-finder-linux-amd64` and `net-finder-linux-arm64` with CGO off and `-X main.version=vX.Y.Z`, writes `SHA256SUMS` with `# net-finder vX.Y.Z` as its first line and signs it into `SHA256SUMS.sig` with `tools/releasesign`, using the ed25519 private key (PKCS#8 PEM) named by `RELEASE_SIGNING_KEY`, by default `~/net-finder/nf.key`, outside the repository. A key other than the one Net Finder checks against is refused, and so is a development build (`-tags dev`, also through `GOFLAGS`). Upload the four files to the GitHub release of that tag; updates take nothing else.
 
 ## License
 
