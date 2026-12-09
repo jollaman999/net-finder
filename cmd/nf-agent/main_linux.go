@@ -29,6 +29,8 @@ func main() {
 		Arch:    runtime.GOARCH,
 		Root:    a.root,
 		Kernel:  kernelRelease(),
+		// Without root a same-host request is answered "unknown" at once.
+		SameHost: true,
 	}})
 	if removeErr != nil {
 		out.errorf("removing the program file: %v", removeErr)

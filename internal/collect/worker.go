@@ -47,6 +47,12 @@ type worker struct {
 	// lostDetects counts the attempts in a row whose connection ended while
 	// the kind of an auto target was being found out.
 	lostDetects int
+
+	// sameHost carries the same-host requests to the running nf-agent.
+	sameHost chan agentproto.SameHostRequest
+	// sameHostOK is whether an nf-agent that takes them runs. The
+	// Manager's lock guards it.
+	sameHostOK bool
 }
 
 // notify hands w the exclusion list, in place of one it has not taken yet.
@@ -515,6 +521,28 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 		}
 	}()
 
+	// pending holds the same-host requests sent and not answered yet, by
+	// ID. Those still pending when nf-agent ends, or still waiting to be
+	// sent, are answered unknown.
+	pending := map[uint64]string{}
+	defer func() {
+		m.mu.Lock()
+		w.sameHostOK = false
+		m.mu.Unlock()
+		for {
+			select {
+			case req := <-w.sameHost:
+				pending[req.ID] = req.IP
+				continue
+			default:
+			}
+			break
+		}
+		for _, ip := range pending {
+			m.sameHostResult(w, ip, agentproto.VerdictUnknown, "the collector ended before it answered")
+		}
+	}()
+
 	// The status says collecting once nf-agent is heard from, not when it
 	// is started: one that cannot run is never heard from.
 	said := false
@@ -589,6 +617,12 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 				}
 				sent = lines
 			}
+		case req := <-w.sameHost:
+			if err := agentproto.Write(p.Stdin, req); err != nil {
+				pending[req.ID] = req.IP
+				return errors.New("could not send a same-host request to the collector")
+			}
+			pending[req.ID] = req.IP
 		case ev, ok := <-events:
 			if !ok {
 				flush()
@@ -610,8 +644,20 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 						if h.Arch != "" {
 							s.Arch = clip(h.Arch, 32)
 						}
+						w.sameHostOK = h.SameHost
 					})
 				}
+			case agentproto.TypeSameHost:
+				a := ev.SameHost
+				if a == nil {
+					continue
+				}
+				ip, ok := pending[a.ID]
+				if !ok {
+					continue
+				}
+				delete(pending, a.ID)
+				m.sameHostResult(w, ip, a.Verdict, a.Note)
 			case agentproto.TypeHost:
 				h := ev.Host
 				if h == nil || h.IP == "" {

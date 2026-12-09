@@ -16,6 +16,7 @@ import (
 
 	"net-finder/internal/agentproto"
 	"net-finder/internal/netutil"
+	"net-finder/internal/samehost"
 )
 
 const (
@@ -55,6 +56,12 @@ type agent struct {
 	lim   limiter
 
 	sendFD int // AF_PACKET socket the sweep sends on; -1 until opened
+
+	// sameHost holds the same-host checks waiting; one runs at a time.
+	sameHost chan agentproto.SameHostRequest
+	// openSameHost opens the socket of a same-host check on the interface
+	// with this index; tests replace it.
+	openSameHost func(ifindex int, dst net.IP) (samehost.Socket, error)
 }
 
 func newAgent(out *emitter, root bool) *agent {
@@ -67,12 +74,16 @@ func newAgent(out *emitter, root bool) *agent {
 		wake:   make(chan struct{}, 1),
 		done:   make(chan struct{}),
 		sendFD: -1,
+
+		sameHost:     make(chan agentproto.SameHostRequest, maxSameHostQueued),
+		openSameHost: openPacketSocket,
 	}
 	a.ifs.Store(newIfaceSet(nil))
 	return a
 }
 
-// run reads Config lines until in closes.
+// run reads Config and request lines until in closes. A line of a type it
+// does not know is skipped.
 func (a *agent) run(in io.Reader) {
 	sc := agentproto.NewScanner(in)
 	for sc.Scan() {
@@ -80,12 +91,17 @@ func (a *agent) run(in io.Reader) {
 		if len(line) == 0 {
 			continue
 		}
-		cfg, err := agentproto.ParseConfig(line)
+		input, err := agentproto.ParseInput(line)
 		if err != nil {
-			a.out.errorf("reading a config line: %v", err)
+			a.out.errorf("reading an input line: %v", err)
 			continue
 		}
-		a.apply(cfg)
+		switch input.Type {
+		case "":
+			a.apply(input.Config)
+		case agentproto.TypeSameHost:
+			a.takeSameHost(input.SameHost)
+		}
 	}
 	if err := sc.Err(); err != nil {
 		a.out.errorf("reading standard input: %v", err)
@@ -120,6 +136,7 @@ func (a *agent) apply(cfg agentproto.Config) {
 			go a.listen()
 			go a.sweep()
 			go a.queryNames()
+			go a.sameHostLoop()
 		}
 	}
 	select {

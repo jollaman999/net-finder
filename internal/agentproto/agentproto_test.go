@@ -123,3 +123,69 @@ func TestScannerTakesLongLine(t *testing.T) {
 		t.Fatalf("got %d rules", len(got.Exclude))
 	}
 }
+
+// A same-host request and its answer come back from their lines as they
+// went in. A Config line, with no type field as an earlier net-finder wrote
+// it, reads as a Config; a line of a type this side does not know reads
+// without an error and carries nothing.
+func TestInputLines(t *testing.T) {
+	req := SameHostRequest{Type: TypeSameHost, ID: 7, IP: "203.0.113.50", MACs: []string{"02:00:00:00:00:01", "02:00:00:00:00:02"}, Ports: []int{8080, 22}}
+	var buf bytes.Buffer
+	if err := Write(&buf, req); err != nil {
+		t.Fatal(err)
+	}
+	in, err := ParseInput(bytes.TrimSpace(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Type != TypeSameHost || !reflect.DeepEqual(in.SameHost, req) || !reflect.DeepEqual(in.Config, Config{}) {
+		t.Fatalf("request: %+v", in)
+	}
+
+	cfg := Config{Version: Version, ARPRate: 5, Sweep: true, Exclude: []string{"192.0.2.10"}}
+	buf.Reset()
+	if err := Write(&buf, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), `"type"`) {
+		t.Fatalf("a Config line carries a type: %s", buf.String())
+	}
+	in, err = ParseInput(bytes.TrimSpace(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Type != "" || !reflect.DeepEqual(in.Config, cfg) {
+		t.Fatalf("config: %+v", in)
+	}
+	in, err = ParseInput([]byte(`{"version":1,"arpRate":3,"sweep":true,"nameQueries":false}`))
+	if err != nil || in.Type != "" || in.Config.ARPRate != 3 || !in.Config.Sweep {
+		t.Fatalf("an earlier Config line: %+v %v", in, err)
+	}
+
+	in, err = ParseInput([]byte(`{"type":"later","arpRate":99,"ip":"192.0.2.1"}`))
+	if err != nil {
+		t.Fatalf("unknown type: %v", err)
+	}
+	if in.Type != "later" || !reflect.DeepEqual(in.Config, Config{}) || !reflect.DeepEqual(in.SameHost, SameHostRequest{}) {
+		t.Fatalf("unknown type: %+v", in)
+	}
+	if _, err := ParseInput([]byte(`{"type":`)); err == nil {
+		t.Fatal("a cut line read")
+	}
+
+	ev := Event{Type: TypeSameHost, SameHost: &SameHostAnswer{ID: 7, IP: "203.0.113.50", Verdict: VerdictDifferent, Note: "tcp/22: clocks apart"}}
+	buf.Reset()
+	if err := Write(&buf, ev); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseEvent(bytes.TrimSpace(buf.Bytes()))
+	if err != nil || !reflect.DeepEqual(got, ev) {
+		t.Fatalf("answer: %+v %v", got, err)
+	}
+	h := Event{Type: TypeHello, Hello: &Hello{Version: Version, Root: true, SameHost: true}}
+	buf.Reset()
+	_ = Write(&buf, h)
+	if got, _ := ParseEvent(bytes.TrimSpace(buf.Bytes())); !got.Hello.SameHost {
+		t.Fatalf("hello lost sameHost: %s", buf.String())
+	}
+}

@@ -72,6 +72,10 @@ type fakeHost struct {
 	home       string
 	noexecTmp  bool
 	noexecHome bool
+	// oldAgent makes nf-agent say nothing of same-host requests in its
+	// hello. sameHostVerdict is what it answers them with.
+	oldAgent        bool
+	sameHostVerdict string
 
 	mu        sync.Mutex
 	logins    int
@@ -81,6 +85,7 @@ type fakeHost struct {
 	uploads   map[string][]byte
 	agentCmds []string
 	configs   []agentproto.Config
+	sameHosts []agentproto.SameHostRequest
 	shellCmds []string
 	shells    int
 	directs   []string
@@ -146,6 +151,7 @@ func (h *fakeHost) snapshot() fakeHost {
 		execs:     slices.Clone(h.execs),
 		agentCmds: slices.Clone(h.agentCmds),
 		configs:   slices.Clone(h.configs),
+		sameHosts: slices.Clone(h.sameHosts),
 		shellCmds: slices.Clone(h.shellCmds),
 		shells:    h.shells,
 		directs:   slices.Clone(h.directs),
@@ -398,16 +404,27 @@ const aliveEvery = 20 * time.Millisecond
 // then every further Config recorded until its input ends.
 func (h *fakeHost) agent(ch ssh.Channel, root bool) {
 	_, _ = io.WriteString(ch.Stderr(), "nf-agent: starting\n")
-	_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeHello, Hello: &agentproto.Hello{Version: agentproto.Version, Arch: "amd64", Root: root}})
+	_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeHello, Hello: &agentproto.Hello{Version: agentproto.Version, Arch: "amd64", Root: root, SameHost: !h.oldAgent}})
 	sc := agentproto.NewScanner(ch)
 	first := true
 	ended := make(chan struct{})
 	var alive sync.WaitGroup
 	for sc.Scan() {
-		cfg, err := agentproto.ParseConfig(sc.Bytes())
+		in, err := agentproto.ParseInput(sc.Bytes())
 		if err != nil {
 			continue
 		}
+		if in.Type == agentproto.TypeSameHost {
+			h.mu.Lock()
+			h.sameHosts = append(h.sameHosts, in.SameHost)
+			verdict := h.sameHostVerdict
+			h.mu.Unlock()
+			_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeSameHost, SameHost: &agentproto.SameHostAnswer{
+				ID: in.SameHost.ID, IP: in.SameHost.IP, Verdict: verdict, Note: "eth0: tcp/22: fake check\nsecond line",
+			}})
+			continue
+		}
+		cfg := in.Config
 		h.mu.Lock()
 		h.configs = append(h.configs, cfg)
 		h.mu.Unlock()
@@ -511,6 +528,8 @@ type fakeSink struct {
 	obs    map[string][]models.SSHObservation // the last batch of each target
 	all    map[string][]models.SSHObservation // every batch of each target
 	forgot []string
+	// sameHost holds every same-host answer: target, IP, verdict, note.
+	sameHost [][4]string
 }
 
 func newFakeSink() *fakeSink {
@@ -530,6 +549,18 @@ func (s *fakeSink) ForgetSSH(target string) {
 	s.forgot = append(s.forgot, target)
 	delete(s.obs, target)
 	delete(s.all, target)
+}
+
+func (s *fakeSink) SameHostResult(target, ip, verdict, note string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sameHost = append(s.sameHost, [4]string{target, ip, verdict, note})
+}
+
+func (s *fakeSink) sameHostResults() [][4]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.sameHost)
 }
 
 func (s *fakeSink) seen(target string) []models.SSHObservation {

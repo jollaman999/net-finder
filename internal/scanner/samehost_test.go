@@ -335,3 +335,122 @@ func TestSameHostDifferentMailedOnce(t *testing.T) {
 		t.Fatalf("%d mails, want 1", n)
 	}
 }
+
+// fakeSSHSameHost plays collect.Manager for the same-host requests: a
+// target in why refuses with that reason, any other answers in the
+// background with the verdict of the address.
+type fakeSSHSameHost struct {
+	s       *Scanner
+	mu      sync.Mutex
+	why     map[string]string
+	verdict map[string]string
+	calls   []string
+}
+
+func (f *fakeSSHSameHost) RequestSameHost(target, ip string, macs []string, ports []int) string {
+	f.mu.Lock()
+	f.calls = append(f.calls, target+" "+ip)
+	why, v := f.why[target], f.verdict[ip]
+	f.mu.Unlock()
+	if why != "" {
+		return why
+	}
+	go f.s.SameHostResult(target, ip, v, "eth0: tcp/22: fake "+v)
+	return ""
+}
+
+func (f *fakeSSHSameHost) callList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+// A conflict off our link that SSH sightings opened is checked by the
+// targets that see it, in name order, until one gives a verdict, never from
+// here. The verdict classifies it as one on our link would be: separate
+// machines are a genuine conflict, mailed once; one machine is likely and
+// not mailed. The note names the target. When no target gives a verdict it
+// stays unknown with what each said.
+func TestSameHostCheckedBySSHTarget(t *testing.T) {
+	port, mails := fakeMailServer(t)
+	store, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	am, err := alert.NewAlertManager(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := am.AddConfig(models.AlertConfig{Type: "email", SmtpHost: "127.0.0.1", SmtpPort: port, SmtpFrom: "nf@example.com", SmtpTo: "ops@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := sshScanner(t, am, nil)
+	local := &fakeSameHost{verdicts: map[string]string{}, calls: make(map[string]int)}
+	s.sameHost.check = local.check
+	remote := &fakeSSHSameHost{
+		s:   s,
+		why: map[string]string{"t1": "the collector does not run as root"},
+		verdict: map[string]string{
+			"203.0.113.50": protocol.SameHostDifferent,
+			"203.0.113.60": protocol.SameHostSame,
+			"203.0.113.70": protocol.SameHostUnknown,
+		},
+	}
+	s.SetSSHSameHost(remote)
+
+	// All locally administered MACs: likely by the MACs alone, so only the
+	// verdict can make a mail.
+	for _, tg := range []string{"t1", "t2"} {
+		s.ObserveSSH(tg, []models.SSHObservation{
+			obs("203.0.113.50", "02:00:00:00:50:01", ""), obs("203.0.113.50", "06:00:00:00:50:02", ""),
+			obs("203.0.113.60", "02:00:00:00:60:01", ""), obs("203.0.113.60", "06:00:00:00:60:02", ""),
+			obs("203.0.113.70", "02:00:00:00:70:01", ""), obs("203.0.113.70", "06:00:00:00:70:02", ""),
+		})
+	}
+	bg := make(chan struct{})
+	t.Cleanup(func() { close(bg) })
+	go s.sameHostLoop(0, bg)
+	conflictMails := func() []string {
+		var out []string
+		for _, m := range mails() {
+			if strings.Contains(m, "Subject: [Net Finder] IP Conflict - ") {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	waitFor(t, "the checks", func() bool {
+		cs := conflictsByIP(s)
+		return cs["203.0.113.50"].SameHost != "" && cs["203.0.113.60"].SameHost != "" && cs["203.0.113.70"].SameHost != ""
+	})
+	waitFor(t, "the conflict mail", func() bool { return len(conflictMails()) > 0 })
+	time.Sleep(200 * time.Millisecond)
+
+	cs := conflictsByIP(s)
+	want := map[string][4]string{
+		"203.0.113.50": {protocol.SameHostDifferent, "conflict", "", "via SSH target t2: eth0: tcp/22: fake different"},
+		"203.0.113.60": {protocol.SameHostSame, "likely", "same_host", "via SSH target t2: eth0: tcp/22: fake same"},
+		"203.0.113.70": {protocol.SameHostUnknown, "likely", "", "via SSH target t1: the collector does not run as root; via SSH target t2: eth0: tcp/22: fake unknown"},
+	}
+	for ip, w := range want {
+		c := cs[ip]
+		if c.SameHost != w[0] || c.Kind != w[1] || (w[2] != "" && c.Reason != w[2]) || c.SameHostNote != w[3] {
+			t.Errorf("%s: sameHost=%q kind=%q reason=%q note=%q, want %q", ip, c.SameHost, c.Kind, c.Reason, c.SameHostNote, w)
+		}
+		if n := local.count(ip); n != 0 {
+			t.Errorf("%s was checked from here %d times", ip, n)
+		}
+	}
+	calls := remote.callList()
+	slices.Sort(calls)
+	if wantCalls := []string{"t1 203.0.113.50", "t1 203.0.113.60", "t1 203.0.113.70", "t2 203.0.113.50", "t2 203.0.113.60", "t2 203.0.113.70"}; !slices.Equal(calls, wantCalls) {
+		t.Errorf("requests %v, want %v", calls, wantCalls)
+	}
+	got := conflictMails()
+	if len(got) != 1 || !strings.Contains(got[0], "203.0.113.50") || strings.Contains(got[0], "203.0.113.60") {
+		t.Fatalf("want one mail for 203.0.113.50 alone, got %d: %q", len(got), got)
+	}
+
+	// An answer no check waits for is dropped.
+	s.SameHostResult("t2", "203.0.113.99", protocol.SameHostSame, "late")
+}

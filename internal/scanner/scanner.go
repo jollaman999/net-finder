@@ -1020,7 +1020,10 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		sorted[ipIndex[h.IP]] = h
 	}
 
-	s.sameHostSync(conflicts, nil)
+	s.state.Mu.RLock()
+	seenBy := s.sshSeenByLocked(conflicts)
+	s.state.Mu.RUnlock()
+	s.sameHostSync(conflicts, nil, seenBy)
 	classifyConflicts(conflicts, sorted)
 	if !s.writeResult(gen, func() {
 		s.arpResult = result

@@ -400,6 +400,8 @@ func main() {
 		Exclude: func() []string { return strings.Split(store.Get().ScanExclude, "\n") },
 		Active:  sc.IsActive,
 	})
+	// Conflicts off our link are checked by the SSH targets that see them.
+	sc.SetSSHSameHost(collector)
 	go collector.Run(context.Background())
 
 	if run.AutoScan {

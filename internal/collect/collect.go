@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"net-finder/internal/agentbin"
+	"net-finder/internal/agentproto"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/sshtarget"
@@ -35,6 +36,10 @@ type Sink interface {
 	// ForgetSSH drops what the target named target was seeing: the target
 	// was deleted, turned off or renamed.
 	ForgetSSH(target string)
+	// SameHostResult is the answer of the target named target to a
+	// RequestSameHost for ip: verdict is agentproto.VerdictSame,
+	// VerdictDifferent or VerdictUnknown, and note what it rests on.
+	SameHostResult(target, ip, verdict, note string)
 }
 
 // The states of a target.
@@ -145,6 +150,8 @@ type Manager struct {
 	exclude []string
 	entries map[uint]*entry
 	wg      sync.WaitGroup
+	// sameHostID numbers the same-host requests.
+	sameHostID uint64
 }
 
 // entry is one stored target.
@@ -348,6 +355,8 @@ func (m *Manager) startLocked(e *entry) {
 		cancel: cancel,
 		tick:   make(chan []string, 1),
 		lines:  m.exclude,
+
+		sameHost: make(chan agentproto.SameHostRequest, maxSameHostQueued),
 	}
 	e.w = w
 	e.status = Status{State: StateConnecting, Since: time.Now()}
@@ -465,6 +474,63 @@ func countRecent(recent map[string]time.Time, obs []models.SSHObservation, now t
 		}
 	}
 	return len(recent)
+}
+
+// maxSameHostQueued is how many same-host requests wait for one target at
+// most.
+const maxSameHostQueued = 16
+
+// RequestSameHost asks the collector on the SSH target named target to tell
+// whether macs, the MACs that answer for ip, are one machine, by the
+// same-host check run on the target's own link. The answer comes back
+// through Sink.SameHostResult. ports are TCP ports of ip known to be open.
+// It returns why the target cannot be asked, or "" once the request is on
+// its way: the target must be a Linux machine whose collector runs as root
+// and takes the request.
+func (m *Manager) RequestSameHost(target, ip string, macs []string, ports []int) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var e *entry
+	for _, x := range m.entries {
+		if x.enabled && x.name == target {
+			e = x
+			break
+		}
+	}
+	switch {
+	case e == nil:
+		return "no such SSH target"
+	case e.w == nil || e.status.State != StateCollecting:
+		return "not collecting"
+	case e.status.Kind != sshtarget.KindLinux:
+		return "not a Linux target"
+	case !e.status.Root:
+		return "the collector does not run as root"
+	case !e.w.sameHostOK:
+		return "the collector does not take same-host checks"
+	}
+	m.sameHostID++
+	req := agentproto.SameHostRequest{Type: agentproto.TypeSameHost, ID: m.sameHostID, IP: ip, MACs: macs, Ports: ports}
+	select {
+	case e.w.sameHost <- req:
+		return ""
+	default:
+		return "too many same-host checks waiting"
+	}
+}
+
+// sameHostResult hands the answer of the target of w to the sink. note is
+// text from the target: it is cut to one short line.
+func (m *Manager) sameHostResult(w *worker, ip, verdict, note string) {
+	switch verdict {
+	case agentproto.VerdictSame, agentproto.VerdictDifferent, agentproto.VerdictUnknown:
+	default:
+		verdict = agentproto.VerdictUnknown
+	}
+	note = clip(note, 400)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sink.SameHostResult(w.name, clip(ip, 64), verdict, note)
 }
 
 // backoff is a wait that doubles on every failure, up to max.

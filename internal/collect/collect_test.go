@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"net-finder/internal/agentproto"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
 	"net-finder/internal/sshtarget"
@@ -1197,5 +1198,71 @@ func TestUnameMachine(t *testing.T) {
 		if got := unameMachine(out); got != want {
 			t.Errorf("%q: %q, want %q", out, got, want)
 		}
+	}
+}
+
+// A same-host request reaches the nf-agent of a Linux target that runs as
+// root, and its answer comes back to the sink as one line, a verdict it
+// does not know read as unknown. A target whose collector does not run as
+// root, one whose collector does not take the request, and one that does
+// not exist are not asked.
+func TestSameHostRequest(t *testing.T) {
+	h := newFakeHost(t, fakeLinux)
+	h.sudo = true
+	h.sameHostVerdict = agentproto.VerdictDifferent
+	user := newFakeHost(t, fakeLinux)
+	old := newFakeHost(t, fakeLinux)
+	old.root = true
+	old.oldAgent = true
+	r := newRig(t)
+	id := r.add("lin", h, sshtarget.KindLinux, true)
+	userID := r.add("user", user, sshtarget.KindLinux, true)
+	oldID := r.add("old", old, sshtarget.KindLinux, true)
+	r.run()
+	r.waitState(id, StateCollecting)
+	r.waitState(userID, StateCollecting)
+	r.waitState(oldID, StateCollecting)
+
+	macs := []string{"02:00:00:00:00:01", "02:00:00:00:00:02"}
+	var why string
+	eventually(t, "lin to take a request", func() bool {
+		why = r.m.RequestSameHost("lin", "203.0.113.50", macs, []int{8080})
+		return why == ""
+	}, func() string { return why })
+	want := [4]string{"lin", "203.0.113.50", agentproto.VerdictDifferent, "eth0: tcp/22: fake check"}
+	eventually(t, "the answer", func() bool { return len(r.sink.sameHostResults()) == 1 }, nil)
+	if got := r.sink.sameHostResults()[0]; got != want {
+		t.Fatalf("answer %q, want %q", got, want)
+	}
+	reqs := h.snapshot().sameHosts
+	if len(reqs) != 1 || reqs[0].IP != "203.0.113.50" || !slices.Equal(reqs[0].MACs, macs) || !slices.Equal(reqs[0].Ports, []int{8080}) {
+		t.Fatalf("requests on lin: %+v", reqs)
+	}
+	if c := h.snapshot().configs; len(c) != 1 {
+		t.Fatalf("the request was read as a Config: %+v", c)
+	}
+
+	h.mu.Lock()
+	h.sameHostVerdict = "maybe"
+	h.mu.Unlock()
+	if why := r.m.RequestSameHost("lin", "203.0.113.51", macs, nil); why != "" {
+		t.Fatalf("second request: %s", why)
+	}
+	eventually(t, "the second answer", func() bool { return len(r.sink.sameHostResults()) == 2 }, nil)
+	if got := r.sink.sameHostResults()[1]; got[1] != "203.0.113.51" || got[2] != agentproto.VerdictUnknown {
+		t.Fatalf("an unknown verdict came back as %q", got)
+	}
+
+	for _, tc := range []struct{ target, why string }{
+		{"user", "the collector does not run as root"},
+		{"old", "the collector does not take same-host checks"},
+		{"nowhere", "no such SSH target"},
+	} {
+		if got := r.m.RequestSameHost(tc.target, "203.0.113.50", macs, nil); got != tc.why {
+			t.Errorf("%s: %q, want %q", tc.target, got, tc.why)
+		}
+	}
+	if n := len(user.snapshot().sameHosts) + len(old.snapshot().sameHosts); n != 0 {
+		t.Fatalf("%d requests reached targets that may not be asked", n)
 	}
 }

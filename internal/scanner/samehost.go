@@ -16,6 +16,25 @@ import (
 // sameHostRetry is how long an address is not checked again after a check.
 const sameHostRetry = 10 * time.Minute
 
+// sshSameHostWait is how long a check an SSH target runs is waited for.
+const sshSameHostWait = 2 * time.Minute
+
+// SSHSameHost asks an SSH target to run the same-host check on its own link
+// (collect.Manager). RequestSameHost returns why the target cannot be
+// asked, or "" once the request is on its way; the answer comes back
+// through Scanner.SameHostResult.
+type SSHSameHost interface {
+	RequestSameHost(target, ip string, macs []string, ports []int) string
+}
+
+// SetSSHSameHost has the conflicts off our link checked by the SSH targets
+// that see them, through r.
+func (s *Scanner) SetSSHSameHost(r SSHSameHost) {
+	s.sameHost.mu.Lock()
+	s.sameHost.remote = r
+	s.sameHost.mu.Unlock()
+}
+
 // sameHostState keeps what the same-host check (protocol.CheckSameHost)
 // found for each IPv4 conflict, and the addresses waiting for it. Lock order:
 // state.Mu, then mu; mu is never held while waiting on the network.
@@ -37,6 +56,12 @@ type sameHostState struct {
 	checkMu sync.Mutex
 	// check asks the MACs of an address; tests replace it.
 	check func(ip string, macs []string, ports []int, stop <-chan struct{}) (verdict, note string)
+	// remote asks an SSH target to check an address off our link, nil for
+	// none; pending holds the answer each request waits for, by target and
+	// address, and remoteWait how long it waits.
+	remote     SSHSameHost
+	pending    map[string]chan [2]string
+	remoteWait time.Duration
 }
 
 type sameHostFound struct {
@@ -51,6 +76,8 @@ func (sh *sameHostState) init() {
 	sh.queued = make(map[string]bool)
 	sh.openPorts = make(map[string][]int)
 	sh.sig = make(chan struct{}, 1)
+	sh.pending = make(map[string]chan [2]string)
+	sh.remoteWait = sshSameHostWait
 }
 
 // macSetKey is the MAC set of a conflict, independent of order and case.
@@ -78,14 +105,19 @@ func (s *Scanner) onLinkV4(ip net.IP) bool {
 
 // sameHostSync writes the same-host verdict found for its current MAC set
 // into each IPv4 entry of conflicts, before classifyConflicts reads it, and
-// queues a check for an entry whose MACs were not checked yet. An address
-// not on our link, or whose conflict SSH sightings opened (sshOpened), is
-// marked unknown: our frames do not reach every MAC. sshOpened may be nil.
-// The caller may hold state.Mu.
-func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[string]bool) {
+// queues a check for an entry whose MACs were not checked yet. Our frames do
+// not reach every MAC of an address off our link, or of one whose conflict
+// SSH sightings opened (sshOpened): such an address is checked by an SSH
+// target that sees it (seenBy, from sshSeenByLocked), and marked unknown
+// when there is none. sshOpened and seenBy may be nil. The caller may hold
+// state.Mu.
+func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[string]bool, seenBy map[string][]string) {
 	if len(conflicts) == 0 {
 		return
 	}
+	s.sameHost.mu.Lock()
+	remote := s.sameHost.remote != nil
+	s.sameHost.mu.Unlock()
 	type entry struct {
 		i      int
 		key    string
@@ -98,10 +130,11 @@ func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[s
 			continue
 		}
 		e := entry{i: i, key: macSetKey(c.MACs)}
+		viaSSH := remote && len(seenBy[c.IP]) > 0
 		switch {
-		case sshOpened[c.IP]:
+		case sshOpened[c.IP] && !viaSSH:
 			e.reason = "seen over SSH, not on this link"
-		case !s.onLinkV4(ip):
+		case !viaSSH && !s.onLinkV4(ip):
 			e.reason = "not on this link"
 		default:
 			hw := make([]net.HardwareAddr, len(c.MACs))
@@ -153,8 +186,33 @@ func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[s
 // classifyLocked classifies the conflicts with the same-host verdicts in
 // place. The caller holds state.Mu.
 func (s *Scanner) classifyLocked(conflicts []models.ConflictEntry, hosts []models.HostEntry) {
-	s.sameHostSync(conflicts, s.ssh.opened)
+	s.sameHostSync(conflicts, s.ssh.opened, s.sshSeenByLocked(conflicts))
 	classifyConflicts(conflicts, hosts)
+}
+
+// sshSeenByLocked returns the SSH targets that see the address of each
+// IPv4 conflict, sorted by name. The caller holds state.Mu.
+func (s *Scanner) sshSeenByLocked(conflicts []models.ConflictEntry) map[string][]string {
+	out := make(map[string][]string)
+	for _, c := range conflicts {
+		if t := s.sshTargetsLocked(c.IP); len(t) > 0 {
+			out[c.IP] = t
+		}
+	}
+	return out
+}
+
+// sshTargetsLocked returns the SSH targets that see ip, sorted by name.
+// The caller holds state.Mu.
+func (s *Scanner) sshTargetsLocked(ip string) []string {
+	var out []string
+	for target, m := range s.ssh.seen {
+		if m[ip] != nil {
+			out = append(out, target)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // noteOpenPorts records the open TCP ports the service scan found.
@@ -217,6 +275,11 @@ func (s *Scanner) sameHostRun(gen uint64, ip string, bg <-chan struct{}) {
 		macs = slices.Clone(s.state.Conflicts[k].MACs)
 	}
 	current := gen == s.dataGen
+	offLink := s.ssh.opened[ip] || !s.onLinkV4(net.ParseIP(ip))
+	var targets []string
+	if offLink {
+		targets = s.sshTargetsLocked(ip)
+	}
 	s.state.Mu.RUnlock()
 	if !current || len(macs) < 2 {
 		unqueue()
@@ -228,7 +291,12 @@ func (s *Scanner) sameHostRun(gen uint64, ip string, bg <-chan struct{}) {
 	sh.mu.Unlock()
 
 	sh.checkMu.Lock()
-	verdict, note := check(ip, macs, ports, bg)
+	var verdict, note string
+	if offLink {
+		verdict, note = s.checkViaSSH(ip, targets, macs, ports, bg)
+	} else {
+		verdict, note = check(ip, macs, ports, bg)
+	}
 	sh.checkMu.Unlock()
 	if closed(bg) {
 		unqueue()
@@ -274,4 +342,69 @@ func (s *Scanner) probeSameHost(ip string, macs []string, ports []int, stop <-ch
 	}
 	r := protocol.CheckSameHost(s.iface, s.localIP, s.localMAC, net.ParseIP(ip), hw, ports, stop)
 	return r.Verdict, r.Note
+}
+
+// checkViaSSH has the SSH targets that see ip check its MACs on their own
+// links, one after another until one gives a verdict. The note says which
+// target it came from.
+func (s *Scanner) checkViaSSH(ip string, targets, macs []string, ports []int, stop <-chan struct{}) (string, string) {
+	sh := &s.sameHost
+	sh.mu.Lock()
+	remote, wait := sh.remote, sh.remoteWait
+	sh.mu.Unlock()
+	if remote == nil || len(targets) == 0 {
+		return protocol.SameHostUnknown, "not on this link"
+	}
+	var notes []string
+	for _, t := range targets {
+		key := t + "\x00" + ip
+		ch := make(chan [2]string, 1)
+		sh.mu.Lock()
+		sh.pending[key] = ch
+		sh.mu.Unlock()
+		verdict, note := protocol.SameHostUnknown, ""
+		if why := remote.RequestSameHost(t, ip, macs, ports); why != "" {
+			note = why
+		} else {
+			timer := time.NewTimer(wait)
+			select {
+			case r := <-ch:
+				verdict, note = r[0], r[1]
+			case <-timer.C:
+				note = "no answer within " + wait.String()
+			case <-stop:
+				note = "stopped"
+			}
+			timer.Stop()
+		}
+		sh.mu.Lock()
+		if sh.pending[key] == ch {
+			delete(sh.pending, key)
+		}
+		sh.mu.Unlock()
+		note = "via SSH target " + t + ": " + note
+		if verdict == protocol.SameHostSame || verdict == protocol.SameHostDifferent {
+			return verdict, note
+		}
+		notes = append(notes, note)
+		if closed(stop) {
+			break
+		}
+	}
+	return protocol.SameHostUnknown, strings.Join(notes, "; ")
+}
+
+// SameHostResult takes the answer of the SSH target named target to a
+// same-host request for ip (collect.Sink). An answer no check waits for is
+// dropped.
+func (s *Scanner) SameHostResult(target, ip, verdict, note string) {
+	sh := &s.sameHost
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if ch := sh.pending[target+"\x00"+ip]; ch != nil {
+		select {
+		case ch <- [2]string{verdict, note}:
+		default:
+		}
+	}
 }
