@@ -6257,7 +6257,11 @@ async function pollData() {
 
     // Filter by display mode
     rawHosts = allHosts.filter(h => showV6 ? isIPv6(h.ip) : !isIPv6(h.ip));
-    rawConflicts = allConflicts.filter(c => showV6 ? isIPv6(c.ip) : !isIPv6(c.ip));
+    const shownConflicts = allConflicts.filter(c => showV6 ? isIPv6(c.ip) : !isIPv6(c.ip));
+    // An IP the same-host check proved to be one host (a VIP or a bond) is
+    // not a conflict: it is left off the IP conflict tab and shown on the
+    // host list only.
+    rawConflicts = shownConflicts.filter(c => c.sameHost !== 'same');
 
     // Build MAC->IP lookup from all hosts
     macToIP = {};
@@ -6268,7 +6272,7 @@ async function pollData() {
 
     // Build IP->conflict lookup
     conflictMap = {};
-    rawConflicts.forEach(c => { conflictMap[c.ip] = c; });
+    shownConflicts.forEach(c => { conflictMap[c.ip] = c; });
 
     // Update subnet filters
     const hostsGrouped = groupBySubnet(rawHosts);
@@ -6710,7 +6714,7 @@ function renderHostsTable() {
             if (conf && conf.kind === 'likely') {
               // A probable VIP / bond is not marked as a collision, as on the IP conflict tab.
               mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
-              badge = ' <span class="text-cyan" style="font-size:11px;font-weight:600" title="' + escAttr(t('conflict_reason_' + (conf.reason||''))) + '">[' + esc(t('conflict_likely')) + ']</span>';
+              badge = likelyBadge(conf);
             } else if (conf) {
               mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
               badge = ' <span class="text-danger" style="font-size:11px;font-weight:600">[Conflicted]</span>';
@@ -6738,7 +6742,7 @@ function renderHostsTable() {
           if (conf && conf.kind === 'likely') {
             // A probable VIP / bond is not marked as a collision, as on the IP conflict tab.
             mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
-            badge = ' <span class="text-cyan" style="font-size:11px;font-weight:600" title="' + escAttr(t('conflict_reason_' + (conf.reason||''))) + '">[' + esc(t('conflict_likely')) + ']</span>';
+            badge = likelyBadge(conf);
           } else if (conf) {
             mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
             badge = ' <span class="text-danger" style="font-size:11px;font-weight:600">[Conflicted]</span>';
@@ -6767,6 +6771,13 @@ function renderHostsTable() {
 // sameHostBadge shows what asking each MAC of a conflicting address directly
 // found: one device or several. Nothing while unknown or not checked. pill
 // picks the conflict tab's badge over the host list's bracketed mark.
+// likelyBadge marks a host list IP whose MACs look like one host's. A host
+// the same-host check proved gets only the sameHostBadge, not a guess.
+function likelyBadge(c) {
+  if (c.sameHost === 'same') return '';
+  return ' <span class="text-cyan" style="font-size:11px;font-weight:600" title="' + escAttr(t('conflict_reason_' + (c.reason||''))) + '">[' + esc(t('conflict_likely')) + ']</span>';
+}
+
 function sameHostBadge(c, pill) {
   if (c.sameHost !== 'same' && c.sameHost !== 'different') return '';
   const same = c.sameHost === 'same';
