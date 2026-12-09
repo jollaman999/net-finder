@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -36,5 +37,18 @@ func TestPickScenes(t *testing.T) {
 		if _, err := pickScenes(name); err != nil {
 			t.Errorf("default scene %s: %v", name, err)
 		}
+	}
+}
+
+func TestSplitList(t *testing.T) {
+	got := splitList(" 203.0.113.10, ,203.0.113.11 ,")
+	want := []string{"203.0.113.10", "203.0.113.11"}
+
+	if !slices.Equal(got, want) {
+		t.Errorf("splitList gave %q, want %q", got, want)
+	}
+
+	if got := splitList(""); len(got) != 0 {
+		t.Errorf("an empty list gave %q", got)
 	}
 }

@@ -37,6 +37,12 @@ type config struct {
 	afterScan       string
 	change          string
 	changeIP        string
+	exclude         string
+	sshName         string
+	sshAddress      string
+	sshUser         string
+	sshPassword     string
+	sshExpect       string
 	services        int
 	hostnames       int
 	width           int
@@ -62,6 +68,7 @@ var scenes = []scene{
 	{"compare", false, sceneCompare},
 	{"settings-general", false, sceneSettingsGeneral},
 	{"settings-logs", false, sceneSettingsLogs},
+	{"settings-ssh", false, sceneSettingsSSH},
 	{"settings-https", false, sceneSettingsHTTPS},
 	{"settings-users", false, sceneSettingsUsers},
 	{"settings-backup", false, sceneSettingsBackup},
@@ -69,8 +76,8 @@ var scenes = []scene{
 	{"dark", false, sceneDark},
 }
 
-const defaultScenes = "scan,conflicts,security,protocols,ipv6,compare,settings-general,settings-logs,settings-https," +
-	"settings-users,settings-backup,settings-update,dark"
+const defaultScenes = "scan,conflicts,security,protocols,ipv6,compare,settings-general,settings-logs,settings-ssh," +
+	"settings-https,settings-users,settings-backup,settings-update,dark"
 
 // The user the users scene adds and the password the backup scene seals the
 // settings file with. Both belong to the demo installation, which exists only
@@ -103,6 +110,12 @@ func main() {
 	flag.StringVar(&cfg.afterScan, "after-scan", "", "shell command run once the scan is done (the ARP spoofing starts here)")
 	flag.StringVar(&cfg.change, "change", "", "shell command that changes the demo network between the export and the compare")
 	flag.StringVar(&cfg.changeIP, "change-ip", "", "address of the host the -change command brings in")
+	flag.StringVar(&cfg.exclude, "exclude", "", "line the general settings scene adds to the scan exclusion list")
+	flag.StringVar(&cfg.sshName, "ssh-name", "remote-gw", "name the SSH scene gives the target it adds")
+	flag.StringVar(&cfg.sshAddress, "ssh-address", "", "address of the SSH target the SSH scene adds")
+	flag.StringVar(&cfg.sshUser, "ssh-user", "", "account on the SSH target")
+	flag.StringVar(&cfg.sshPassword, "ssh-password", "", "password of the account on the SSH target")
+	flag.StringVar(&cfg.sshExpect, "ssh-expect", "", "comma-separated addresses the SSH target sees and this machine does not, which the SSH scene waits for")
 	// Six and not seven: the pi's web page also shows on the conflicted
 	// address .45 only when the SYN to .45 reaches the pi rather than the
 	// phone, which is the ARP race the conflict is there to show.
@@ -649,8 +662,13 @@ func sceneCompare(r *recorder, cfg config) error {
 
 // sceneSettingsGeneral opens the settings and changes a value that only takes
 // effect on a restart, so the card of the values waiting for one comes up.
-func sceneSettingsGeneral(r *recorder, _ config) error {
-	if err := r.caption("6. Settings: a changed value waits for a restart"); err != nil {
+func sceneSettingsGeneral(r *recorder, cfg config) error {
+	caption := "6. Settings: a changed value waits for a restart"
+	if cfg.exclude != "" {
+		caption = "6. Settings: a scan exclusion applies at once, a changed rate waits for a restart"
+	}
+
+	if err := r.caption(caption); err != nil {
 		return err
 	}
 
@@ -670,6 +688,20 @@ func sceneSettingsGeneral(r *recorder, _ config) error {
 
 	if err := r.typeInto(`#set-probeRate`, "200", 1); err != nil {
 		return err
+	}
+
+	// The rule goes on a line of its own after what the list holds.
+	if cfg.exclude != "" {
+		if err := r.run(chromedp.Evaluate[chromedp.Void](`(function (el) {
+  if (el.value !== "" && !el.value.endsWith("\n")) { el.value += "\n"; }
+  el.setSelectionRange(el.value.length, el.value.length);
+})(document.getElementById("set-scanExclude"))`)); err != nil {
+			return err
+		}
+
+		if err := r.typeInto(`#set-scanExclude`, cfg.exclude, 15); err != nil {
+			return err
+		}
 	}
 
 	if err := r.click(`#btnGeneralSave`, `#restartCard`); err != nil {
@@ -706,6 +738,211 @@ func sceneSettingsLogs(r *recorder, _ config) error {
 	}
 
 	return r.shot(3000 * time.Millisecond)
+}
+
+// sceneSettingsSSH adds a Linux host that is on the scanned network and on
+// one net-finder cannot reach, approves its host key, watches the collection
+// start and shows the hosts of the other network in the host list.
+func sceneSettingsSSH(r *recorder, cfg config) error {
+	if cfg.sshAddress == "" || cfg.sshUser == "" || cfg.sshPassword == "" {
+		return errors.New("-ssh-address, -ssh-user and -ssh-password are needed")
+	}
+
+	if err := r.caption("6. SSH collection: add a host that is on another network as well"); err != nil {
+		return err
+	}
+
+	if err := r.settingsTab("ssh", `#btnSSHNew`); err != nil {
+		return err
+	}
+
+	if err := r.click(`#btnSSHNew`, `#ssh-name`); err != nil {
+		return err
+	}
+
+	for _, field := range []struct {
+		sel, text string
+		chunk     int
+	}{
+		{`#ssh-name`, cfg.sshName, 5},
+		{`#ssh-address`, cfg.sshAddress, 7},
+		{`#ssh-user`, cfg.sshUser, 6},
+		// Dots; one frame is enough.
+		{`#ssh-password`, cfg.sshPassword, len(cfg.sshPassword)},
+	} {
+		if err := r.typeInto(field.sel, field.text, field.chunk); err != nil {
+			return err
+		}
+	}
+
+	if err := r.click(`#btnSSHSave`, `#sshList .alert-list-item`); err != nil {
+		return err
+	}
+
+	target := fmt.Sprintf(`sshTargets.find(t => t.name === %q)`, cfg.sshName)
+
+	if err := r.caption("6. Check the fingerprint of its host key and approve it"); err != nil {
+		return err
+	}
+
+	if err := r.waitTrueWhileShooting(fmt.Sprintf(`!!(%s || {}).pendingHostKeyFingerprint`, target),
+		"the host key waiting for approval", time.Minute, 300*time.Millisecond); err != nil {
+		return r.sshFailure(target, err)
+	}
+
+	if err := r.point(`#sshList .cert-fp`); err != nil {
+		return err
+	}
+
+	if err := r.shot(1500 * time.Millisecond); err != nil {
+		return err
+	}
+
+	// The fingerprint is on the page already; Chrome's own dialog is not in
+	// the screenshots, so it is answered before it would open.
+	if err := r.run(chromedp.Evaluate[chromedp.Void](`window.confirm = () => true`)); err != nil {
+		return err
+	}
+
+	if err := r.click(`#sshList .alert-list-item button.btn-warning`, ``); err != nil {
+		return err
+	}
+
+	if err := r.caption("6. nf-agent runs on it and reports the hosts it sees on its links"); err != nil {
+		return err
+	}
+
+	collecting := fmt.Sprintf(`((%s || {}).status || {}).state === "collecting" && %s.status.hosts > 0`, target, target)
+	if err := r.waitTrueWhileShooting(collecting, "the collection", 2*time.Minute, 300*time.Millisecond); err != nil {
+		return r.sshFailure(target, err)
+	}
+
+	// The list is read again every 5 seconds: let the count go up a few
+	// times.
+	for range 8 {
+		if err := r.shotIfChanged(300 * time.Millisecond); err != nil {
+			return err
+		}
+
+		time.Sleep(time.Second)
+	}
+
+	if err := r.point(`#sshList .ssh-status`); err != nil {
+		return err
+	}
+
+	if err := r.shot(1500 * time.Millisecond); err != nil {
+		return err
+	}
+
+	if err := r.caption(fmt.Sprintf("6. Hosts Net Finder cannot reach, with MACs and vendors, from [SSH: %s]", cfg.sshName)); err != nil {
+		return err
+	}
+
+	if err := r.click(`#btnDashboard`, `#dashboardView`); err != nil {
+		return err
+	}
+
+	if err := r.click(`#tabBar .tab[data-tab="hosts"]`, ``); err != nil {
+		return err
+	}
+
+	expect := splitList(cfg.sshExpect)
+	if len(expect) == 0 {
+		return nil
+	}
+
+	quoted, err := json.Marshal(expect)
+	if err != nil {
+		return err
+	}
+
+	listed := fmt.Sprintf(`%s.every(ip => rawHosts.some(h => h.ip === ip && (h.sources || []).includes(%q)))`, quoted, cfg.sshName)
+	if err := r.waitTrueWhileShooting(listed, "the hosts of the SSH target in the host list", 2*time.Minute, 300*time.Millisecond); err != nil {
+		return err
+	}
+
+	if err := r.pointRow(expect[0], `.ssh-source-badge`); err != nil {
+		return err
+	}
+
+	if err := r.shot(2500 * time.Millisecond); err != nil {
+		return err
+	}
+
+	// The host the general settings scene put on the exclusion list, when
+	// it is among them.
+	excluded := ""
+
+	if err := r.run(into(chromedp.Evaluate[string](fmt.Sprintf(
+		`(rawHosts.find(h => %s.includes(h.ip) && h.excluded && !h.hostname) || {}).ip || ""`, quoted)), &excluded)); err != nil {
+		return err
+	}
+
+	if excluded == "" {
+		log.Printf("no host of the SSH target is on the scan exclusion list; its name cell is not shown")
+
+		return nil
+	}
+
+	if err := r.caption("6. One on the scan exclusion list: listed as heard, never probed"); err != nil {
+		return err
+	}
+
+	if err := r.pointRow(excluded, `.hostname-cell .excluded-badge`); err != nil {
+		return err
+	}
+
+	return r.shot(2000 * time.Millisecond)
+}
+
+// sshFailure is err with where the collection from target stands, so that a
+// scene that gave up says why.
+func (r *recorder) sshFailure(target string, err error) error {
+	var status string
+
+	_ = r.run(into(chromedp.Evaluate[string](fmt.Sprintf(`JSON.stringify((%s || {}).status || null)`, target)), &status))
+
+	return fmt.Errorf("%w (status of the target: %s)", err, status)
+}
+
+// pointRow puts the pointer on inner in the host list row of ip, which is
+// found and pointed at in one go since the list is drawn again every few
+// seconds.
+func (r *recorder) pointRow(ip, inner string) error {
+	var found bool
+
+	js := fmt.Sprintf(`(function (ip, inner) {
+  var row = [...document.querySelectorAll("#hosts-table tbody tr")].find(tr =>
+    tr.children.length > 1 && tr.children[1].textContent.split(" ")[0] === ip);
+  if (!row) { return false; }
+  row.id = "demo-row";
+  return window.__demo.point("#demo-row " + inner);
+})(%q, %q)`, ip, inner)
+
+	if err := r.run(into(chromedp.Evaluate[bool](overlay+js), &found)); err != nil {
+		return err
+	}
+
+	if !found {
+		return fmt.Errorf("the host list has no row of %s with %s", ip, inner)
+	}
+
+	return nil
+}
+
+// splitList is the items of a comma-separated list, with the empty ones left
+// out.
+func splitList(s string) []string {
+	var out []string
+
+	for _, item := range strings.Split(s, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+
+	return out
 }
 
 func sceneSettingsHTTPS(r *recorder, _ config) error {

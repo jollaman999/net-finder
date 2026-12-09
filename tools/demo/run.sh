@@ -68,7 +68,14 @@ UI_NET=$PREFIX-ui
 UI_SUBNET=192.0.2.0/24
 UI_IP=192.0.2.10
 UI_PORT=9090
-NETWORKS=("$LAN_NET" "$UI_NET")
+# The network behind the SSH target: net-finder has no address on it and no
+# route to it, and learns its hosts only from the target, which is on both
+# networks. A macvlan network with no parent, as the scanned one.
+REMOTE_NET=$PREFIX-remote
+REMOTE_SUBNET=203.0.113.0/24
+REMOTE_GATEWAY=203.0.113.254
+R4=203.0.113
+NETWORKS=("$LAN_NET" "$UI_NET" "$REMOTE_NET")
 
 SCANNER=$PREFIX-scanner
 CONFIG_VOLUME=$PREFIX-config
@@ -78,8 +85,20 @@ NEWCOMER_IP=$V4.70
 # The host that claims the gateway's address once the scan is done.
 ATTACKER=laptop
 GATEWAY_IP=$V4.1
+# The SSH target the recording adds, with its account. The password belongs
+# to the demo installation, which exists only while this script runs.
+SSH_TARGET=remote-gw
+SSH_TARGET_IP=$V4.60
+SSH_USER=netops
+# A fresh random password for the throwaway container's account each run.
+SSH_PASSWORD=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+# The hosts on the network behind it, and the one of them the recording puts
+# on the scan exclusion list.
+REMOTE_HOSTS=(plc io-coupler label-printer serial-srv)
+REMOTE_IPS="$R4.10,$R4.11,$R4.20,$R4.30"
+EXCLUDED_IP=$R4.30
 
-HOSTS=(core-sw dist-sw fw-a fw-b dns nas printer camera db pi phone ap laptop "$NEWCOMER")
+HOSTS=(core-sw dist-sw fw-a fw-b dns nas printer camera db pi phone ap laptop "$NEWCOMER" "$SSH_TARGET" "${REMOTE_HOSTS[@]}")
 CONTAINERS=("$SCANNER")
 for name in "${HOSTS[@]}"; do
 	CONTAINERS+=("$PREFIX-$name")
@@ -98,7 +117,11 @@ DC-A6-32:Raspberry Pi Trading Ltd
 80-5E-C0:YEALINK(XIAMEN) NETWORK TECHNOLOGY CO.,LTD.
 F0-9F-C2:Ubiquiti Inc
 00-1B-21:Intel Corporate
-00-40-8C:Axis Communications AB"
+00-40-8C:Axis Communications AB
+00-0E-8C:Siemens AG
+00-30-DE:WAGO Kontakttechnik GmbH
+94-FB-29:Zebra Technologies Inc.
+00-90-E8:MOXA TECHNOLOGIES CORP., LTD."
 
 WORK="$(mktemp -d "${DEMO_WORK_PARENT:-${TMPDIR:-/tmp}}/net-finder-demo.XXXXXX")"
 STARTED=""
@@ -171,7 +194,7 @@ fi
 
 # A route of this system inside one of the subnets would be shadowed by the
 # network of the demo, or the other way round.
-for subnet in "$LAN_SUBNET" "$UI_SUBNET"; do
+for subnet in "$LAN_SUBNET" "$UI_SUBNET" "$REMOTE_SUBNET"; do
 	if [ -n "$(ip route show root "$subnet")" ]; then
 		echo "this system already has a route in $subnet. The demo uses that range for a network of its own." >&2
 		exit 1
@@ -190,6 +213,9 @@ trap cleanup EXIT
 mkdir -p "$WORK/image"
 
 log "building net-finder $NF_VERSION from $NF_SRC"
+# nf-agent first, which net-finder takes in and runs on the SSH target, as
+# `make build` does.
+make -s -C "$NF_SRC" agents >/dev/null
 (cd "$NF_SRC" && CGO_ENABLED=0 go build -ldflags "-X main.version=$NF_VERSION" -o "$WORK/image/net-finder" ./cmd/net-finder)
 
 log "building the recorder and the l2 sender"
@@ -207,6 +233,8 @@ timeout 30 docker network create -d macvlan \
 	--subnet "$LAN_SUBNET" --gateway "$LAN_GATEWAY" \
 	--ipv6 --subnet "$LAN6_SUBNET" --gateway "$LAN6_GATEWAY" "$LAN_NET" >/dev/null
 timeout 30 docker network create --internal --subnet "$UI_SUBNET" "$UI_NET" >/dev/null
+timeout 30 docker network create -d macvlan \
+	--subnet "$REMOTE_SUBNET" --gateway "$REMOTE_GATEWAY" "$REMOTE_NET" >/dev/null
 
 # host_cmd prints the docker run command that starts the host named on the
 # scanned network, as one line a shell reads back: the last octet of its
@@ -274,6 +302,29 @@ start_host phone 45 80:5e:c0:3a:5b:45 -- tail -f /dev/null
 start_host ap 50 f0:9f:c2:31:a7:50 -e "WEB_TITLE=UniFi Network" -- \
 	l2 -lldp-name ap-lobby -lldp-desc "UniFi U6-Lite 6.6.77" -lldp-port eth0 -interval 5s
 start_host "$ATTACKER" 66 00:1b:21:6b:c8:66 -- tail -f /dev/null
+# The SSH target, on the scanned network and on the one behind it.
+start_host "$SSH_TARGET" "${SSH_TARGET_IP##*.}" 00:14:22:6e:31:60 \
+	--network "name=$REMOTE_NET,ip=$R4.1,mac-address=00:14:22:6e:31:61" \
+	-e "SSH_USER=$SSH_USER" -e "SSH_PASSWORD=$SSH_PASSWORD" -- \
+	/usr/sbin/sshd -D -e
+
+# start_remote_host starts the host named on the network behind the SSH
+# target: the last octet of its address, its MAC address, then its command.
+start_remote_host() {
+	local name="$1" last="$2" mac="$3"
+	shift 3
+
+	timeout 60 docker run -d --name "$PREFIX-$name" --hostname "$name" \
+		--network "name=$REMOTE_NET,ip=$R4.$last,mac-address=$mac" \
+		"$IMAGE" "$@" >/dev/null
+}
+
+start_remote_host plc 10 00:0e:8c:4f:21:10 tail -f /dev/null
+start_remote_host io-coupler 11 00:30:de:0b:5c:11 tail -f /dev/null
+start_remote_host label-printer 20 94:fb:29:3e:70:20 l2 -netbios ZT411-LINE2
+# It is on the scan exclusion list by the time the target is added, so
+# nothing is sent to it: it is heard only because it announces itself.
+start_remote_host serial-srv "${EXCLUDED_IP##*.}" 00:90:e8:6a:14:30 l2 -announce -interval 2s
 
 # What the recorder runs once the scan is done, and between the export and the
 # compare.
@@ -312,6 +363,12 @@ RECORDER_ARGS=(
 	-after-scan "$SPOOF_CMD"
 	-change "$CHANGE_CMD"
 	-change-ip "$NEWCOMER_IP"
+	-exclude "$EXCLUDED_IP  # serial server, do not probe"
+	-ssh-name "$SSH_TARGET"
+	-ssh-address "$SSH_TARGET_IP"
+	-ssh-user "$SSH_USER"
+	-ssh-password "$SSH_PASSWORD"
+	-ssh-expect "$REMOTE_IPS"
 )
 if [ -n "$SCENES" ]; then
 	RECORDER_ARGS+=(-scenes "$SCENES")
