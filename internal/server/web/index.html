@@ -6695,7 +6695,11 @@ function renderHostsTable() {
             idx++;
             const conf = conflictMap[h.ip];
             let mvCell, badge = '', rowClass = '';
-            if (conf) {
+            if (conf && conf.kind === 'likely') {
+              // A probable VIP / bond is not marked as a collision, as on the IP conflict tab.
+              mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
+              badge = ' <span class="text-cyan" style="font-size:11px;font-weight:600" title="' + escAttr(t('conflict_reason_' + (conf.reason||''))) + '">[' + esc(t('conflict_likely')) + ']</span>';
+            } else if (conf) {
               mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
               badge = ' <span class="text-danger" style="font-size:11px;font-weight:600">[Conflicted]</span>';
               rowClass = ' class="severity-critical"';
@@ -6718,7 +6722,11 @@ function renderHostsTable() {
           idx++;
           const conf = conflictMap[h.ip];
           let mvCell, badge = '', rowClass = '';
-          if (conf) {
+          if (conf && conf.kind === 'likely') {
+            // A probable VIP / bond is not marked as a collision, as on the IP conflict tab.
+            mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
+            badge = ' <span class="text-cyan" style="font-size:11px;font-weight:600" title="' + escAttr(t('conflict_reason_' + (conf.reason||''))) + '">[' + esc(t('conflict_likely')) + ']</span>';
+          } else if (conf) {
             mvCell = mvPairs(conf.macs||[], conf.vendors||[]);
             badge = ' <span class="text-danger" style="font-size:11px;font-weight:600">[Conflicted]</span>';
             rowClass = ' class="severity-critical"';
