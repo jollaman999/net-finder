@@ -2036,6 +2036,9 @@ const i18n = {
     conflict_reason_oui_pair: 'Same vendor pair conflicts across multiple IPs - a systematic multi-NIC or VIP deployment, not random collisions.',
     conflict_reason_neutron: 'OpenStack (fa:16:3e) VM MAC alongside another responder - an SDN/overlay ARP responder.',
     conflict_reason_all_laa: 'All MACs are locally-administered (virtual NICs) - likely a VM or bond, not a physical collision.',
+    conflict_reason_same_host: 'Each MAC was asked directly and the TCP timestamps of their replies run on one clock, so they are taken for one host with several NICs, not a collision.',
+    samehost_same: 'same host (one TCP clock)',
+    samehost_different: 'different hosts (TCP clocks differ)',
     empty_dhcp: 'No DHCP servers detected.',
     empty_hsrp: 'No HSRP packets detected.',
     empty_vrrp: 'No VRRP packets detected.',
@@ -2579,6 +2582,9 @@ const i18n = {
     conflict_reason_oui_pair: '같은 벤더 쌍이 여러 IP에서 충돌 - 체계적인 다중 NIC/VIP 배치. 무작위 충돌 아님.',
     conflict_reason_neutron: 'OpenStack(fa:16:3e) VM MAC + 다른 응답기 - SDN/오버레이 ARP responder.',
     conflict_reason_all_laa: '모든 MAC이 로컬 관리 주소(가상 NIC) - VM/본딩일 가능성. 물리적 충돌 아님.',
+    conflict_reason_same_host: 'MAC 마다 직접 물어본 응답의 TCP 타임스탬프가 한 시계로 맞아, NIC 여럿인 한 장비로 봅니다. 충돌로 보지 않습니다.',
+    samehost_same: '같은 장비(TCP 시계 같음)',
+    samehost_different: '다른 장비(TCP 시계 다름)',
     empty_dhcp: 'DHCP 서버가 감지되지 않았습니다.',
     empty_hsrp: 'HSRP 패킷이 감지되지 않았습니다.',
     empty_vrrp: 'VRRP 패킷이 감지되지 않았습니다.',
@@ -3122,6 +3128,9 @@ const i18n = {
     conflict_reason_oui_pair: '同じベンダーの組み合わせが複数IPで競合 - 体系的なマルチNIC/VIP構成。ランダムな競合ではありません。',
     conflict_reason_neutron: 'OpenStack(fa:16:3e)のVM MACと別の応答者 - SDN/オーバーレイのARPレスポンダー。',
     conflict_reason_all_laa: 'すべてのMACがローカル管理アドレス(仮想NIC) - VM/ボンディングの可能性。物理的な競合ではありません。',
+    conflict_reason_same_host: '各MACに直接問い合わせた応答のTCPタイムスタンプが1つの時計で説明できるため、複数NICを持つ1台の機器とみなします。競合とはみなしません。',
+    samehost_same: '同じ機器(TCP 時計が同じ)',
+    samehost_different: '別の機器(TCP 時計が異なる)',
     empty_dhcp: 'DHCPサーバーは検出されていません。',
     empty_hsrp: 'HSRPパケットは検出されていません。',
     empty_vrrp: 'VRRPパケットは検出されていません。',
@@ -3665,6 +3674,9 @@ const i18n = {
     conflict_reason_oui_pair: '同一厂商组合在多个IP上冲突 - 系统性的多网卡/VIP部署，并非随机冲突。',
     conflict_reason_neutron: 'OpenStack(fa:16:3e)虚拟机MAC与另一响应者 - SDN/覆盖网络的ARP响应器。',
     conflict_reason_all_laa: '所有MAC均为本地管理地址(虚拟网卡) - 可能是虚拟机/绑定，并非物理冲突。',
+    conflict_reason_same_host: '逐个直接询问各MAC，其应答的TCP时间戳出自同一时钟，因此视为一台拥有多块网卡的设备，不视为冲突。',
+    samehost_same: '同一设备(TCP 时钟相同)',
+    samehost_different: '不同设备(TCP 时钟不同)',
     empty_dhcp: '未检测到DHCP服务器。',
     empty_hsrp: '未检测到HSRP数据包。',
     empty_vrrp: '未检测到VRRP数据包。',
@@ -6709,6 +6721,7 @@ function renderHostsTable() {
             } else {
               mvCell = `<div class="mv-pair"><span class="mv-mac">${esc(h.mac)}</span><span>${esc(h.vendor)}</span></div>`;
             }
+            if (conf) badge += sameHostBadge(conf, false);
             if (h.excluded) badge += excludedBadge();
             badge += sshSourcesBadge(h);
             const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
@@ -6736,6 +6749,7 @@ function renderHostsTable() {
           } else {
             mvCell = `<div class="mv-pair"><span class="mv-mac">${esc(h.mac)}</span><span>${esc(h.vendor)}</span></div>`;
           }
+          if (conf) badge += sameHostBadge(conf, false);
           if (h.excluded) badge += excludedBadge();
           badge += sshSourcesBadge(h);
           const hnExp = expandedHostnames.has(h.ip) ? ' expanded' : '';
@@ -6748,6 +6762,18 @@ function renderHostsTable() {
   }
   setHTML(tbody, html);
   updateSortArrows('hosts-table');
+}
+
+// sameHostBadge shows what asking each MAC of a conflicting address directly
+// found: one device or several. Nothing while unknown or not checked. pill
+// picks the conflict tab's badge over the host list's bracketed mark.
+function sameHostBadge(c, pill) {
+  if (c.sameHost !== 'same' && c.sameHost !== 'different') return '';
+  const same = c.sameHost === 'same';
+  const label = esc(t(same ? 'samehost_same' : 'samehost_different'));
+  const title = escAttr(c.sameHostNote || '');
+  if (pill) return `<span class="alert-badge ${same ? 'text-cyan' : 'badge-danger'}" title="${title}">${label}</span> `;
+  return ` <span class="${same ? 'text-cyan' : 'text-danger'}" style="font-size:11px;font-weight:600" title="${title}">[${label}]</span>`;
 }
 
 // -- Conflicts table (grouped) --
@@ -6799,6 +6825,7 @@ function renderConflictsTable() {
           const reason = t('conflict_reason_' + (c.reason||''));
           badge = `<span class="alert-badge badge-warning" title="${escAttr(reason)}">${esc(t('conflict_likely'))}</span> `;
         }
+        badge += sameHostBadge(c, true);
         html += `<tr class="${rowClass}"><td>${esc(c.ip)}</td><td class="hostname-cell${hnExp}"><span class="hn" onclick="toggleHostname(this.parentElement,'${escJs(c.ip)}')" title="${escAttr(c.hostname||'')}">${hn}</span></td><td colspan="2">${badge}${mvPairs(c.macs||[], c.vendors||[])}</td></tr>`;
       }
     }

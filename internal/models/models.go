@@ -76,9 +76,14 @@ type ConflictEntry struct {
 	// Kind classifies the multi-MAC entry: "conflict" (a genuine, likely-accidental
 	// IP collision) or "likely" (a probable VIP/bond/SDN pattern, not a real
 	// collision). Reason is a machine code for the "likely" verdict (see
-	// classifyConflicts): shared_mac, oui_pair, neutron, all_laa.
+	// classifyConflicts): same_host, shared_mac, oui_pair, neutron, all_laa.
 	Kind   string `json:"kind,omitempty"`
 	Reason string `json:"reason,omitempty"`
+	// SameHost is what asking each MAC directly found (IPv4 on our own link
+	// only): "same" (one machine), "different" (separate machines) or
+	// "unknown"; empty while not checked. SameHostNote says what it rests on.
+	SameHost     string `json:"sameHost,omitempty"`
+	SameHostNote string `json:"sameHostNote,omitempty"`
 }
 
 // ConflictResolvedEntry represents a resolved IP conflict

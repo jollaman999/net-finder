@@ -129,6 +129,9 @@ type Scanner struct {
 
 	// What the SSH targets see (ssh_observe.go), guarded by state.Mu.
 	ssh sshState
+
+	// Same-host checks of IPv4 conflicts (samehost.go).
+	sameHost sameHostState
 }
 
 // bgScanBegin/bgScanEnd bracket a background scan task; bgScanning reports
@@ -157,7 +160,7 @@ func (s *Scanner) bgScanning() bool {
 func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 	localMAC net.HardwareAddr, subnets, subnetsV6 []*net.IPNet,
 	ipMode models.IPMode, alertMgr *alert.AlertManager) *Scanner {
-	return &Scanner{
+	s := &Scanner{
 		iface:         iface,
 		localIP:       localIP,
 		localMAC:      localMAC,
@@ -181,6 +184,9 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 		hostMissCount:       make(map[string]int),
 		subnetIDs:           protocol.NewSubnetIdentityStore(),
 	}
+	s.sameHost.init()
+	s.sameHost.check = s.probeSameHost
+	return s
 }
 
 // Start begins a new scan. A scan phase already in progress is left alone; a
@@ -644,6 +650,15 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.hostMissCount = make(map[string]int)
 	s.hostMissMu.Unlock()
 
+	// Checks queued by an earlier generation are dropped with it; the
+	// conflicts found anew queue theirs again.
+	s.sameHost.mu.Lock()
+	s.sameHost.queue = nil
+	s.sameHost.queued = make(map[string]bool)
+	s.sameHost.gen = gen
+	s.sameHost.mu.Unlock()
+	go s.sameHostLoop(gen, bg)
+
 	s.state.Mu.Lock()
 	s.emailedARPKeys = make(map[string]time.Time)
 	s.emailedNDPKeys = make(map[string]time.Time)
@@ -1005,6 +1020,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		sorted[ipIndex[h.IP]] = h
 	}
 
+	s.sameHostSync(conflicts, nil)
 	classifyConflicts(conflicts, sorted)
 	if !s.writeResult(gen, func() {
 		s.arpResult = result
@@ -1060,7 +1076,7 @@ func (s *Scanner) reclassifyAndAlert(gen uint64, addedIPs map[string]bool) {
 		s.state.Mu.Unlock()
 		return
 	}
-	classifyConflicts(s.state.Conflicts, s.state.Hosts)
+	s.classifyLocked(s.state.Conflicts, s.state.Hosts)
 	var realAdded []models.ConflictEntry
 	for _, c := range s.state.Conflicts {
 		if addedIPs[c.IP] && c.Kind == "conflict" {
@@ -1473,6 +1489,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 				}
 			}
 			openMap := protocol.SYNScanIPv4(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
+			s.noteOpenPorts(batch, openMap)
 			for _, ipStr := range batch {
 				if bgStopped() {
 					break
@@ -2346,7 +2363,7 @@ func (s *Scanner) addConflicts(gen uint64, conflicts []models.ConflictEntry) []m
 	// kind/reason labels are set the moment a conflict is added, independent of
 	// any slower downstream work (e.g. hostname resolution).
 	if len(added) > 0 {
-		classifyConflicts(s.state.Conflicts, s.state.Hosts)
+		s.classifyLocked(s.state.Conflicts, s.state.Hosts)
 	}
 	return added
 }
@@ -2354,6 +2371,10 @@ func (s *Scanner) addConflicts(gen uint64, conflicts []models.ConflictEntry) []m
 // classifyConflicts labels each multi-MAC entry as a genuine "conflict" or a
 // "likely" VIP/bond/SDN pattern, using cross-IP signals so systematic setups are
 // not reported as accidental IP collisions. It mutates entries in place.
+//
+// A same-host check (samehost.go) settles it when it found an answer: "same"
+// makes the entry "likely" with reason same_host, "different" makes it a
+// "conflict" whatever the signals below say.
 //
 // Downgrade signals (strongest first):
 //   - shared_mac: a MAC also answers for another IP -> one host holds several IPs
@@ -2444,6 +2465,10 @@ func classifyConflicts(conflicts []models.ConflictEntry, hosts []models.HostEntr
 		}
 
 		switch {
+		case c.SameHost == protocol.SameHostSame:
+			c.Kind, c.Reason = "likely", "same_host"
+		case c.SameHost == protocol.SameHostDifferent:
+			c.Kind, c.Reason = "conflict", ""
 		case sharedMAC:
 			c.Kind, c.Reason = "likely", "shared_mac"
 		case sharedPair:
@@ -3225,7 +3250,7 @@ func (s *Scanner) reclassifyLive(currentMACs map[string]map[string]bool, now tim
 	for _, c := range s.state.Conflicts {
 		was[c.IP] = c.Kind
 	}
-	classifyConflicts(s.state.Conflicts, live)
+	s.classifyLocked(s.state.Conflicts, live)
 	pruneMailed(s.emailedFlipKeys, now)
 	var flipped []models.ConflictEntry
 	for _, c := range s.state.Conflicts {
@@ -3345,7 +3370,7 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 								Vendors: conflictVendors,
 								Subnet:  a.Subnet,
 							})
-							classifyConflicts(s.state.Conflicts, s.state.Hosts)
+							s.classifyLocked(s.state.Conflicts, s.state.Hosts)
 						}
 					}
 					if mailDue(s.emailedARPKeys, key, time.Now()) {

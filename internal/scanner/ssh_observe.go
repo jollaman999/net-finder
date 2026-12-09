@@ -431,7 +431,7 @@ func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *ssh
 		}
 	}
 	if len(ch.opened) > 0 {
-		classifyConflicts(s.state.Conflicts, s.state.Hosts)
+		s.classifyLocked(s.state.Conflicts, s.state.Hosts)
 	}
 	if len(ch.adopted) > 0 {
 		ips := make([]string, len(ch.adopted))
@@ -509,7 +509,7 @@ func (s *Scanner) keepSSHConflictsLocked(prev []models.ConflictEntry) {
 		}
 	}
 	if carried {
-		classifyConflicts(s.state.Conflicts, s.state.Hosts)
+		s.classifyLocked(s.state.Conflicts, s.state.Hosts)
 	}
 }
 
