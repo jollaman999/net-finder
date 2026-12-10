@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -126,6 +128,75 @@ func TestReport(t *testing.T) {
 	a.askName(net.ParseIP("192.0.2.21"), "eth0")
 	if len(a.names) != 0 {
 		t.Fatal("asked again within askAgain")
+	}
+}
+
+// A host seen on an interface that only leads inside the target is not
+// sent, whichever way it was seen.
+func TestReportSkipsInternal(t *testing.T) {
+	a, buf := testAgent(t, false)
+	a.apply(agentproto.Config{})
+	s := newIfaceSet(a.ifs.Load().list)
+	s.internal["br-test"] = true
+	a.ifs.Store(s)
+	a.report(sighting{IP: net.ParseIP("203.0.113.2").To4(), MAC: macB, Via: agentproto.ViaNeigh}, "br-test")
+	a.report(sighting{IP: net.ParseIP("2001:db8::2"), MAC: macB, Via: agentproto.ViaNDP}, "br-test")
+	a.report(sighting{IP: net.ParseIP("192.0.2.20").To4(), MAC: macB, Via: agentproto.ViaNeigh}, "eth0")
+	var got []string
+	for _, e := range readEvents(t, buf) {
+		if e.Type == agentproto.TypeHost {
+			got = append(got, e.Host.IP+"@"+e.Host.Iface)
+		}
+	}
+	if strings.Join(got, ",") != "192.0.2.20@eth0" {
+		t.Fatalf("hosts sent: %v", got)
+	}
+}
+
+// readIfaces leaves out an interface sysfs shows as a bridge with no port
+// that leads out, and a port of such a bridge, and names the bridge in
+// internal with its port. The test makes the first interface that is up here such a
+// bridge and the second one its port.
+func TestReadIfacesSkipsInternal(t *testing.T) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up []string
+	for _, ifi := range ifs {
+		if ifi.Flags&net.FlagLoopback == 0 && ifi.Flags&net.FlagUp != 0 {
+			up = append(up, ifi.Name)
+		}
+	}
+	if len(up) < 2 {
+		t.Skip("fewer than two interfaces up here")
+	}
+	br, port := up[0], up[1]
+	root := t.TempDir()
+	for _, d := range []string{br + "/bridge", br + "/brif/" + port, port + "/brport"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../"+br, filepath.Join(root, port, "master")); err != nil {
+		t.Fatal(err)
+	}
+	old := sysNet
+	sysNet = root
+	t.Cleanup(func() { sysNet = old })
+
+	s, err := readIfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The port is named too, so that a neighbour entry on it is not sent.
+	if !s.internal[br] || !s.internal[port] {
+		t.Fatalf("internal: %v", s.internal)
+	}
+	for _, e := range s.events() {
+		if e.Iface.Name == br || e.Iface.Name == port {
+			t.Fatalf("%s told as an interface", e.Iface.Name)
+		}
 	}
 }
 

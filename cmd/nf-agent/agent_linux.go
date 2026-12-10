@@ -182,7 +182,7 @@ func (a *agent) refreshIfaces() {
 func (a *agent) report(s sighting, dev string) {
 	ifs := a.ifs.Load()
 	ip := s.IP.String()
-	if ifs.own[ip] {
+	if ifs.own[ip] || ifs.internal[dev] {
 		return
 	}
 	h := agentproto.Host{IP: ip, Iface: dev, Via: s.Via, Name: s.Name, OnLink: ifs.onLink(s.IP, dev)}

@@ -13,9 +13,26 @@ import (
 	"strconv"
 	"strings"
 
+	"net-finder/internal/ifclass"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
 )
+
+// internalIface reports whether the interface named name only leads inside
+// this host (ifclass.Internal). Replaced in tests.
+var internalIface = func(name string) (bool, string) {
+	return ifclass.Internal(ifclass.Root, name)
+}
+
+// skipInternal reports whether the automatic choice of an interface passes
+// over the one named name, because it only leads inside this host.
+func skipInternal(name string) bool {
+	in, why := internalIface(name)
+	if in {
+		logx.Infof("Interface %s is not chosen automatically: %s, so it only leads inside this host", name, why)
+	}
+	return in
+}
 
 func GetInterface(name string) (*net.Interface, error) {
 	if name != "" {
@@ -34,7 +51,7 @@ func GetInterface(name string) (*net.Interface, error) {
 		if iface.Flags&net.FlagUp == 0 {
 			continue
 		}
-		if len(iface.HardwareAddr) == 0 {
+		if len(iface.HardwareAddr) == 0 || skipInternal(iface.Name) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -247,17 +264,22 @@ func GroupMACsByDevice(macs []net.HardwareAddr) [][]net.HardwareAddr {
 // a gateway on the interface named ifaceName: routed subnets that are reached
 // past a router and so never show up in ARP on the link. Default routes,
 // on-link routes, host routes (/31, /32) and networks wider than a sweep
-// covers are left out.
+// covers are left out, and so is one that overlaps the on-link subnet of an
+// interface that only leads inside this host (a docker bridge, say), unless
+// ifaceName is such an interface itself.
 func RoutedSubnets(ifaceName string) []*net.IPNet {
 	f, err := os.Open("/proc/net/route")
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	return parseRoutedSubnets(f, ifaceName)
+	return parseRoutedSubnets(f, ifaceName, func(name string) bool {
+		in, _ := internalIface(name)
+		return in
+	})
 }
 
-func parseRoutedSubnets(r io.Reader, ifaceName string) []*net.IPNet {
+func parseRoutedSubnets(r io.Reader, ifaceName string, internal func(string) bool) []*net.IPNet {
 	const rtfReject = 0x0200
 	hexIP := func(s string) net.IP {
 		b, err := hex.DecodeString(s)
@@ -268,13 +290,31 @@ func parseRoutedSubnets(r io.Reader, ifaceName string) []*net.IPNet {
 		return net.IPv4(b[3], b[2], b[1], b[0]).To4()
 	}
 
-	var out []*net.IPNet
+	var out, inside []*net.IPNet
 	seen := make(map[string]bool)
+	checked := make(map[string]bool) // interface name -> internal
+	isInternal := func(name string) bool {
+		in, ok := checked[name]
+		if !ok {
+			in = internal(name)
+			checked[name] = in
+		}
+		return in
+	}
 	sc := bufio.NewScanner(r)
 	sc.Scan() // header
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
-		if len(f) < 8 || f[0] != ifaceName {
+		if len(f) < 8 {
+			continue
+		}
+		if f[0] != ifaceName {
+			// The on-link subnets of internal interfaces.
+			if f[2] == "00000000" && isInternal(f[0]) {
+				if dst, mask := hexIP(f[1]), hexIP(f[7]); dst != nil && mask != nil && !dst.IsUnspecified() {
+					inside = append(inside, &net.IPNet{IP: dst.Mask(net.IPMask(mask)), Mask: net.IPMask(mask)})
+				}
+			}
 			continue
 		}
 		dst, gw, mask := hexIP(f[1]), hexIP(f[2]), hexIP(f[7])
@@ -294,7 +334,28 @@ func parseRoutedSubnets(r io.Reader, ifaceName string) []*net.IPNet {
 			out = append(out, sn)
 		}
 	}
-	return out
+	if len(inside) == 0 || isInternal(ifaceName) {
+		return out
+	}
+	kept := out[:0]
+	for _, sn := range out {
+		if n := overlapping(sn, inside); n != nil {
+			logx.Infof("Routed subnet %s is left out: it overlaps %s, a subnet that only leads inside this host", sn, n)
+			continue
+		}
+		kept = append(kept, sn)
+	}
+	return kept
+}
+
+// overlapping is the first of nets that shares an address with sn, or nil.
+func overlapping(sn *net.IPNet, nets []*net.IPNet) *net.IPNet {
+	for _, n := range nets {
+		if n.Contains(sn.IP) || sn.Contains(n.IP) {
+			return n
+		}
+	}
+	return nil
 }
 
 // GetDefaultGateway reads the default gateway from /proc/net/route
@@ -348,16 +409,22 @@ func GetInterfaceForMode(name string, mode models.IPMode) (*net.Interface, error
 	// or VM taps that is rarely the right one - a libvirt virbr0 sitting at
 	// index 2 beats the real NIC at index 11 and the scan sweeps an empty
 	// /24 instead.
+	// One that only leads inside this host (a docker or libvirt NAT
+	// bridge) is passed over; -i still picks it.
+	suits := make([]bool, len(ifaces))
+	for i := range ifaces {
+		suits[i] = ifaceSuitsMode(&ifaces[i], mode) && !skipInternal(ifaces[i].Name)
+	}
 	if def := DefaultRouteInterface(); def != "" {
 		for i := range ifaces {
-			if ifaces[i].Name == def && ifaceSuitsMode(&ifaces[i], mode) {
+			if ifaces[i].Name == def && suits[i] {
 				return &ifaces[i], nil
 			}
 		}
 	}
 
 	for i := range ifaces {
-		if ifaceSuitsMode(&ifaces[i], mode) {
+		if suits[i] {
 			return &ifaces[i], nil
 		}
 	}
