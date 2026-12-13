@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -690,6 +691,77 @@ func TestReload(t *testing.T) {
 		t.Errorf("the old id has a status")
 	}
 	r.waitState(list[0].ID, StateCollecting)
+}
+
+// Two Reloads that overlap, one that read the targets before a target was
+// turned off and one that read them after, leave the target off: the older
+// one must not put back what it read once the newer one is done.
+func TestOverlappingReloadsKeepTheStoredState(t *testing.T) {
+	h := newFakeHost(t, fakeLinux)
+	r := newRig(t)
+	id := r.add("a", h, sshtarget.KindLinux, true)
+	r.run()
+	r.waitState(id, StateCollecting)
+
+	var reads atomic.Int32
+	release := make(chan struct{})
+	secondRead := make(chan struct{}, 1)
+	r.m.afterRead = func() {
+		if reads.Add(1) == 1 {
+			<-release
+			return
+		}
+		select {
+		case secondRead <- struct{}{}:
+		default:
+		}
+	}
+
+	older := make(chan struct{})
+	go func() {
+		defer close(older)
+		r.m.Reload()
+	}()
+	eventually(t, "the first Reload to read the targets", func() bool { return reads.Load() == 1 }, nil)
+
+	in := sshtarget.Input{Name: "a", Address: "127.0.0.1", Port: h.port(), User: "ops",
+		Password: testPassword, Kind: sshtarget.KindLinux, Enabled: false}
+	if _, err := r.st.Update(id, in); err != nil {
+		t.Fatal(err)
+	}
+	newer := make(chan struct{})
+	go func() {
+		defer close(newer)
+		r.m.Reload()
+	}()
+	// Let the second Reload finish first when nothing makes it wait for
+	// the first one.
+	select {
+	case <-secondRead:
+		<-newer
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	<-older
+	<-newer
+
+	stored, err := r.st.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Enabled {
+		t.Fatalf("the store has the target on")
+	}
+	r.m.mu.Lock()
+	e := r.m.entries[id]
+	enabled, running := e.enabled, e.w != nil
+	r.m.mu.Unlock()
+	if enabled || running {
+		t.Errorf("stored off, the Manager has enabled=%v and a goroutine running=%v", enabled, running)
+	}
+	if st, _ := r.m.Status(id); st.State != StateStopped || st.Message != "the target is turned off" {
+		t.Errorf("status: %+v", st)
+	}
 }
 
 // Test finds out what a target is without running anything on it.

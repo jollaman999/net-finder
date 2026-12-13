@@ -143,6 +143,14 @@ type Manager struct {
 
 	timing   timing
 	agentFor func(unameM string) ([]byte, string, bool)
+	// afterRead, when set, runs in Reload between reading the targets and
+	// putting them in effect. Tests use it to hold a Reload there.
+	afterRead func()
+
+	// reloadMu makes one Reload wait for another to finish, so the targets
+	// read last are also the ones put in effect last. It is taken before mu
+	// and held while the store is read; mu is not.
+	reloadMu sync.Mutex
 
 	mu      sync.Mutex
 	ctx     context.Context // set by Run; nil before it
@@ -266,6 +274,8 @@ func (m *Manager) idleReason(e *entry) string {
 // has the scanner forget what those saw. It is to be called after anything
 // changes the stored targets.
 func (m *Manager) Reload() {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
 	list, err := m.store.List()
 	if err != nil {
 		logx.Errorf("SSH collection: %v", err)
@@ -279,6 +289,9 @@ func (m *Manager) Reload() {
 	byID := make(map[uint]sshtarget.Target, len(list))
 	for _, t := range list {
 		byID[t.ID] = t
+	}
+	if m.afterRead != nil {
+		m.afterRead()
 	}
 
 	m.mu.Lock()
