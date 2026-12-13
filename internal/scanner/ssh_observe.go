@@ -93,18 +93,21 @@ func (st *sshState) init() {
 
 // sshChanges is what an SSH update did that is acted on once state.Mu is
 // released. conflicts holds copies of the conflicts it opened that are to
-// be mailed, as they were classified then.
+// be mailed, as they were classified then. The scan puts its mails in one
+// too, the DHCP and DHCPv6 servers it found among them.
 type sshChanges struct {
 	added     []models.HostEntry
 	adopted   []models.HostEntry
 	opened    map[string]bool
 	resolved  []models.ConflictResolvedEntry
 	conflicts []models.ConflictEntry
+	dhcp      []models.DHCPServerJSON
+	dhcpv6    []models.DHCPv6ServerJSON
 }
 
 // mails reports whether ch has anything to mail.
 func (ch sshChanges) mails() bool {
-	return len(ch.added) > 0 || len(ch.conflicts) > 0 || len(ch.resolved) > 0
+	return len(ch.added) > 0 || len(ch.conflicts) > 0 || len(ch.resolved) > 0 || len(ch.dhcp) > 0 || len(ch.dhcpv6) > 0
 }
 
 // mailMACs returns the MACs the mails of ch name.
@@ -118,6 +121,12 @@ func (ch sshChanges) mailMACs() []string {
 	}
 	for _, e := range ch.resolved {
 		out = append(append(out, e.CurrentMAC), e.PrevMACs...)
+	}
+	for _, d := range ch.dhcp {
+		out = append(out, d.ServerMAC)
+	}
+	for _, d := range ch.dhcpv6 {
+		out = append(out, d.ServerMAC)
 	}
 	return out
 }
@@ -278,8 +287,9 @@ func (s *Scanner) sendSSHMails() {
 
 // sendSSHMail sends the mails of ch, with the vendors the lookups found by
 // now in place of Unknown: the hosts it added, the conflicts it opened and
-// the ones it resolved. Each goes from a goroutine of its own, so an SMTP
-// server that does not answer holds none of the others.
+// the ones it resolved, and the DHCP and DHCPv6 servers. Each goes from a
+// goroutine of its own, so an SMTP server that does not answer holds none of
+// the others.
 func (s *Scanner) sendSSHMail(ch sshChanges) {
 	db := s.ouiDB()
 	vendor := func(mac, v string) string {
@@ -320,6 +330,14 @@ func (s *Scanner) sendSSHMail(ch sshChanges) {
 		e.CurrentVendor = vendor(e.CurrentMAC, e.CurrentVendor)
 		e.PrevVendors = vendors(e.PrevMACs, e.PrevVendors)
 	}
+	dhcp := slices.Clone(ch.dhcp)
+	for i := range dhcp {
+		dhcp[i].Vendor = vendor(dhcp[i].ServerMAC, dhcp[i].Vendor)
+	}
+	dhcpv6 := slices.Clone(ch.dhcpv6)
+	for i := range dhcpv6 {
+		dhcpv6[i].Vendor = vendor(dhcpv6[i].ServerMAC, dhcpv6[i].Vendor)
+	}
 	am := s.alertMgr
 	if len(added) > 0 {
 		go am.SendHostAlerts(added)
@@ -329,6 +347,12 @@ func (s *Scanner) sendSSHMail(ch sshChanges) {
 	}
 	if len(resolved) > 0 {
 		go am.SendConflictResolvedAlerts(resolved)
+	}
+	if len(dhcp) > 0 {
+		go am.SendDHCPAlerts(dhcp)
+	}
+	if len(dhcpv6) > 0 {
+		go am.SendDHCPv6Alerts(dhcpv6)
 	}
 }
 

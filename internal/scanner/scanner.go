@@ -927,7 +927,8 @@ func (s *Scanner) isSelf(ip string) bool {
 // scanner does not answer its own ARP or NDP probes, so without this it is
 // missing from the host list it shows. Of the IPv6 addresses the global one
 // is used when there is one, as the NDP results drop a host's link-local
-// address when it has a global one.
+// address when it has a global one. Its vendor is what is known without
+// asking online; the caller looks the rest up as for the hosts it lists.
 func (s *Scanner) selfHost(v int) (models.HostEntry, bool) {
 	ip := s.localIP
 	if v == 6 {
@@ -945,7 +946,7 @@ func (s *Scanner) selfHost(v int) (models.HostEntry, bool) {
 	}
 	vendor := "Unknown"
 	if db := s.ouiDB(); db != nil {
-		vendor = db.Lookup(s.localMAC)
+		vendor, _ = db.LookupCached(s.localMAC)
 	}
 	return models.HostEntry{
 		IP:        ip.String(),
@@ -958,12 +959,16 @@ func (s *Scanner) selfHost(v int) (models.HostEntry, bool) {
 
 // processARPResults converts ARPResult into Hosts and Conflicts
 // All discovered IPs go into Hosts. Only real conflicts (not bonds) go into Conflicts.
+// Vendors only an online lookup knows are listed as Unknown and looked up in
+// the background, and the mails wait for them.
 func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 	result.Mu.Lock()
 	defer result.Mu.Unlock()
 
 	var hosts []models.HostEntry
 	var conflicts []models.ConflictEntry
+	vendors, unknown := s.scanVendors(result.Entries, true)
+	db := s.ouiDB()
 
 	for ipStr, macs := range result.Entries {
 		ip := net.ParseIP(ipStr)
@@ -971,10 +976,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 
 		// First MAC for host entry
 		mac := macs[0]
-		vendor := "Unknown"
-		if db := s.ouiDB(); db != nil {
-			vendor = db.Lookup(mac)
-		}
+		vendor := vendors[mac.String()]
 
 		// Every IP goes into the host list
 		host := models.HostEntry{
@@ -994,8 +996,8 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 			var vendorStrs []string
 			for _, m := range macs {
 				macStrs = append(macStrs, m.String())
-				if db := s.ouiDB(); db != nil {
-					vendorStrs = append(vendorStrs, db.Lookup(m))
+				if db != nil {
+					vendorStrs = append(vendorStrs, vendors[m.String()])
 				}
 			}
 
@@ -1042,6 +1044,10 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 	s.state.Mu.RUnlock()
 	s.sameHostSync(conflicts, nil, seenBy)
 	classifyConflicts(conflicts, sorted)
+	// Send alerts for discovered hosts (the scanner itself is not one), and
+	// only for genuine conflicts, not VIP/bond/SDN patterns.
+	mail := sshChanges{added: alertHosts, conflicts: filterRealConflicts(conflicts)}
+	var m *sshMail
 	if !s.writeResult(gen, func() {
 		s.arpResult = result
 		// Preserve hosts from other IP versions (e.g. IPv6 from NDP), and
@@ -1060,20 +1066,11 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		prev := s.state.Conflicts
 		s.state.Conflicts = conflicts
 		s.keepSSHConflictsLocked(prev)
+		m = s.queueSSHMailLocked(mail)
 	}) {
 		return
 	}
-
-	// Send alerts for discovered hosts (the scanner itself is not one)
-	if s.alertMgr != nil && len(alertHosts) > 0 {
-		go s.alertMgr.SendHostAlerts(alertHosts)
-	}
-
-	// Send alerts only for genuine conflicts, not VIP/bond/SDN patterns.
-	realConflicts := filterRealConflicts(conflicts)
-	if s.alertMgr != nil && len(realConflicts) > 0 {
-		go s.alertMgr.SendConflictAlerts(realConflicts)
-	}
+	s.lookupScanVendors(gen, hostIPs(sorted), unknown, m)
 }
 
 // filterRealConflicts returns only the entries classified as genuine conflicts.
@@ -1096,6 +1093,17 @@ func (s *Scanner) reclassifyAndAlert(gen uint64, addedIPs map[string]bool) {
 		s.state.Mu.Unlock()
 		return
 	}
+	realAdded := s.reclassifyLocked(addedIPs)
+	s.state.Mu.Unlock()
+	if len(realAdded) > 0 && s.alertMgr != nil {
+		go s.alertMgr.SendConflictAlerts(realAdded)
+	}
+}
+
+// reclassifyLocked is the classification of reclassifyAndAlert for a caller
+// that holds s.state.Mu. It returns the conflicts at addedIPs that remain
+// genuine ones.
+func (s *Scanner) reclassifyLocked(addedIPs map[string]bool) []models.ConflictEntry {
 	s.classifyLocked(s.state.Conflicts, s.state.Hosts)
 	var realAdded []models.ConflictEntry
 	for _, c := range s.state.Conflicts {
@@ -1103,14 +1111,18 @@ func (s *Scanner) reclassifyAndAlert(gen uint64, addedIPs map[string]bool) {
 			realAdded = append(realAdded, c)
 		}
 	}
-	s.state.Mu.Unlock()
-	if len(realAdded) > 0 && s.alertMgr != nil {
-		go s.alertMgr.SendConflictAlerts(realAdded)
-	}
+	return realAdded
 }
 
 // processDHCPResults converts DHCPServerInfo to DHCPServerJSON
 func (s *Scanner) processDHCPResults(gen uint64, servers []models.DHCPServerInfo) {
+	var macs []string
+	for _, srv := range servers {
+		if srv.ServerMAC != nil {
+			macs = append(macs, srv.ServerMAC.String())
+		}
+	}
+	vendors, unknown := s.sshVendors(macs)
 	var result []models.DHCPServerJSON
 	for _, srv := range servers {
 		entry := models.DHCPServerJSON{
@@ -1121,8 +1133,8 @@ func (s *Scanner) processDHCPResults(gen uint64, servers []models.DHCPServerInfo
 		}
 		if srv.ServerMAC != nil {
 			entry.ServerMAC = srv.ServerMAC.String()
-			if db := s.ouiDB(); db != nil {
-				entry.Vendor = db.Lookup(srv.ServerMAC)
+			if s.ouiDB() != nil {
+				entry.Vendor = vendors[entry.ServerMAC]
 			}
 		}
 		if srv.OfferedIP != nil {
@@ -1140,14 +1152,15 @@ func (s *Scanner) processDHCPResults(gen uint64, servers []models.DHCPServerInfo
 		result = append(result, entry)
 	}
 
-	if !s.writeResult(gen, func() { s.state.DHCPServers = result }) {
+	// Send alerts for detected DHCP servers, once their vendors are known.
+	var m *sshMail
+	if !s.writeResult(gen, func() {
+		s.state.DHCPServers = result
+		m = s.queueSSHMailLocked(sshChanges{dhcp: result})
+	}) {
 		return
 	}
-
-	// Send alerts for detected DHCP servers
-	if s.alertMgr != nil && len(result) > 0 {
-		go s.alertMgr.SendDHCPAlerts(result)
-	}
+	s.lookupScanVendors(gen, nil, unknown, m)
 }
 
 // resolveHostnames resolves DNS PTR for all discovered hosts.
@@ -2070,6 +2083,113 @@ func (s *Scanner) watchVendorFound(ips map[string]bool, macs []string, vendor st
 	}
 }
 
+// scanVendors returns the vendor of each MAC in entries, and of the
+// scanner's own MAC when self is set, as far as the OUI database knows it
+// without asking online, and the MACs only an online lookup could tell, by
+// prefix.
+func (s *Scanner) scanVendors(entries map[string][]net.HardwareAddr, self bool) (map[string]string, map[[3]byte][]string) {
+	var macs []string
+	for _, list := range entries {
+		for _, m := range list {
+			macs = append(macs, m.String())
+		}
+	}
+	if self && s.localMAC != nil {
+		macs = append(macs, s.localMAC.String())
+	}
+	return s.sshVendors(macs)
+}
+
+// hostIPs returns the set of the IPs of hosts.
+func hostIPs(hosts []models.HostEntry) map[string]bool {
+	out := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		out[h.IP] = true
+	}
+	return out
+}
+
+// lookupScanVendors starts the online lookups of unknown for what scan
+// generation gen listed: the hosts and conflicts at ips, and the DHCP and
+// DHCPv6 servers. The mails m, when not nil, wait for them, and go at once
+// when the mail queue was full.
+func (s *Scanner) lookupScanVendors(gen uint64, ips map[string]bool, unknown map[[3]byte][]string, m *sshMail) {
+	s.lookupVendorsLater(unknown, m, func(macs []string, vendor string) {
+		s.scanVendorFound(gen, ips, macs, vendor)
+	})
+	if m != nil && !m.queued {
+		go s.sendSSHMail(m.ch)
+	}
+}
+
+// scanVendorFound gives the vendor an online lookup found to what scan
+// generation gen listed with one of macs and vendor Unknown: the hosts, their
+// bond MACs and the conflicts at ips, and the DHCP and DHCPv6 servers. A host
+// whose IP another MAC holds by now, and the lists of a scan that replaced
+// gen, are left alone.
+func (s *Scanner) scanVendorFound(gen uint64, ips map[string]bool, macs []string, vendor string) {
+	if vendor == "" || vendor == "Unknown" {
+		return
+	}
+	set := make(map[string]bool, len(macs))
+	for _, m := range macs {
+		set[strings.ToLower(m)] = true
+	}
+	s.state.Mu.Lock()
+	defer s.state.Mu.Unlock()
+	if gen != s.dataGen {
+		return
+	}
+	for i := range s.state.Hosts {
+		h := &s.state.Hosts[i]
+		if !ips[h.IP] {
+			continue
+		}
+		if set[strings.ToLower(h.MAC)] && h.Vendor == "Unknown" {
+			h.Vendor = vendor
+		}
+		if v := fillVendor(h.BondMACs, h.BondVendors, set, vendor); v != nil {
+			h.BondVendors = v
+		}
+	}
+	for i := range s.state.Conflicts {
+		c := &s.state.Conflicts[i]
+		if !ips[c.IP] {
+			continue
+		}
+		if v := fillVendor(c.MACs, c.Vendors, set, vendor); v != nil {
+			c.Vendors = v
+		}
+	}
+	for i := range s.state.DHCPServers {
+		d := &s.state.DHCPServers[i]
+		if set[strings.ToLower(d.ServerMAC)] && d.Vendor == "Unknown" {
+			d.Vendor = vendor
+		}
+	}
+	for i := range s.state.DHCPv6Servers {
+		d := &s.state.DHCPv6Servers[i]
+		if set[strings.ToLower(d.ServerMAC)] && d.Vendor == "Unknown" {
+			d.Vendor = vendor
+		}
+	}
+}
+
+// fillVendor returns a copy of vendors with vendor in place of Unknown for
+// each of macs in set, or nil when there is none.
+func fillVendor(macs, vendors []string, set map[string]bool, vendor string) []string {
+	var out []string
+	for k, m := range macs {
+		if k < len(vendors) && set[strings.ToLower(m)] && vendors[k] == "Unknown" {
+			if out == nil {
+				out = slices.Clone(vendors)
+			}
+			out[k] = vendor
+		}
+	}
+	return out
+}
+
 // sweepSubnets discovers hosts in newly-learned subnets and merges them into the
 // host list additively. Attached subnets use ARP; remote (routed) subnets use
 // L3 probes - never spoofed cross-subnet ARP.
@@ -2269,14 +2389,13 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 	result.Mu.Lock()
 	var hosts []models.HostEntry
 	var conflicts []models.ConflictEntry
+	vendors, unknown := s.scanVendors(result.Entries, false)
+	db := s.ouiDB()
 	for ipStr, macs := range result.Entries {
 		ip := net.ParseIP(ipStr)
 		subnet := s.findSubnet(ip)
 		mac := macs[0]
-		vendor := "Unknown"
-		if db := s.ouiDB(); db != nil {
-			vendor = db.Lookup(mac)
-		}
+		vendor := vendors[mac.String()]
 		host := models.HostEntry{
 			IP:        ipStr,
 			MAC:       mac.String(),
@@ -2289,8 +2408,8 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 			var macStrs, vendorStrs []string
 			for _, m := range macs {
 				macStrs = append(macStrs, m.String())
-				if db := s.ouiDB(); db != nil {
-					vendorStrs = append(vendorStrs, db.Lookup(m))
+				if db != nil {
+					vendorStrs = append(vendorStrs, vendors[m.String()])
 				}
 			}
 			if len(devGroups) == 1 {
@@ -2310,21 +2429,30 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 	}
 	result.Mu.Unlock()
 
-	addedHosts := s.addHosts(gen, hosts)
-	addedConflicts := s.addConflicts(gen, conflicts)
-
-	if len(addedHosts) > 0 {
-		s.resolveHostnames()
-		if s.alertMgr != nil {
-			go s.alertMgr.SendHostAlerts(addedHosts)
-		}
+	s.state.Mu.Lock()
+	// A scan stopped and replaced writes nothing into the new one's lists.
+	if gen != s.dataGen {
+		s.state.Mu.Unlock()
+		return
 	}
+	addedHosts := s.addHostsLocked(hosts)
+	addedConflicts := s.addConflictsLocked(conflicts)
+	ips := hostIPs(addedHosts)
+	var realAdded []models.ConflictEntry
 	if len(addedConflicts) > 0 {
 		addedIPs := make(map[string]bool, len(addedConflicts))
 		for _, c := range addedConflicts {
 			addedIPs[c.IP] = true
+			ips[c.IP] = true
 		}
-		s.reclassifyAndAlert(gen, addedIPs)
+		realAdded = s.reclassifyLocked(addedIPs)
+	}
+	m := s.queueSSHMailLocked(sshChanges{added: addedHosts, conflicts: realAdded})
+	s.state.Mu.Unlock()
+
+	s.lookupScanVendors(gen, ips, unknown, m)
+	if len(addedHosts) > 0 {
+		s.resolveHostnames()
 	}
 }
 
@@ -2466,6 +2594,8 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 	}
 
 	var hosts []models.HostEntry
+	vendors, unknown := s.scanVendors(result.Entries, false)
+	db := s.ouiDB()
 	for ipStr, macs := range result.Entries {
 		ip := net.ParseIP(ipStr)
 		mac := macs[0]
@@ -2473,10 +2603,7 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 		if ip != nil && ip.IsLinkLocalUnicast() && globalMACs[macStr] {
 			continue
 		}
-		vendor := "Unknown"
-		if db := s.ouiDB(); db != nil {
-			vendor = db.Lookup(mac)
-		}
+		vendor := vendors[macStr]
 		host := models.HostEntry{
 			IP:        ipStr,
 			MAC:       macStr,
@@ -2489,8 +2616,8 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 				var macStrs, vendorStrs []string
 				for _, m := range macs {
 					macStrs = append(macStrs, m.String())
-					if db := s.ouiDB(); db != nil {
-						vendorStrs = append(vendorStrs, db.Lookup(m))
+					if db != nil {
+						vendorStrs = append(vendorStrs, vendors[m.String()])
 					}
 				}
 				host.IsBond = true
@@ -2502,12 +2629,19 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 	}
 	result.Mu.Unlock()
 
-	added := s.addHosts(gen, hosts)
+	s.state.Mu.Lock()
+	// A scan stopped and replaced writes nothing into the new one's lists.
+	if gen != s.dataGen {
+		s.state.Mu.Unlock()
+		return
+	}
+	added := s.addHostsLocked(hosts)
+	m := s.queueSSHMailLocked(sshChanges{added: added})
+	s.state.Mu.Unlock()
+
+	s.lookupScanVendors(gen, hostIPs(added), unknown, m)
 	if len(added) > 0 {
 		s.resolveHostnames()
-		if s.alertMgr != nil {
-			go s.alertMgr.SendHostAlerts(added)
-		}
 	}
 }
 
@@ -2566,7 +2700,11 @@ func (s *Scanner) addConflicts(gen uint64, conflicts []models.ConflictEntry) []m
 	if gen != s.dataGen {
 		return nil
 	}
+	return s.addConflictsLocked(conflicts)
+}
 
+// addConflictsLocked is addConflicts for a caller that holds s.state.Mu.
+func (s *Scanner) addConflictsLocked(conflicts []models.ConflictEntry) []models.ConflictEntry {
 	existing := make(map[string]bool, len(s.state.Conflicts))
 	for _, c := range s.state.Conflicts {
 		existing[c.IP] = true
@@ -3628,6 +3766,8 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 	}
 
 	var hosts []models.HostEntry
+	vendors, unknown := s.scanVendors(result.Entries, true)
+	db := s.ouiDB()
 
 	for ipStr, macs := range result.Entries {
 		ip := net.ParseIP(ipStr)
@@ -3639,10 +3779,7 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 			continue
 		}
 
-		vendor := "Unknown"
-		if db := s.ouiDB(); db != nil {
-			vendor = db.Lookup(mac)
-		}
+		vendor := vendors[macStr]
 
 		host := models.HostEntry{
 			IP:        ipStr,
@@ -3658,8 +3795,8 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 				var macStrs, vendorStrs []string
 				for _, m := range macs {
 					macStrs = append(macStrs, m.String())
-					if db := s.ouiDB(); db != nil {
-						vendorStrs = append(vendorStrs, db.Lookup(m))
+					if db != nil {
+						vendorStrs = append(vendorStrs, vendors[m.String()])
 					}
 				}
 				host.IsBond = true
@@ -3691,7 +3828,7 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 		sorted[ipIndex[h.IP]] = h
 	}
 
-	s.writeResult(gen, func() {
+	if !s.writeResult(gen, func() {
 		s.ndpResult = result
 		// Preserve hosts from other IP versions (e.g. IPv4 from ARP), and
 		// the excluded hosts found before: nothing is sent to them now.
@@ -3703,11 +3840,21 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 		}
 		s.carrySourcesLocked(sorted)
 		s.state.Hosts = append(keep, sorted...)
-	})
+	}) {
+		return
+	}
+	s.lookupScanVendors(gen, hostIPs(sorted), unknown, nil)
 }
 
 // processDHCPv6Results converts DHCPv6ServerInfo to DHCPv6ServerJSON
 func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6ServerInfo) {
+	var macs []string
+	for _, srv := range servers {
+		if srv.ServerMAC != nil {
+			macs = append(macs, srv.ServerMAC.String())
+		}
+	}
+	vendors, unknown := s.sshVendors(macs)
 	var result []models.DHCPv6ServerJSON
 	for _, srv := range servers {
 		entry := models.DHCPv6ServerJSON{
@@ -3719,8 +3866,8 @@ func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6Server
 		}
 		if srv.ServerMAC != nil {
 			entry.ServerMAC = srv.ServerMAC.String()
-			if db := s.ouiDB(); db != nil {
-				entry.Vendor = db.Lookup(srv.ServerMAC)
+			if s.ouiDB() != nil {
+				entry.Vendor = vendors[entry.ServerMAC]
 			}
 		}
 		for _, dns := range srv.DNSServers {
@@ -3730,13 +3877,14 @@ func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6Server
 		result = append(result, entry)
 	}
 
-	if !s.writeResult(gen, func() { s.state.DHCPv6Servers = result }) {
+	var m *sshMail
+	if !s.writeResult(gen, func() {
+		s.state.DHCPv6Servers = result
+		m = s.queueSSHMailLocked(sshChanges{dhcpv6: result})
+	}) {
 		return
 	}
-
-	if s.alertMgr != nil && len(result) > 0 {
-		go s.alertMgr.SendDHCPv6Alerts(result)
-	}
+	s.lookupScanVendors(gen, nil, unknown, m)
 }
 
 // backgroundNDPMonitor continuously monitors NDP traffic for spoofing
