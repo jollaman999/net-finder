@@ -257,7 +257,7 @@ func TestChangeAccount(t *testing.T) {
 }
 
 func TestVerifyPassword(t *testing.T) {
-	m, s, _, _ := setUp(t)
+	m, s, now, _ := setUp(t)
 	ip := "192.0.2.60"
 	if err := m.VerifyPassword(s.Token, "correct horse", ip); err != nil {
 		t.Fatalf("right password: %v", err)
@@ -283,6 +283,7 @@ func TestVerifyPassword(t *testing.T) {
 
 	// A right password after ipFreeFails-1 wrong ones does not lock the
 	// address, nor does it clear the failures before it.
+	*now = now.Add(globalTriesPer)
 	ip = "192.0.2.61"
 	for i := 0; i < ipFreeFails-1; i++ {
 		if err := m.VerifyPassword(s.Token, "wrong", ip); !errors.Is(err, ErrBadCredentials) {
@@ -670,9 +671,12 @@ func TestLoginDuringHashUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
 	// Past the global threshold every login waits in m.sleep, after it has
 	// looked up the user and before it checks the password.
 	for i := range globalFails {
+		now = now.Add(globalTriesPer)
 		m.Login("nobody", "bad password", fmt.Sprintf("198.51.100.%d", i+1))
 	}
 	var meanwhile func()
@@ -727,7 +731,7 @@ func TestPasswordTooLong(t *testing.T) {
 }
 
 func TestUserManagement(t *testing.T) {
-	m, admin, _, _ := setUp(t)
+	m, admin, now, _ := setUp(t)
 	const ip, cur = "192.0.2.1", "correct horse"
 
 	if _, err := m.AddUser(admin.Token, "wrong", "op", "op password", RoleOperator, ip); !errors.Is(err, ErrBadCredentials) {
@@ -773,6 +777,7 @@ func TestUserManagement(t *testing.T) {
 	}
 
 	// The last administrator stays.
+	*now = now.Add(globalTriesPer)
 	if _, err := m.UpdateUser(admin.Token, cur, "admin", RoleOperator, "", ip); !errors.Is(err, ErrLastAdmin) {
 		t.Fatalf("demoted the last admin: %v", err)
 	}
@@ -930,7 +935,7 @@ func TestUserChangeByActorChangedMeanwhile(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			m, admin, _, _ := setUp(t)
+			m, admin, now, _ := setUp(t)
 			if _, err := m.AddUser(admin.Token, cur, "bob", "bob password", RoleAdmin, ip); err != nil {
 				t.Fatal(err)
 			}
@@ -944,6 +949,7 @@ func TestUserChangeByActorChangedMeanwhile(t *testing.T) {
 			// Past the global threshold every check waits in m.sleep, after
 			// the administrator check and before the password is checked.
 			for i := range globalFails {
+				*now = now.Add(globalTriesPer)
 				m.Login("nobody", "bad password", fmt.Sprintf("198.51.100.%d", i+1))
 			}
 			var meanwhile func()
@@ -995,5 +1001,136 @@ func TestAbandonedSessionsPruned(t *testing.T) {
 	m.mu.Unlock()
 	if idleKept || !sKept || !freshKept {
 		t.Errorf("after a new login: idle kept %v, used kept %v, new kept %v; want false, true, true", idleKept, sKept, freshKept)
+	}
+}
+
+// Attempts from many addresses together reach the password check at most
+// globalTries times per globalTriesPer. The rest are refused unchecked, with
+// a wait that ends when the window has room again, and count against no
+// address.
+func TestRateLimitAllAddresses(t *testing.T) {
+	m, _, now, _ := setUp(t)
+	m.sleep = func(time.Duration) {}
+	*now = now.Add(globalTriesPer)
+	var checked, refused int
+	addr := func(i int) string {
+		if i%2 == 0 {
+			return fmt.Sprintf("198.51.100.%d", i/2+1)
+		}
+		return fmt.Sprintf("2001:db8:%x::1", i)
+	}
+	for i := range 100 {
+		switch _, err := m.Login("admin", "bad", addr(i)); {
+		case errors.Is(err, ErrBadCredentials):
+			checked++
+		case errors.Is(err, ErrRateLimited):
+			refused++
+			if d := m.RetryAfter(addr(i)); d != globalTriesPer {
+				t.Fatalf("attempt %d: retry after %v, want %v", i+1, d, globalTriesPer)
+			}
+		default:
+			t.Fatalf("attempt %d: %v", i+1, err)
+		}
+	}
+	if checked != globalTries || refused != 100-globalTries {
+		t.Fatalf("%d checked, %d refused in one instant; want %d checked", checked, refused, globalTries)
+	}
+
+	// A right password is refused unchecked too while the window is full.
+	if _, err := m.Login("admin", "correct horse", "192.0.2.80"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("right password with the window full: %v", err)
+	}
+	*now = now.Add(globalTriesPer / 2)
+	if d := m.RetryAfter("192.0.2.80"); d != globalTriesPer/2 {
+		t.Errorf("retry after %v half way, want %v", d, globalTriesPer/2)
+	}
+
+	// The window has room again once the oldest attempts leave it, and a
+	// refused address has no failure to its name.
+	*now = now.Add(globalTriesPer / 2)
+	if d := m.RetryAfter("192.0.2.80"); d != 0 {
+		t.Errorf("retry after %v past the window", d)
+	}
+	for i := globalTries; i < 100; i++ {
+		if s := m.limit.ips[limitKey(addr(i))]; s != nil {
+			t.Fatalf("refused address %s counted %d failures", addr(i), s.fails)
+		}
+	}
+	if _, err := m.Login("admin", "correct horse", "192.0.2.80"); err != nil {
+		t.Fatalf("right password after the window: %v", err)
+	}
+
+	// Spread out to the allowed rate, nothing is refused.
+	for i := range 3 * globalTries {
+		*now = now.Add(globalTriesPer / globalTries)
+		if _, err := m.Login("admin", "bad", fmt.Sprintf("203.0.113.%d", i+1)); !errors.Is(err, ErrBadCredentials) {
+			t.Fatalf("attempt %d at the allowed rate: %v", i+1, err)
+		}
+	}
+}
+
+// IPv6 addresses count and lock by /64, so changing the low bits does not
+// get more guesses. IPv4 addresses still count one by one, and other
+// spellings of an address count as that address.
+func TestRateLimitIPv6Prefix(t *testing.T) {
+	m, _, now, _ := setUp(t)
+	m.sleep = func(time.Duration) {}
+	for i := range ipFreeFails {
+		*now = now.Add(time.Second)
+		ip := fmt.Sprintf("2001:db8:1:2::%x", i+1)
+		if _, err := m.Login("admin", "bad", ip); !errors.Is(err, ErrBadCredentials) {
+			t.Fatalf("try %d from %s: %v", i+1, ip, err)
+		}
+	}
+	for _, ip := range []string{"2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:DB8:1:2:0::77", "2001:db8:1:2::1%eth0"} {
+		if _, err := m.Login("admin", "correct horse", ip); !errors.Is(err, ErrRateLimited) {
+			t.Errorf("%s in the locked /64: %v", ip, err)
+		}
+		if d := m.RetryAfter(ip); d != ipBaseLock {
+			t.Errorf("%s: retry after %v, want %v", ip, d, ipBaseLock)
+		}
+	}
+	if _, err := m.Login("admin", "correct horse", "2001:db8:1:3::1"); err != nil {
+		t.Fatalf("next /64: %v", err)
+	}
+
+	// A right password from the /64 once the lock is over clears it.
+	*now = now.Add(ipBaseLock)
+	if _, err := m.Login("admin", "correct horse", "2001:db8:1:2::abcd"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.limit.ips[limitKey("2001:db8:1:2::1")]; ok {
+		t.Error("the /64 is still remembered after a success")
+	}
+
+	for i := range ipFreeFails {
+		*now = now.Add(time.Second)
+		if _, err := m.Login("admin", "bad", "192.0.2.50"); !errors.Is(err, ErrBadCredentials) {
+			t.Fatalf("try %d: %v", i+1, err)
+		}
+	}
+	for _, ip := range []string{"192.0.2.50", "::ffff:192.0.2.50"} {
+		if _, err := m.Login("admin", "correct horse", ip); !errors.Is(err, ErrRateLimited) {
+			t.Errorf("%s: %v", ip, err)
+		}
+	}
+	if _, err := m.Login("admin", "correct horse", "192.0.2.51"); err != nil {
+		t.Fatalf("the next IPv4 address: %v", err)
+	}
+}
+
+func TestLimitKey(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"192.0.2.7", "192.0.2.7"},
+		{"::ffff:192.0.2.7", "192.0.2.7"},
+		{"2001:db8:a:b:c:d:e:f", "2001:db8:a:b::/64"},
+		{"2001:DB8:A:B::1", "2001:db8:a:b::/64"},
+		{"fe80::1%eth0", "fe80::/64"},
+		{"not an address", "not an address"},
+		{"", ""},
+	} {
+		if got := limitKey(c.in); got != c.want {
+			t.Errorf("limitKey(%q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }
