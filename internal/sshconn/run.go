@@ -25,6 +25,16 @@ const (
 // the error.
 const maxStderr = 512
 
+// maxOutput bounds the standard output Output holds. The largest outputs
+// asked for are the kernel's ARP and IPv6 neighbor tables, some 80 to 100
+// bytes an entry, so 16 MiB holds over 160,000 entries; Linux keeps at most
+// 1024 unless gc_thresh3 is raised. A command that writes more is cut off.
+const maxOutput = 16 << 20
+
+// keptStderr is how much of a command's standard error is held for the
+// error message; the rest is read and dropped.
+const keptStderr = 64 << 10
+
 // Quote returns s quoted for a POSIX shell, so that it is passed as one word
 // whatever it holds.
 func Quote(s string) string {
@@ -34,20 +44,26 @@ func Quote(s string) string {
 // Output runs cmd on one exec channel and returns what it wrote to standard
 // output. A command that exits non-zero returns its output together with an
 // error that wraps *ssh.ExitError and carries the start of its standard
-// error. timeout bounds the whole run; zero leaves it unbounded.
+// error. timeout bounds the whole run; zero leaves it unbounded. A command
+// that writes more than maxOutput is closed and returns only an error.
 func Output(c *ssh.Client, cmd string, timeout time.Duration) ([]byte, error) {
-	var stdout, stderr bytes.Buffer
+	stdout := &capped{max: maxOutput}
+	stderr := &capped{max: keptStderr}
 
 	err := bounded(c, "the command", timeout, func(s *ssh.Session) error {
 		defer s.Close()
 
-		s.Stdout = &stdout
-		s.Stderr = &stderr
+		stdout.full = func() { _ = s.Close() }
+		s.Stdout = stdout
+		s.Stderr = stderr
 
 		return s.Run(cmd)
 	})
 	if timedOut(err) {
 		return nil, err
+	}
+	if stdout.over {
+		return nil, fmt.Errorf("ssh: the command wrote more than %d MiB", maxOutput>>20)
 	}
 	if err != nil {
 		var exit *ssh.ExitError
@@ -71,13 +87,13 @@ func Upload(c *ssh.Client, path string, mode os.FileMode, data []byte, timeout t
 	q := Quote(path)
 	cmd := fmt.Sprintf("umask 077; cat > %s && chmod %o %s", q, mode.Perm(), q)
 
-	var stderr bytes.Buffer
+	stderr := &capped{max: keptStderr}
 
 	err := bounded(c, "the upload", timeout, func(s *ssh.Session) error {
 		defer s.Close()
 
 		s.Stdin = bytes.NewReader(data)
-		s.Stderr = &stderr
+		s.Stderr = stderr
 
 		return s.Run(cmd)
 	})
@@ -286,6 +302,37 @@ func timedOut(err error) bool {
 	var t *timeoutError
 	return errors.As(err, &t)
 }
+
+// capped is a buffer that holds the first max bytes written to it. Without
+// full it drops what comes after; with full it calls full once and fails
+// the write that would pass max. It has no ReadFrom, so that io.Copy goes
+// through Write.
+type capped struct {
+	buf  bytes.Buffer
+	max  int
+	full func()
+	over bool
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	room := c.max - c.buf.Len()
+	if len(p) <= room {
+		return c.buf.Write(p)
+	}
+	if c.full == nil {
+		c.buf.Write(p[:max(room, 0)])
+		return len(p), nil
+	}
+	if !c.over {
+		c.over = true
+		c.full()
+	}
+	return 0, errTooMuch
+}
+
+func (c *capped) Bytes() []byte { return c.buf.Bytes() }
+
+var errTooMuch = errors.New("ssh: output over its bound")
 
 // firstLines is the start of a command's standard error, on one line.
 func firstLines(b []byte) string {

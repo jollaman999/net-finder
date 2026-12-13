@@ -302,6 +302,17 @@ func (s *fakeServer) exec(ch ssh.Channel, cmd string) {
 		s.echo(ch)
 	case cmd == "hang":
 		_, _ = io.Copy(io.Discard, ch)
+	case cmd == "flood":
+		flood(ch)
+	case cmd == "flood-stderr":
+		flood(ch.Stderr())
+	case strings.HasPrefix(cmd, "big "):
+		n, _ := strconv.Atoi(strings.TrimPrefix(cmd, "big "))
+		_, _ = ch.Write(bigOutput(n))
+		exitWith(ch, 0)
+	case strings.HasPrefix(cmd, "umask 077; cat > ") && strings.Contains(cmd, "flood-stderr"):
+		_, _ = io.Copy(io.Discard, ch)
+		flood(ch.Stderr())
 	case strings.HasPrefix(cmd, "umask 077; cat > "):
 		data, _ := io.ReadAll(ch)
 		s.mu.Lock()
@@ -312,6 +323,28 @@ func (s *fakeServer) exec(ch ssh.Channel, cmd string) {
 		_, _ = io.WriteString(ch.Stderr(), "unknown command\n")
 		exitWith(ch, 127)
 	}
+}
+
+// flood writes to w until a write fails.
+func flood(w io.Writer) {
+	chunk := []byte(strings.Repeat("192.0.2.1 0x1 0x2 02:00:00:00:00:01 * eth0\n", 1024))
+	for {
+		if _, err := w.Write(chunk); err != nil {
+			return
+		}
+	}
+}
+
+// bigOutput is n bytes of lines for a command with a large output.
+func bigOutput(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = 'a' + byte(i%26)
+		if i%80 == 79 {
+			b[i] = '\n'
+		}
+	}
+	return b
 }
 
 func (s *fakeServer) waitConnEnded(t *testing.T) {

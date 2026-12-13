@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strings"
 	"sync"
@@ -20,6 +21,38 @@ const defaultTimeout = 30 * time.Second
 // middle of a line by a read boundary can look like a prompt for a moment;
 // a real prompt is followed by silence because the device waits for input.
 const promptSettle = 200 * time.Millisecond
+
+// maxOutput bounds the bytes a session holds for one wait: the text before
+// the first prompt, the output of one command, or what arrives between two
+// commands. The largest output netdev asks for is a neighbor table, some
+// 60 to 130 bytes a line, so 16 MiB still holds over 120,000 entries, the
+// same bound sshconn puts on a command's output. A device that sends more
+// without a prompt is not answering as a CLI does and is given up on.
+const maxOutput = 16 << 20
+
+// deadlineFactor times the quiet timeout bounds the whole of one wait, so
+// that output trickling in just faster than the timeout cannot hold a
+// session for ever. At the 20 second timeout the collector uses that is
+// over three minutes per command.
+const deadlineFactor = 10
+
+// promptWindow is how much of the end of the output is looked at for the
+// prompt and for pagers. The line a prompt sits on holds at most a screen
+// line of 512 columns, the pty width sshconn asks for, and the escape
+// sequences and overwrites that drew it, such as a wiped pager; 64 KiB is
+// over a hundred times that. A last line longer than this is not taken for
+// a prompt. Looking only this far back keeps one look at the output from
+// costing more as the output grows towards maxOutput.
+const promptWindow = 64 << 10
+
+// pagerOverlap is how far before the end of the last look the next look for
+// a pager starts, so that a pager split between two reads is still found.
+// It is four times the longest pager pagerRe matches, the 63 bytes of the
+// ArubaOS-Switch one with its key help.
+const pagerOverlap = 256
+
+// errTooMuch ends a wait that received more than maxOutput bytes.
+var errTooMuch = fmt.Errorf("netdev: more than %d MiB of output without a prompt", maxOutput>>20)
 
 // pagerRe matches the "more" prompts devices print when output fills a
 // screen: Cisco and Arista "--More--", Huawei and H3C "---- More ----",
@@ -49,7 +82,9 @@ type Session struct {
 // pager or "Press any key" on the way is answered with a space, and if no
 // prompt has come by half of timeout a newline is sent once, since some
 // devices print the prompt only after a key press. timeout bounds each wait
-// for output, here and in Run; it counts from the last byte received.
+// for output, here and in Run; it counts from the last byte received. Each
+// wait also ends after deadlineFactor times timeout in all, and once more
+// than maxOutput bytes have come.
 //
 // The session reads rw from a goroutine that ends when a read fails, so the
 // caller closes rw to release it.
@@ -77,7 +112,11 @@ func (s *Session) readLoop(r io.Reader) {
 	for {
 		n, err := r.Read(b)
 		s.mu.Lock()
-		s.buf = append(s.buf, b[:n]...)
+		if len(s.buf)+n > maxOutput {
+			err = errTooMuch
+		} else {
+			s.buf = append(s.buf, b[:n]...)
+		}
 		if err != nil {
 			s.err = err
 		}
@@ -109,22 +148,29 @@ func (s *Session) write(str string) error {
 
 func (s *Session) waitPrompt() error {
 	var raw []byte
-	answered := 0
+	var pagers pagerScan
 	nudged := false
 	idle := time.NewTimer(s.timeout)
 	defer idle.Stop()
+	total := time.NewTimer(deadlineFactor * s.timeout)
+	defer total.Stop()
 	nudge := time.NewTimer(s.timeout / 2)
 	defer nudge.Stop()
 	settleFor := min(promptSettle, s.timeout/2)
 	var settle <-chan time.Time
 	for {
+		if expired(total) {
+			return fmt.Errorf("netdev: no prompt within %s", deadlineFactor*s.timeout)
+		}
 		chunk, rerr := s.take()
+		if len(raw)+len(chunk) > maxOutput {
+			return errTooMuch
+		}
 		if len(chunk) > 0 {
 			raw = append(raw, chunk...)
 			idle.Reset(s.timeout)
 			settle = nil
-			if end, ok := pagerAt(raw, answered); ok {
-				answered = end
+			if pagers.next(raw) {
 				if err := s.write(" "); err != nil {
 					return fmt.Errorf("netdev: answer pager: %w", err)
 				}
@@ -133,6 +179,9 @@ func (s *Session) waitPrompt() error {
 			if looksLikePrompt(tailLine(raw)) {
 				settle = time.After(settleFor)
 			}
+		}
+		if errors.Is(rerr, errTooMuch) {
+			return rerr
 		}
 		if rerr != nil {
 			return fmt.Errorf("netdev: connection closed before a prompt: %w", rerr)
@@ -154,6 +203,8 @@ func (s *Session) waitPrompt() error {
 			}
 		case <-idle.C:
 			return fmt.Errorf("netdev: no prompt within %s", s.timeout)
+		case <-total.C:
+			return fmt.Errorf("netdev: no prompt within %s", deadlineFactor*s.timeout)
 		}
 	}
 }
@@ -163,23 +214,32 @@ func (s *Session) waitPrompt() error {
 // and terminal control sequences.
 func (s *Session) Run(cmd string) (string, error) {
 	// Drop stray output, such as a second prompt after the nudge newline.
-	if _, rerr := s.take(); rerr != nil {
+	if _, rerr := s.take(); errors.Is(rerr, errTooMuch) {
+		return "", fmt.Errorf("netdev: before %q: %w", cmd, rerr)
+	} else if rerr != nil {
 		return "", fmt.Errorf("netdev: connection closed before %q: %w", cmd, rerr)
 	}
 	if err := s.write(cmd + "\n"); err != nil {
 		return "", fmt.Errorf("netdev: send %q: %w", cmd, err)
 	}
 	var raw []byte
-	answered := 0
+	var pagers pagerScan
 	idle := time.NewTimer(s.timeout)
 	defer idle.Stop()
+	total := time.NewTimer(deadlineFactor * s.timeout)
+	defer total.Stop()
 	for {
+		if expired(total) {
+			return "", fmt.Errorf("netdev: no prompt within %s after %q", deadlineFactor*s.timeout, cmd)
+		}
 		chunk, rerr := s.take()
+		if len(raw)+len(chunk) > maxOutput {
+			return "", fmt.Errorf("netdev: running %q: %w", cmd, errTooMuch)
+		}
 		if len(chunk) > 0 {
 			raw = append(raw, chunk...)
 			idle.Reset(s.timeout)
-			if end, ok := pagerAt(raw, answered); ok {
-				answered = end
+			if pagers.next(raw) {
 				if err := s.write(" "); err != nil {
 					return "", fmt.Errorf("netdev: answer pager for %q: %w", cmd, err)
 				}
@@ -188,6 +248,9 @@ func (s *Session) Run(cmd string) (string, error) {
 			if s.atPrompt(raw) {
 				return output(raw, cmd), nil
 			}
+		}
+		if errors.Is(rerr, errTooMuch) {
+			return "", fmt.Errorf("netdev: running %q: %w", cmd, rerr)
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
@@ -199,7 +262,20 @@ func (s *Session) Run(cmd string) (string, error) {
 		case <-s.notify:
 		case <-idle.C:
 			return "", fmt.Errorf("netdev: no prompt within %s after %q", s.timeout, cmd)
+		case <-total.C:
+			return "", fmt.Errorf("netdev: no prompt within %s after %q", deadlineFactor*s.timeout, cmd)
 		}
+	}
+}
+
+// expired reports whether t has fired, for loops that can go round many
+// times without reaching their select, such as while answering pagers.
+func expired(t *time.Timer) bool {
+	select {
+	case <-t.C:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -207,29 +283,58 @@ func (s *Session) Run(cmd string) (string, error) {
 // its own. At least one line break is required so that a prompt left over
 // from before the command does not end it.
 func (s *Session) atPrompt(raw []byte) bool {
-	if bytes.IndexByte(raw, '\n') < 0 {
-		return false
-	}
-	return tailLine(raw) == s.prompt
+	return lastLine(raw) > 0 && tailLine(raw) == s.prompt
 }
 
 // tailLine is the cleaned text after the last line break, the line the
-// device is still writing or waiting on.
+// device is still writing or waiting on. It is empty when that line is
+// longer than promptWindow.
 func tailLine(raw []byte) string {
-	nl := bytes.LastIndexByte(raw, '\n')
-	return strings.TrimSpace(clean(string(raw[nl+1:])))
+	start := lastLine(raw)
+	if start < 0 {
+		return ""
+	}
+	return strings.TrimSpace(clean(string(raw[start:])))
 }
 
-// pagerAt finds a pager prompt on the last line of raw that starts at or
-// after from, the end of the pager answered last. It returns the end of the
-// match.
-func pagerAt(raw []byte, from int) (int, bool) {
-	start := max(bytes.LastIndexByte(raw, '\n')+1, from)
+// lastLine returns where the last line of raw starts, just after its last
+// line break, or -1 when that line is longer than promptWindow. It looks at
+// no more than the last promptWindow+1 bytes. A line that fits is the same
+// line a search over all of raw finds, so the window never cuts an escape
+// sequence or a multi-byte character in it.
+func lastLine(raw []byte) int {
+	from := max(len(raw)-promptWindow-1, 0)
+	nl := bytes.LastIndexByte(raw[from:], '\n')
+	if nl < 0 && len(raw) > promptWindow {
+		return -1
+	}
+	return from + nl + 1
+}
+
+// pagerScan finds pager prompts on the last line of output that grows
+// between looks. A look covers what came since the last one and the
+// pagerOverlap bytes before that, and no more than the last promptWindow
+// bytes, so its cost does not grow with the output. A pager followed by
+// more than promptWindow bytes is one the device did not stop at, and is
+// not answered.
+type pagerScan struct {
+	answered int // end of the pager found last
+	scanned  int // the output before this holds no pager not yet found
+}
+
+// next reports whether the last line of raw holds a pager after the one
+// found last, and if so moves past it.
+func (p *pagerScan) next(raw []byte) bool {
+	from := max(p.answered, p.scanned-pagerOverlap, len(raw)-promptWindow)
+	start := from + bytes.LastIndexByte(raw[from:], '\n') + 1
 	loc := pagerRe.FindIndex(raw[start:])
 	if loc == nil {
-		return 0, false
+		p.scanned = len(raw)
+		return false
 	}
-	return start + loc[1], true
+	p.answered = start + loc[1]
+	p.scanned = p.answered
+	return true
 }
 
 // looksLikePrompt reports whether a line could be a CLI prompt: short, ends
@@ -325,6 +430,11 @@ func clean(raw string) string {
 	return out.String()
 }
 
+// maxColumn is as far right as an escape sequence can move the cursor in
+// clean, well past the 512 columns of the pty sshconn asks for. Without it
+// a few bytes such as ESC[2000000000C would pad a line out to that column.
+const maxColumn = 4096
+
 // escape applies the escape sequence starting at rs[i] to the line model
 // and returns the index of its last rune. Only cursor moves along the line
 // (a cursor position sets the column and keeps the line) and line erases
@@ -351,12 +461,12 @@ func escape(rs []rune, i int, line *[]rune, col *int) int {
 		case 'D':
 			*col = max(*col-max(n, 1), 0)
 		case 'C':
-			*col += max(n, 1)
+			*col = max(*col, min(*col+max(n, 1), maxColumn))
 		case 'G':
-			*col = max(n-1, 0)
+			*col = min(max(n-1, 0), maxColumn)
 		case 'H', 'f':
 			c, _ := param(params, 1)
-			*col = max(c-1, 0)
+			*col = min(max(c-1, 0), maxColumn)
 		case 'K':
 			switch {
 			case !set || n == 0:
@@ -402,7 +512,7 @@ func param(p string, i int) (int, bool) {
 		if r < '0' || r > '9' {
 			return 0, false
 		}
-		n = n*10 + int(r-'0')
+		n = min(n*10+int(r-'0'), math.MaxInt32)
 		set = true
 	}
 	return n, set
