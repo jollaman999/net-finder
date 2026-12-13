@@ -3,6 +3,7 @@ package scanner
 import (
 	"net"
 	"testing"
+	"time"
 
 	"net-finder/internal/models"
 )
@@ -13,10 +14,13 @@ func passiveScanner(t *testing.T, subnet *net.IPNet) *Scanner {
 	if err != nil {
 		t.Skip(err)
 	}
+	fakeLookups(t)
 	own := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x05}
 	local := subnet.IP.To4()
 	local = net.IPv4(local[0], local[1], local[2], 5).To4()
-	return NewScanner(lo, local, nil, nil, own, []*net.IPNet{subnet}, nil, models.IPModeIPv4, nil)
+	s := NewScanner(lo, local, nil, nil, own, []*net.IPNet{subnet}, nil, models.IPModeIPv4, nil)
+	t.Cleanup(s.nameJobs.Wait)
+	return s
 }
 
 func senderMAC(i int) string {
@@ -32,6 +36,21 @@ func TestPassiveLearningIsBounded(t *testing.T) {
 	s := passiveScanner(t, known)
 	defer func(f func(*net.Interface) int) { ipv4PrefixLen = f }(ipv4PrefixLen)
 	ipv4PrefixLen = func(*net.Interface) int { return 24 }
+	// The learned subnets are swept: behind a router (nothing to harvest)
+	// and by a probe that sends nothing.
+	oldRouted, oldProbe := routedSubnets, l3ProbeStream
+	t.Cleanup(func() { routedSubnets, l3ProbeStream = oldRouted, oldProbe })
+	routedSubnets = func(string) []*net.IPNet {
+		return []*net.IPNet{{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}}
+	}
+	probed := make(chan struct{}, 1)
+	l3ProbeStream = func([]*net.IPNet, net.IP, time.Duration, func(string)) map[string]bool {
+		select {
+		case probed <- struct{}{}:
+		default:
+		}
+		return nil
+	}
 
 	observed := make(map[string]string)
 	for i := 0; i < 1000; i++ { // public senders, each in its own /24
@@ -41,6 +60,10 @@ func TestPassiveLearningIsBounded(t *testing.T) {
 		observed[net.IPv4(10, 77, byte(i), 9).String()] = senderMAC(2000 + i)
 	}
 	s.ingestObserved(0, observed, map[string][]string{})
+	waitSignal(t, probed, "the sweep of the learned subnets")
+	if !waitUntil(5*time.Second, func() bool { return !s.bgScanning() }) {
+		t.Fatal("the sweep of the learned subnets did not end")
+	}
 
 	s.subnetsMu.RLock()
 	learned, total := s.learnedV4, len(s.subnets)

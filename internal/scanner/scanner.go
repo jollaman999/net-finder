@@ -98,6 +98,14 @@ type Scanner struct {
 	nameGen      map[string]uint64
 	namesCleared uint64
 	nameLookups  map[uint64]int
+	// nameJobs counts the name lookups started on goroutines of their own,
+	// so tests can wait for them before they end.
+	nameJobs sync.WaitGroup
+	// One name lookup runs at a time for the hosts the ARP and NDP watches
+	// add; a request while it runs makes it go round once more.
+	watchNamesMu sync.Mutex
+	watchNaming  bool
+	watchAgain   bool
 	// When a spoofing alert (IP:new MAC) or a conflict resolution was last
 	// mailed, guarded by state.Mu. The same one is mailed again only after
 	// repeatMailWindow: an IP handed to another device (DHCP, a replaced
@@ -456,11 +464,11 @@ func keptExcluded(list []models.HostEntry, subs []*net.IPNet) []models.HostEntry
 // GetHosts returns the host list
 func (s *Scanner) GetHosts() []models.HostEntry {
 	s.state.Mu.RLock()
-	defer s.state.Mu.RUnlock()
-	if s.state.Hosts == nil {
+	out := slices.Clone(s.state.Hosts)
+	s.state.Mu.RUnlock()
+	if out == nil {
 		return []models.HostEntry{}
 	}
-	out := slices.Clone(s.state.Hosts)
 	// Worked out on every read, so a change of the list shows at once.
 	for i := range out {
 		out[i].Excluded = netutil.ExcludedHost(out[i].IP, out[i].MAC)
@@ -1162,6 +1170,16 @@ var resolveNotesStreamFn = hostname.ResolveNotesStream
 // replace it so they send nothing.
 var synScanIPv4Fn = protocol.SYNScanIPv4
 
+// The captures and probes of the ARP and NDP watches and the re-check;
+// tests replace them so they capture and send nothing.
+var (
+	monitorARPFn  = protocol.MonitorARP
+	monitorNDPFn  = protocol.MonitorNDP
+	probeIPsFn    = protocol.ProbeIPs
+	l3ProbeIPsFn  = protocol.L3ProbeIPs
+	ndpScanFromFn = protocol.NDPScanFrom
+)
+
 // clearNames drops every cached name, so a new scan names every host anew:
 // the cache could hold the name of a device that has since left an address
 // to another. What a lookup still out finds is not put into the new cache.
@@ -1373,6 +1391,34 @@ func (s *Scanner) resolveHostnames() {
 	s.state.Mu.Unlock()
 }
 
+// resolveWatchNames looks up the names of the hosts the ARP and NDP watches
+// added, in the background: the lookups can take minutes on many silent
+// hosts, and the watch that found them must go on watching meanwhile.
+func (s *Scanner) resolveWatchNames() {
+	s.watchNamesMu.Lock()
+	defer s.watchNamesMu.Unlock()
+	if s.watchNaming {
+		s.watchAgain = true
+		return
+	}
+	s.watchNaming = true
+	s.nameJobs.Add(1)
+	go func() {
+		defer s.nameJobs.Done()
+		for {
+			s.resolveHostnames()
+			s.watchNamesMu.Lock()
+			if !s.watchAgain {
+				s.watchNaming = false
+				s.watchNamesMu.Unlock()
+				return
+			}
+			s.watchAgain = false
+			s.watchNamesMu.Unlock()
+		}
+	}()
+}
+
 // backgroundResolveNotes runs a full port scan + HTTP title probe in background
 // for generation gen: first on every host known when the scan phase ended,
 // then on each host added after that (passive ARP/NDP, the sweep of a newly
@@ -1481,6 +1527,12 @@ func (s *Scanner) forgetHosts(ips []string) {
 	s.sameHost.mu.Unlock()
 	s.hostnameMu.Unlock()
 	s.noteScanMu.Lock()
+	// The marks are for a note scan that takes queued hosts. The next one
+	// starts with nothing marked scanned, so without one they are not kept.
+	if s.noteQueueSig == nil {
+		s.noteScanMu.Unlock()
+		return
+	}
 	if s.noteForget == nil {
 		s.noteForget = make(map[string]bool)
 	}
@@ -1961,7 +2013,7 @@ func (s *Scanner) ingestObserved(gen uint64, observed map[string]string, baselin
 		}
 		added := s.addHosts(gen, newHosts)
 		if len(added) > 0 {
-			s.resolveHostnames()
+			s.resolveWatchNames()
 			if s.alertMgr != nil {
 				go s.alertMgr.SendHostAlerts(added)
 			}
@@ -2331,7 +2383,7 @@ func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, basel
 		}
 		added := s.addHosts(gen, newHosts)
 		if len(added) > 0 {
-			s.resolveHostnames()
+			s.resolveWatchNames()
 			if s.alertMgr != nil {
 				go s.alertMgr.SendHostAlerts(added)
 			}
@@ -2892,7 +2944,7 @@ func (s *Scanner) reverifyIPv6(gen uint64) {
 	// of the same scope, so from link-local alone the global addresses the
 	// scan found (it sends from the global one) never answered and were aged
 	// out every few minutes.
-	ndpResult, err := protocol.NDPScanFrom(s.iface, []net.IP{s.linkLocalIPv6, s.localIPv6}, s.localMAC, s.snapshotSubnetsV6(), 2*time.Second)
+	ndpResult, err := ndpScanFromFn(s.iface, []net.IP{s.linkLocalIPv6, s.localIPv6}, s.localMAC, s.snapshotSubnetsV6(), 2*time.Second)
 	if err != nil {
 		return
 	}
@@ -3023,7 +3075,7 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 		return
 	}
 
-	result, err := protocol.ProbeIPs(s.iface, s.localIP, s.localMAC, s.snapshotSubnets(), ips, 2*time.Second)
+	result, err := probeIPsFn(s.iface, s.localIP, s.localMAC, s.snapshotSubnets(), ips, 2*time.Second)
 	if err != nil {
 		logx.Errorf("reverify error: %v", err)
 		return
@@ -3057,7 +3109,7 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 			remoteIPs = append(remoteIPs, ip)
 		}
 	}
-	aliveL3 := protocol.L3ProbeIPs(remoteIPs, 2*time.Second)
+	aliveL3 := l3ProbeIPsFn(remoteIPs, 2*time.Second)
 	isLive := func(ip string) bool {
 		if _, ok := currentMACs[ip]; ok {
 			return true
@@ -3348,7 +3400,11 @@ func (s *Scanner) adoptReprobedMACs(version int, currentMACs map[string]map[stri
 	}
 	s.forgetHosts(ips)
 	s.queueNoteScan(adopted)
-	go s.resolveHostnames()
+	s.nameJobs.Add(1)
+	go func() {
+		defer s.nameJobs.Done()
+		s.resolveHostnames()
+	}()
 }
 
 // reclassifyLive classifies the conflicts again with only the IPv4 hosts that
@@ -3425,7 +3481,7 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 		}
 
 		baseline := s.hostBaseline(4)
-		alerts, observed, err := protocol.MonitorARP(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
+		alerts, observed, err := monitorARPFn(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "ARP monitor", err) {
 				return
@@ -3662,7 +3718,7 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 		}
 
 		baseline := s.ndpBaseline()
-		alerts, observed, err := protocol.MonitorNDP(s.iface.Name, baseline, gatewayIPv6, 5*time.Second, bg)
+		alerts, observed, err := monitorNDPFn(s.iface.Name, baseline, gatewayIPv6, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "NDP monitor", err) {
 				return

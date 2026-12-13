@@ -9,6 +9,9 @@ import (
 	"net-finder/internal/protocol"
 )
 
+// newBaselineScanner returns a scanner whose name lookups find nothing and
+// send nothing. The lookups it starts in the background end before the
+// test does.
 func newBaselineScanner(t *testing.T) *Scanner {
 	t.Helper()
 	_, sn, _ := net.ParseCIDR("192.0.2.0/24")
@@ -16,8 +19,11 @@ func newBaselineScanner(t *testing.T) *Scanner {
 	if err != nil {
 		t.Skip(err)
 	}
+	fakeLookups(t)
 	own := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x05}
-	return NewScanner(lo, net.ParseIP("192.0.2.5").To4(), nil, nil, own, []*net.IPNet{sn}, nil, models.IPModeIPv4, nil)
+	s := NewScanner(lo, net.ParseIP("192.0.2.5").To4(), nil, nil, own, []*net.IPNet{sn}, nil, models.IPModeIPv4, nil)
+	t.Cleanup(s.nameJobs.Wait)
+	return s
 }
 
 // An address DHCP hands to another device used to stay at the first MAC in
@@ -177,6 +183,9 @@ func TestAdoptedHostForgetsOldDevice(t *testing.T) {
 	s.hostnameMu.Lock()
 	s.hostnameMap["192.0.2.60"] = "old-pc"
 	s.hostnameMu.Unlock()
+	s.noteScanMu.Lock()
+	s.noteQueueSig = make(chan struct{}, 1) // a note scan takes queued hosts
+	s.noteScanMu.Unlock()
 
 	s.state.Mu.Lock()
 	s.adoptReprobedMACs(4, map[string]map[string]bool{"192.0.2.60": {newMAC: true}}, nil)

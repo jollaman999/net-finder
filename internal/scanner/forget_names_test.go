@@ -38,6 +38,7 @@ func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
 func TestCertNameForgottenOnMACChange(t *testing.T) {
 	fakeLookups(t)
 	s := NewScanner(nil, nil, nil, nil, nil, nil, nil, models.IPModeIPv4, nil)
+	t.Cleanup(s.nameJobs.Wait)
 	s.state.Hosts = []models.HostEntry{{IP: "192.0.2.50", MAC: "00:11:22:33:44:55", IPVersion: 4}}
 	s.setNoteLocked("192.0.2.50", "HTTPS 443 old", "old-printer.example")
 	s.resolveHostnames()
@@ -120,6 +121,7 @@ func TestLookupBeforeForgetDropped(t *testing.T) {
 	t.Cleanup(func() { resolveHostnamesFn = old })
 
 	s := NewScanner(nil, nil, nil, nil, nil, nil, nil, models.IPModeIPv4, nil)
+	t.Cleanup(s.nameJobs.Wait)
 	s.state.Hosts = []models.HostEntry{{IP: ip, MAC: "00:1b:21:00:00:01", IPVersion: 4}}
 
 	done := make(chan struct{})
@@ -166,6 +168,7 @@ func TestServiceProbeBeforeForgetDropped(t *testing.T) {
 	t.Cleanup(func() { resolveNotesStreamFn = oldStream })
 
 	s := NewScanner(nil, nil, nil, nil, nil, nil, nil, models.IPModeIPv4, nil)
+	t.Cleanup(s.nameJobs.Wait)
 	s.state.Hosts = []models.HostEntry{{IP: ip, MAC: "00:1b:21:00:00:01", IPVersion: 4}}
 
 	done := make(chan struct{})

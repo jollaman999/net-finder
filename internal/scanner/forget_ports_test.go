@@ -43,6 +43,7 @@ func TestOpenPortsBeforeForgetDropped(t *testing.T) {
 	entered, release := fakeSYNScan(t, bg, map[string][]int{moved: {22, 8080}, stayed: {443}})
 
 	s := NewScanner(nil, net.ParseIP("192.0.2.1"), nil, nil, nil, nil, nil, models.IPModeIPv4, nil)
+	t.Cleanup(s.nameJobs.Wait)
 	s.state.Hosts = []models.HostEntry{
 		{IP: moved, MAC: "00:1b:21:00:00:01", IPVersion: 4},
 		{IP: stayed, MAC: "00:1b:21:00:00:03", IPVersion: 4},
