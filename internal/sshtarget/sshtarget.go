@@ -472,8 +472,11 @@ func (s *Store) checkKey(t Target, strict bool) error {
 			return fieldErr("keyPassphrase", "the stored key passphrase does not open with the encryption key in use; enter it again")
 		}
 	}
-	return checkKeyText([]byte(key), pass, strict)
+	return keyCheck([]byte(key), pass, strict)
 }
+
+// keyCheck is checkKeyText; tests replace it to count the checks.
+var keyCheck = checkKeyText
 
 func checkKeyText(key []byte, pass string, strict bool) error {
 	_, err := ssh.ParseRawPrivateKey(key)

@@ -582,14 +582,57 @@ func TestExportImport(t *testing.T) {
 		t.Fatalf("import with a missing jump: %v", err)
 	}
 	dup := []Exported{list[0], list[0]}
-	if err := dst.CheckImport(dup); !errors.Is(err, ErrNameTaken) {
+	if _, err := dst.CheckImport(dup); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("import with a name twice: %v", err)
 	}
 	if after, _ := dst.List(); len(after) != 2 {
 		t.Errorf("targets after refused imports: %d", len(after))
 	}
 	// A target whose secret was lost before the export is taken.
-	if err := dst.CheckImport([]Exported{{Name: "nosecret", Address: "192.0.2.3", User: "u"}}); err != nil {
+	if _, err := dst.CheckImport([]Exported{{Name: "nosecret", Address: "192.0.2.3", User: "u"}}); err != nil {
 		t.Errorf("a target without a secret: %v", err)
+	}
+}
+
+// An import checked and then stored opens each private key once: the check
+// with its passphrase is slow on purpose and runs under the lock of the
+// settings writes.
+func TestImportChecksKeysOnce(t *testing.T) {
+	const pass = "phrase for key" // hook:allow (a fake test password)
+	key, _ := newKey(t, pass)
+	s, _, _ := openStore(t)
+	var checks int
+	orig := keyCheck
+	keyCheck = func(key []byte, pass string, strict bool) error {
+		checks++
+		return orig(key, pass, strict)
+	}
+	t.Cleanup(func() { keyCheck = orig })
+	list := []Exported{{Name: "k", Address: "192.0.2.1", User: "u", PrivateKey: key, KeyPassphrase: pass, Kind: KindAuto, Enabled: true}}
+	c, err := s.CheckImport(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ImportChecked(c); err != nil {
+		t.Fatal(err)
+	}
+	if checks != 1 {
+		t.Fatalf("key checked %d times for one import, want 1", checks)
+	}
+	got, _ := s.List()
+	if len(got) != 1 || got[0].Name != "k" || !got[0].KeySet() || !got[0].PassphraseSet() {
+		t.Fatalf("imported: %+v", got)
+	}
+
+	// A list checked by another store, sealed with its key, is not taken.
+	other, _, _ := openStore(t)
+	if err := other.ImportChecked(c); err == nil {
+		t.Fatal("a list checked by another store was imported")
+	}
+	if err := other.ImportChecked(nil); err == nil {
+		t.Fatal("a nil list was imported")
+	}
+	if list, _ := other.List(); len(list) != 0 {
+		t.Fatalf("targets after refused imports: %+v", list)
 	}
 }

@@ -216,8 +216,9 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	importTargets := c.SSHTargets != nil && a.targets != nil
+	var checked *sshtarget.Checked
 	if importTargets {
-		if err := a.targets.CheckImport(c.SSHTargets); err != nil {
+		if checked, err = a.targets.CheckImport(c.SSHTargets); err != nil {
 			jsonError(w, http.StatusBadRequest, "in the file: "+err.Error())
 			return
 		}
@@ -228,7 +229,7 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stored, changes, ok := a.store(w, patch, c, importTargets)
+	stored, changes, ok := a.store(w, patch, c.Alerts, checked)
 	if !ok {
 		return
 	}
@@ -245,10 +246,10 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-// store stores the settings, alert rules and SSH targets of an import and
-// puts the settings in effect, or on an error answers the request, puts
-// back what it changed and reports false.
-func (a *transferAPI) store(w http.ResponseWriter, patch settings.Patch, c settingsContent, importTargets bool) (settings.Settings, []settings.Change, bool) {
+// store stores the settings, alert rules and SSH targets (none when targets
+// is nil) of an import and puts the settings in effect, or on an error
+// answers the request, puts back what it changed and reports false.
+func (a *transferAPI) store(w http.ResponseWriter, patch settings.Patch, rules []models.AlertConfig, targets *sshtarget.Checked) (settings.Settings, []settings.Change, bool) {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 	before := a.st.Get()
@@ -274,13 +275,13 @@ func (a *transferAPI) store(w http.ResponseWriter, patch settings.Patch, c setti
 		}
 		logx.Errorf("Settings import: %v", err)
 	}
-	if err := a.alerts.ReplaceConfigs(c.Alerts); err != nil {
+	if err := a.alerts.ReplaceConfigs(rules); err != nil {
 		putBack(err)
 		jsonError(w, http.StatusInternalServerError, "could not store the alert rules; nothing was imported")
 		return settings.Settings{}, nil, false
 	}
-	if importTargets {
-		if err := a.targets.Import(c.SSHTargets); err != nil {
+	if targets != nil {
+		if err := a.targets.ImportChecked(targets); err != nil {
 			if aerr := a.alerts.ReplaceConfigs(beforeAlerts); aerr != nil {
 				logx.Errorf("Settings import: the alert rules could not be put back: %v", aerr)
 			}

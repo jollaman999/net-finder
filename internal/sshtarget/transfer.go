@@ -1,7 +1,9 @@
 package sshtarget
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 
 	"gorm.io/gorm"
 
@@ -69,21 +71,48 @@ func (s *Store) Export() ([]Exported, error) {
 	return out, nil
 }
 
-// CheckImport checks a list Import would store, without storing anything.
-func (s *Store) CheckImport(list []Exported) error {
-	_, err := s.importRows(list)
-	return err
+// Checked is a list of targets CheckImport passed, as ImportChecked stores
+// it. Checking opens every private key with its passphrase, which is slow on
+// purpose; storing a Checked does not do it again.
+type Checked struct {
+	s     *Store
+	rows  []Target
+	jumps [][]string
 }
 
-// Import puts list in place of every target, in one transaction: on an error
-// nothing changes. A target without a password or a private key is taken
-// (its secret was lost before the export) and fails to log in until one is
-// entered.
-func (s *Store) Import(list []Exported) error {
+// CheckImport checks a list Import would store, without storing anything,
+// and returns it checked for ImportChecked.
+func (s *Store) CheckImport(list []Exported) (*Checked, error) {
 	rows, err := s.importRows(list)
+	if err != nil {
+		return nil, err
+	}
+	jumps := make([][]string, len(list))
+	for i, e := range list {
+		jumps[i] = slices.Clone(e.Jumps)
+	}
+	return &Checked{s: s, rows: rows, jumps: jumps}, nil
+}
+
+// Import checks list and puts it in place of every target, as CheckImport
+// and ImportChecked do.
+func (s *Store) Import(list []Exported) error {
+	c, err := s.CheckImport(list)
 	if err != nil {
 		return err
 	}
+	return s.ImportChecked(c)
+}
+
+// ImportChecked puts a list CheckImport of this store passed in place of
+// every target, in one transaction: on an error nothing changes. A target
+// without a password or a private key is taken (its secret was lost before
+// the export) and fails to log in until one is entered.
+func (s *Store) ImportChecked(c *Checked) error {
+	if c == nil || c.s != s {
+		return errors.New("the SSH targets to import were not checked by this store")
+	}
+	rows := slices.Clone(c.rows)
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("1 = 1").Delete(&Jump{}).Error; err != nil {
 			return fmt.Errorf("failed to replace the SSH targets: %w", err)
@@ -98,9 +127,9 @@ func (s *Store) Import(list []Exported) error {
 			}
 			ids[rows[i].Name] = rows[i].ID
 		}
-		for i, e := range list {
-			route := make([]uint, len(e.Jumps))
-			for k, n := range e.Jumps {
+		for i, names := range c.jumps {
+			route := make([]uint, len(names))
+			for k, n := range names {
 				route[k] = ids[n]
 			}
 			if err := writeJumps(tx, rows[i].ID, route); err != nil {
