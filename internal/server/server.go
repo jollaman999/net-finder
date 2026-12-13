@@ -89,6 +89,7 @@ func StartWebServer(cfg Config) error {
 		return fmt.Errorf("embed FS error: %v", err)
 	}
 	mux.Handle("/", noCacheHandler(http.FileServer(http.FS(webSub))))
+	mux.HandleFunc("/favicon.ico", favicon)
 
 	// API endpoints
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -285,7 +286,7 @@ func StartWebServer(cfg Config) error {
 func webHandler(am *auth.Manager, certs *tlscert.Store, mux http.Handler) http.Handler {
 	h := gzipResponses(requireAuth(am, mux))
 	h = http.NewCrossOriginProtection().Handler(limitBody(h))
-	return logMiddleware(hsts(certs, h))
+	return logMiddleware(hsts(certs, securityHeaders(h)))
 }
 
 // registerAlertTest serves /api/alerts/test, which sends test mails for a

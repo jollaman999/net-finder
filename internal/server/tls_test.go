@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -65,7 +66,7 @@ func newHTTPSServer(t *testing.T) *httpsServer {
 		t.Fatal(err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
-	srv := &http.Server{Handler: hsts(certs, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))}
+	srv := &http.Server{Handler: webHandler(am, certs, mux)}
 	go serveHTTPS(ln, srv, port, certs)
 	t.Cleanup(func() { srv.Close() })
 
@@ -235,4 +236,46 @@ func caIssued(t *testing.T) (string, string) {
 	kd, _ := x509.MarshalPKCS8PrivateKey(key)
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})) + string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})),
 		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}))
+}
+
+// TestHTTPSAnswersCarryPolicyAndGzip checks an answer over TLS goes
+// through the same middleware as one over plain HTTP: it has the policy
+// and comes gzipped to a client that takes gzip.
+func TestHTTPSAnswersCarryPolicyAndGzip(t *testing.T) {
+	s := newHTTPSServer(t)
+	get := func(accept string) (*http.Response, []byte) {
+		req, _ := http.NewRequest("GET", s.base+"/api/settings", nil)
+		if accept != "" {
+			req.Header.Set("Accept-Encoding", accept)
+		}
+		resp, err := s.c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, b
+	}
+	plainResp, plain := get("identity")
+	zResp, z := get("gzip")
+	for _, r := range []*http.Response{plainResp, zResp} {
+		if r.StatusCode != 200 || r.TLS == nil {
+			t.Fatalf("status %d, TLS %v", r.StatusCode, r.TLS != nil)
+		}
+		if got := r.Header.Get("Content-Security-Policy"); got != contentSecurityPolicy {
+			t.Errorf("Content-Security-Policy %q", got)
+		}
+	}
+	if len(plain) < minGzipBytes {
+		t.Fatalf("settings answer %d bytes, too short to be gzipped", len(plain))
+	}
+	if plainResp.Header.Get("Content-Encoding") != "" || zResp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding %q and %q", plainResp.Header.Get("Content-Encoding"), zResp.Header.Get("Content-Encoding"))
+	}
+	if !bytes.Equal(gunzip(t, z), plain) {
+		t.Fatal("the gzipped settings are not the plain ones")
+	}
 }

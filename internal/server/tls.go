@@ -38,7 +38,7 @@ func serveHTTPS(ln net.Listener, srv *http.Server, port int, certs *tlscert.Stor
 	srv.TLSConfig = &tls.Config{GetCertificate: certs.GetCertificate, MinVersion: tls.VersionTLS12}
 	srv.ErrorLog = errLog
 	redirect := &http.Server{
-		Handler:           redirectHandler(port, certs),
+		Handler:           securityHeaders(redirectHandler(port, certs)),
 		ReadHeaderTimeout: peekTimeout,
 		ReadTimeout:       readTimeout,
 		IdleTimeout:       time.Minute,
