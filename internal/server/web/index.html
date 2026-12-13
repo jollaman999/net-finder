@@ -4705,7 +4705,8 @@ function sshStatusHTML(tg) {
 }
 
 // sshTests holds the last connection test of each target, by id:
-// { busy } while it runs, then { res } or { err }.
+// { busy } while it runs, then { res } or { err } until the next test or
+// until its host key is approved or forgotten.
 let sshTests = {};
 
 function sshTestHTML(id) {
@@ -5001,6 +5002,7 @@ async function sshHostKeyRequest(id, method, body, okKey) {
     }
     const i = sshTargets.findIndex(x => x.id === id);
     if (i >= 0) sshTargets[i] = res.data;
+    if (sshTests[id] && !sshTests[id].busy) delete sshTests[id];
     renderSSHTab();
     if (sshEditing === id) clearSSHError('sshEditMsg');
     authMsg(sshEditing === id ? 'sshHostKeyMsg' : 'sshListMsg', true, t(okKey).replace('{0}', tg ? tg.name : id));
