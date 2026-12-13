@@ -4676,7 +4676,7 @@ function renderSSHList() {
       + '<br><span style="' + muted + '">' + line2 + '</span>'
       + sshStatusHTML(tg) + sshTestHTML(tg.id) + '</div>'
       + '<div class="ssh-item-actions">'
-      + (tg.pendingHostKeyFingerprint ? '<button class="btn-sm btn-warning" onclick="approveSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_approve')) + '</button>' : '')
+      + (tg.pendingHostKeyFingerprint ? '<button class="btn-sm btn-warning" onclick="approveSSHHostKey(' + tg.id + ', true)">' + esc(t('ssh_hk_approve')) + '</button>' : '')
       + '<button class="btn-sm" onclick="testSSHTarget(' + tg.id + ')"' + (busy ? ' disabled' : '') + '>' + esc(t('ssh_test_btn')) + '</button>'
       + '<button class="btn-sm btn-primary" onclick="editSSHTarget(' + tg.id + ')">' + esc(t('btn_edit')) + '</button></div></div>';
   }).join('');
@@ -4754,8 +4754,9 @@ async function testSSHTarget(id) {
   await refreshSSHTargets();
 }
 
-// refreshSSHTargets reads the targets again and redraws the list only, so an
-// open form and its messages are left as they are.
+// refreshSSHTargets reads the targets again and redraws the list and, when
+// the host key of the target in the form changed, the form's host key box,
+// so the rest of an open form and its messages are left as they are.
 async function refreshSSHTargets() {
   try {
     const r = await api('/api/ssh-targets');
@@ -4768,6 +4769,7 @@ async function refreshSSHTargets() {
     }
   } catch (e) {}
   renderSSHList();
+  syncSSHHostKey();
 }
 
 let sshTimer = null;
@@ -4855,12 +4857,21 @@ function sshPassInput() {
   return document.getElementById('sshHkCur');
 }
 
+// sshHkShown is the host key of the target the form's host key box was last
+// drawn for, as sshHkKey gives it.
+let sshHkShown = '';
+
+function sshHkKey(tg) {
+  return tg ? tg.id + '|' + (tg.hostKeyFingerprint || '') + '|' + (tg.pendingHostKeyFingerprint || '') : '';
+}
+
 // renderSSHHostKey shows, for the target in the form, the trusted key and
 // the one waiting, with Approve for a waiting key and Forget for any, and
 // the account password box both of them take.
 function renderSSHHostKey() {
   const box = document.getElementById('sshHostKeyBox');
   const tg = sshEditing ? sshTargets.find(x => x.id === sshEditing) : null;
+  sshHkShown = sshHkKey(tg);
   if (!tg) { box.innerHTML = ''; return; }
   const st = sshHostKeyState(tg);
   const fp = s => '<span class="cert-fp">' + esc(s) + '</span>';
@@ -4879,6 +4890,26 @@ function renderSSHHostKey() {
     html += '<div class="settings-actions">' + buttons + '</div>';
   }
   box.innerHTML = html + '<div id="sshHostKeyMsg"></div></div>';
+}
+
+// syncSSHHostKey draws the form's host key box again when the host key of
+// the target in it changed since it was drawn, keeping the account password
+// typed there, its focus and the box's message.
+function syncSSHHostKey() {
+  const tg = sshEditing ? sshTargets.find(x => x.id === sshEditing) : null;
+  if (!tg || sshHkKey(tg) === sshHkShown) return;
+  const cur = document.getElementById('sshHkCur');
+  const typed = cur ? cur.value : '';
+  const focused = !!cur && document.activeElement === cur;
+  const msg = document.getElementById('sshHostKeyMsg');
+  const msgHTML = msg ? msg.innerHTML : '';
+  renderSSHHostKey();
+  const now = document.getElementById('sshHkCur');
+  if (now) {
+    now.value = typed;
+    if (focused) now.focus();
+  }
+  document.getElementById('sshHostKeyMsg').innerHTML = msgHTML;
 }
 
 function renderSSHJumps() {
@@ -5014,25 +5045,35 @@ async function sshHostKeyRequest(id, method, body, okKey) {
 // sshHostKeyPass returns the account password typed for the host key of
 // the target id, '' when none is. Asked from the list, it opens the target
 // in the form with the password box in focus and returns null: the request
-// waits for the person to type it. An empty one goes to the server, which
-// says what is missing.
-function sshHostKeyPass(id) {
-  if (sshEditing !== id) {
-    editSSHTarget(id);
-    if (sshEditing !== id) return null;
+// waits for the person to type it. It does the same, without opening the
+// form again, when the list asks for the target already in the form and no
+// password is typed there yet. An empty one asked from the form goes to the
+// server, which says what is missing.
+function sshHostKeyPass(id, fromList) {
+  const focusPass = () => {
     document.getElementById('sshHostKey').scrollIntoView({ block: 'nearest' });
     const pass = sshPassInput();
     if (pass) pass.focus();
+  };
+  if (sshEditing !== id) {
+    editSSHTarget(id);
+    if (sshEditing !== id) return null;
+    focusPass();
     return null;
   }
+  syncSSHHostKey();
   const pass = sshPassInput();
+  if (fromList && !(pass && pass.value)) {
+    focusPass();
+    return null;
+  }
   return pass ? pass.value : '';
 }
 
-function approveSSHHostKey(id) {
+function approveSSHHostKey(id, fromList) {
   const tg = sshTargets.find(x => x.id === id);
   if (!tg || !tg.pendingHostKeyFingerprint) return;
-  const cur = sshHostKeyPass(id);
+  const cur = sshHostKeyPass(id, fromList);
   if (cur === null) return;
   if (cur && !confirm(t('ssh_hk_approve_confirm').replace('{0}', tg.pendingHostKeyFingerprint).replace('{1}', tg.name))) return;
   sshHostKeyRequest(id, 'POST', { fingerprint: tg.pendingHostKeyFingerprint, currentPassword: cur }, 'ssh_hk_approved'); // hook:allow (a field name; the value is what the user typed)
