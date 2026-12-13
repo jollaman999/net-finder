@@ -85,6 +85,12 @@ type Scanner struct {
 	// used to re-query all unnamed ones (PTR, NetBIOS, mDNS, TLS, SMTP), which
 	// on a LAN of silent hosts took minutes and held up the ARP monitor.
 	hostnameMiss map[string]time.Time
+	// nameGen counts, per IP, how often forgetHosts dropped what was known
+	// about it. A name lookup or service probe started before a forget
+	// asked the device that was there then; its result is dropped when the
+	// count has moved. Under hostnameMu. Never reset: a result from before
+	// a reset would match the count again.
+	nameGen map[string]uint64
 	// When a spoofing alert (IP:new MAC) or a conflict resolution was last
 	// mailed, guarded by state.Mu. The same one is mailed again only after
 	// repeatMailWindow: an IP handed to another device (DHCP, a replaced
@@ -177,6 +183,7 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 		hostnameMap:         make(map[string]string),
 		certNames:           make(map[string]string),
 		hostnameMiss:        make(map[string]time.Time),
+		nameGen:             make(map[string]uint64),
 		emailedARPKeys:      make(map[string]time.Time),
 		emailedNDPKeys:      make(map[string]time.Time),
 		emailedResolvedKeys: make(map[string]time.Time),
@@ -1145,10 +1152,22 @@ const hostnameRetry = 10 * time.Minute
 // replace it so they send nothing.
 var resolveHostnamesFn = hostname.ResolveHostnames
 
+// resolveNotesStreamFn is the connect-scan service probe resolveNotes uses
+// when it cannot SYN-scan; tests replace it so they send nothing.
+var resolveNotesStreamFn = hostname.ResolveNotesStream
+
 func (s *Scanner) resolveHostnames() {
+	// The forget count of each host is taken with the snapshot, so a host
+	// whose address passes to another device after it is told apart.
 	s.state.Mu.RLock()
 	hostsCopy := make([]models.HostEntry, len(s.state.Hosts))
 	copy(hostsCopy, s.state.Hosts)
+	gens := make(map[string]uint64, len(hostsCopy))
+	s.hostnameMu.RLock()
+	for _, h := range hostsCopy {
+		gens[h.IP] = s.nameGen[h.IP]
+	}
+	s.hostnameMu.RUnlock()
 	s.state.Mu.RUnlock()
 
 	// In IPv6-only mode, do an internal ARP scan to obtain IPv4->MAC mappings.
@@ -1170,6 +1189,9 @@ func (s *Scanner) resolveHostnames() {
 			continue
 		}
 		seen[h.IP] = true
+		if _, ok := gens[h.IP]; !ok {
+			gens[h.IP] = s.nameGen[h.IP]
+		}
 		if _, ok := s.hostnameMap[h.IP]; ok {
 			continue
 		}
@@ -1183,14 +1205,21 @@ func (s *Scanner) resolveHostnames() {
 	if len(ips) > 0 {
 		entries := resolveHostnamesFn(ips)
 
-		// Merge into hostname map
+		// Merge into hostname map, leaving out addresses forgotten while
+		// the lookup was out: it named the device that was there before.
 		s.hostnameMu.Lock()
 		found := make(map[string]bool, len(entries))
 		for _, e := range entries {
+			if s.nameGen[e.IP] != gens[e.IP] {
+				continue
+			}
 			s.hostnameMap[e.IP] = e.Hostname
 			found[e.IP] = true
 		}
 		for _, ip := range ips {
+			if s.nameGen[ip] != gens[ip] {
+				continue
+			}
 			if found[ip] {
 				delete(s.hostnameMiss, ip)
 			} else {
@@ -1219,11 +1248,15 @@ func (s *Scanner) resolveHostnames() {
 	s.state.Mu.RUnlock()
 
 	// Share hostnames across hosts with same MAC (IPv4 <-> IPv6)
-	// Also fill from LLDP/CDP names
+	// Also fill from LLDP/CDP names. A host forgotten since the snapshot
+	// has the old device's MAC there and takes no part.
 	s.hostnameMu.Lock()
 	macHostname := make(map[string]string)
 	// First pass: collect known hostnames per MAC
 	for _, h := range hostsCopy {
+		if s.nameGen[h.IP] != gens[h.IP] {
+			continue
+		}
 		if hn, ok := s.hostnameMap[h.IP]; ok && hn != "" {
 			mac := strings.ToLower(h.MAC)
 			if mac != "" {
@@ -1239,6 +1272,9 @@ func (s *Scanner) resolveHostnames() {
 	}
 	// Second pass: fill missing hostnames from MAC match
 	for _, h := range hostsCopy {
+		if s.nameGen[h.IP] != gens[h.IP] {
+			continue
+		}
 		if hn, ok := s.hostnameMap[h.IP]; (!ok || hn == "") && h.MAC != "" {
 			mac := strings.ToLower(h.MAC)
 			if shared, found := macHostname[mac]; found {
@@ -1356,7 +1392,9 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 }
 
 // forgetHosts drops what is known about the device at each of ips: its
-// cached hostname and the mark that its services were scanned. It is called
+// cached hostname, its certificate name and the mark that its services were
+// scanned, and moves its forget count so a lookup or probe still out drops
+// what it finds. It is called
 // when an address is taken by another device or its host is removed, so the
 // device found there next is named and service-scanned anew instead of
 // showing the old one's. The caller holds s.state.Mu.
@@ -1368,6 +1406,8 @@ func (s *Scanner) forgetHosts(ips []string) {
 	for _, ip := range ips {
 		delete(s.hostnameMap, ip)
 		delete(s.hostnameMiss, ip)
+		delete(s.certNames, ip)
+		s.nameGen[ip]++
 	}
 	s.hostnameMu.Unlock()
 	s.noteScanMu.Lock()
@@ -1444,6 +1484,18 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	}
 	s.noteScanMu.Unlock()
 
+	// A probe answered by the device at an address before it was forgotten
+	// (forgetHosts) describes that device, not the one there now.
+	gens := make(map[string]uint64, totalIPs)
+	s.hostnameMu.RLock()
+	for _, ip := range v4ips {
+		gens[ip] = s.nameGen[ip]
+	}
+	for _, ip := range v6ips {
+		gens[ip] = s.nameGen[ip]
+	}
+	s.hostnameMu.RUnlock()
+
 	// Lock order state.Mu, then noteScanMu, as GetStatus takes them.
 	setNote := func(ip, note, name string) {
 		s.state.Mu.Lock()
@@ -1452,6 +1504,12 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		s.noteScanMu.RUnlock()
 		defer s.state.Mu.Unlock()
 		if !current {
+			return
+		}
+		s.hostnameMu.RLock()
+		forgotten := s.nameGen[ip] != gens[ip]
+		s.hostnameMu.RUnlock()
+		if forgotten {
 			return
 		}
 		s.setNoteLocked(ip, note, name)
@@ -1504,7 +1562,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 			}
 		}
 	} else if len(v4ips) > 0 {
-		hostname.ResolveNotesStream(v4ips, bg, setNote, incDone)
+		resolveNotesStreamFn(v4ips, bg, setNote, incDone)
 	}
 
 	// Phase 2: IPv6 hosts, same two steps as IPv4. Link-local targets are probed
@@ -1535,7 +1593,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 			}
 		}
 	} else if len(v6ips) > 0 {
-		hostname.ResolveNotesStream(v6ips, bg, setNote, incDone)
+		resolveNotesStreamFn(v6ips, bg, setNote, incDone)
 	}
 
 	s.noteScanMu.Lock()
