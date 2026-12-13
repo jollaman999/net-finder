@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -232,6 +235,178 @@ func TestKeyPassphraseChecked(t *testing.T) {
 	// Clearing the passphrase of a key kept as it is is refused.
 	if _, err := s.Update(a.ID, Input{Name: "k", Address: "192.0.2.1", User: "u", ClearKeyPassphrase: true}); fieldOf(err) != "keyPassphrase" {
 		t.Fatalf("clearing the passphrase: %v", err)
+	}
+}
+
+// listWaitDuring runs save while another user of the database keeps reading
+// the list, and returns the longest a read waited.
+func listWaitDuring(t *testing.T, s *Store, save func() error) time.Duration {
+	t.Helper()
+	var longest atomic.Int64
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			start := time.Now()
+			if _, err := s.List(); err != nil {
+				t.Error(err)
+				return
+			}
+			if d := int64(time.Since(start)); d > longest.Load() {
+				longest.Store(d)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	time.Sleep(10 * time.Millisecond)
+	err := save()
+	close(stop)
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(longest.Load())
+}
+
+// keyCheckTime is how long opening key with pass takes on its own.
+func keyCheckTime(t *testing.T, key, pass string) time.Duration {
+	t.Helper()
+	start := time.Now()
+	if err := checkKeyText([]byte(key), pass, true); err != nil {
+		t.Fatal(err)
+	}
+	return time.Since(start)
+}
+
+// Opening a key with a passphrase runs a slow KDF. The database has one
+// connection, so a save must not hold it while the key is checked: a List
+// made meanwhile waits far less than the check takes.
+func TestSaveChecksKeyOutsideTransaction(t *testing.T) {
+	const pass = "slow key phrase" // hook:allow (a fake test password)
+	key, _ := newKey(t, pass)
+	kdf := keyCheckTime(t, key, pass)
+	s, _, _ := openStore(t)
+
+	in := Input{Name: "k", Address: "192.0.2.1", User: "u", PrivateKey: key, KeyPassphrase: pass, Enabled: true}
+	var id uint
+	wait := listWaitDuring(t, s, func() error {
+		a, err := s.Create(in)
+		id = a.ID
+		return err
+	})
+	t.Logf("Create: key check %v, longest List wait %v", kdf, wait)
+	if wait >= kdf/2 {
+		t.Errorf("Create: a List waited %v; the key check alone takes %v", wait, kdf)
+	}
+
+	// The passphrase typed again: the stored key is checked with it.
+	again := Input{Name: "k", Address: "192.0.2.1", User: "u", KeyPassphrase: pass, Enabled: true, Description: "again"}
+	wait = listWaitDuring(t, s, func() error {
+		_, err := s.Update(id, again)
+		return err
+	})
+	t.Logf("Update: key check %v, longest List wait %v", kdf, wait)
+	if wait >= kdf/2 {
+		t.Errorf("Update: a List waited %v; the key check alone takes %v", wait, kdf)
+	}
+	got, err := s.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Description != "again" || !got.KeySet() || !got.PassphraseSet() {
+		t.Fatalf("after the update: %+v", got)
+	}
+}
+
+// A change made to the target while an update checks its key is kept, and
+// the update still lands.
+func TestUpdateKeepsChangeMadeDuringKeyCheck(t *testing.T) {
+	const pass = "slow key phrase" // hook:allow (a fake test password)
+	key, _ := newKey(t, pass)
+	kdf := keyCheckTime(t, key, pass)
+	s, _, _ := openStore(t)
+	a, err := s.Create(Input{Name: "k", Address: "192.0.2.1", User: "u", PrivateKey: key, KeyPassphrase: pass, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pk := newKey(t, "")
+	hostKey := FormatHostKey(pk)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Update(a.ID, Input{Name: "k", Address: "192.0.2.2", User: "u", KeyPassphrase: pass, Enabled: true})
+		done <- err
+	}()
+	time.Sleep(kdf / 3)
+	if err := s.SetPendingHostKey(a.ID, hostKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PendingHostKey != hostKey || got.Address != "192.0.2.2" {
+		t.Fatalf("pending host key %q (want %q), address %q (want 192.0.2.2)", got.PendingHostKey, hostKey, got.Address)
+	}
+}
+
+// An update of a target that changes during every key check gives up after
+// a few rounds and changes nothing.
+func TestUpdateGivesUpWhenTargetKeepsChanging(t *testing.T) {
+	const pass = "slow key phrase" // hook:allow (a fake test password)
+	key, _ := newKey(t, pass)
+	s, _, _ := openStore(t)
+	a, err := s.Create(Input{Name: "k", Address: "192.0.2.1", User: "u", PrivateKey: key, KeyPassphrase: pass, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := uint32(1); ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// A new key each time, so the row is never back to what an
+			// update read.
+			raw := make(ed25519.PublicKey, ed25519.PublicKeySize)
+			binary.BigEndian.PutUint32(raw, i)
+			pk, err := ssh.NewPublicKey(raw)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if err := s.SetPendingHostKey(a.ID, FormatHostKey(pk)); err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	_, err = s.Update(a.ID, Input{Name: "k", Address: "192.0.2.2", User: "u", KeyPassphrase: pass, Enabled: true})
+	close(stop)
+	<-done
+	if !errors.Is(err, errChanged) {
+		t.Fatalf("update of a target that keeps changing: %v, want %v", err, errChanged)
+	}
+	got, err := s.Get(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Address != "192.0.2.1" {
+		t.Fatalf("address %q after a refused update, want 192.0.2.1", got.Address)
 	}
 }
 

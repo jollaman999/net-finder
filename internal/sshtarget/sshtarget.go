@@ -205,14 +205,15 @@ func (s *Store) AllJumps() (map[uint][]uint, error) {
 	return out, nil
 }
 
-// Create stores a new target.
+// Create stores a new target. The row is built, and its private key
+// checked, before the transaction: opening a key with a passphrase is slow
+// and the database has one connection for everyone.
 func (s *Store) Create(in Input) (Target, error) {
-	var out Target
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		t, err := s.build(nil, in, true)
-		if err != nil {
-			return err
-		}
+	t, err := s.build(nil, in, true)
+	if err != nil {
+		return Target{}, err
+	}
+	err = s.db.Transaction(func(tx *gorm.DB) error {
 		if err := nameFree(tx, t.Name, 0); err != nil {
 			return err
 		}
@@ -226,47 +227,74 @@ func (s *Store) Create(in Input) (Target, error) {
 		if err := tx.Create(&t).Error; err != nil {
 			return fmt.Errorf("failed to store the SSH target: %w", err)
 		}
-		if err := writeJumps(tx, t.ID, jumps); err != nil {
-			return err
-		}
-		out = t
-		return nil
+		return writeJumps(tx, t.ID, jumps)
 	})
-	return out, err
+	if err != nil {
+		return Target{}, err
+	}
+	return t, nil
 }
 
-// Update sets in on the target id.
+// updateAttempts is how many times Update builds the row when the stored one
+// keeps changing while it is built.
+const updateAttempts = 3
+
+var errChanged = errors.New("the SSH target changed while it was being saved; save it again")
+
+// Update sets in on the target id. As in Create the row is built outside the
+// transaction; the transaction stores it only if the target is still as it
+// was read, and the row is built again from the new one otherwise.
 func (s *Store) Update(id uint, in Input) (Target, error) {
-	var out Target
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		cur, err := get(tx, id)
+	for attempt := 1; ; attempt++ {
+		cur, err := s.Get(id)
 		if err != nil {
-			return err
+			return Target{}, err
 		}
 		t, err := s.build(&cur, in, true)
 		if err != nil {
-			return err
+			return Target{}, err
 		}
-		if err := nameFree(tx, t.Name, id); err != nil {
-			return err
-		}
-		if in.Jumps != nil {
-			if err := checkJumps(tx, id, *in.Jumps); err != nil {
+		err = s.db.Transaction(func(tx *gorm.DB) error {
+			now, err := get(tx, id)
+			if err != nil {
 				return err
 			}
-		}
-		if err := tx.Save(&t).Error; err != nil {
-			return fmt.Errorf("failed to store SSH target %d: %w", id, err)
-		}
-		if in.Jumps != nil {
-			if err := writeJumps(tx, id, *in.Jumps); err != nil {
+			if !sameRow(now, cur) {
+				return errChanged
+			}
+			if err := nameFree(tx, t.Name, id); err != nil {
 				return err
 			}
+			if in.Jumps != nil {
+				if err := checkJumps(tx, id, *in.Jumps); err != nil {
+					return err
+				}
+			}
+			if err := tx.Save(&t).Error; err != nil {
+				return fmt.Errorf("failed to store SSH target %d: %w", id, err)
+			}
+			if in.Jumps != nil {
+				return writeJumps(tx, id, *in.Jumps)
+			}
+			return nil
+		})
+		if errors.Is(err, errChanged) && attempt < updateAttempts {
+			continue
 		}
-		out = t
-		return nil
-	})
-	return out, err
+		if err != nil {
+			return Target{}, err
+		}
+		return t, nil
+	}
+}
+
+// sameRow says whether a and b hold the same values.
+func sameRow(a, b Target) bool {
+	if !a.CreatedAt.Equal(b.CreatedAt) || !a.UpdatedAt.Equal(b.UpdatedAt) {
+		return false
+	}
+	a.CreatedAt, a.UpdatedAt, b.CreatedAt, b.UpdatedAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+	return a == b
 }
 
 // Delete removes the target id. A target on the jump route of another one is
