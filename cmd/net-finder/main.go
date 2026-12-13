@@ -72,21 +72,23 @@ func main() {
 
 	flag.Parse()
 
+	// A rate of 0 or less used to mean "no limit" in the limiter, so a typo
+	// like -syn-rate 0 sent as fast as the NIC allows. A -p of 0 listened on
+	// a port the kernel picked.
+	if err := checkFlagRanges([]flagRange{
+		{"p", "port", *port},
+		{"arp-rate", "arpRate", *arpRate},
+		{"probe-rate", "probeRate", *probeRate},
+		{"portscan-rate", "portscanRate", *portScanRate},
+		{"syn-rate", "synRate", *synRate},
+	}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
 	if os.Getuid() != 0 {
 		fmt.Fprintf(os.Stderr, "This program requires root privileges. Please run with sudo.\n")
 		os.Exit(1)
-	}
-
-	// A rate of 0 or less used to mean "no limit" in the limiter, so a typo
-	// like -syn-rate 0 sent as fast as the NIC allows.
-	for _, r := range []struct {
-		flag, name string
-		val        int
-	}{{"arp-rate", "arpRate", *arpRate}, {"probe-rate", "probeRate", *probeRate}, {"portscan-rate", "portscanRate", *portScanRate}, {"syn-rate", "synRate", *synRate}} {
-		if rg := settings.Ranges[r.name]; r.val < rg.Min || r.val > rg.Max {
-			fmt.Fprintf(os.Stderr, "-%s must be %d-%d (got %d)\n", r.flag, rg.Min, rg.Max, r.val)
-			os.Exit(2)
-		}
 	}
 
 	if asked := installationAsked(*installFlag, *binPath, *fromUpdate); asked.asked() {
@@ -443,6 +445,23 @@ func main() {
 	}); err != nil {
 		fatalf("Web server failed: %v", err)
 	}
+}
+
+// flagRange is a numeric command line flag and the setting whose range in
+// settings.Ranges it must keep to.
+type flagRange struct {
+	flag, name string
+	val        int
+}
+
+// checkFlagRanges returns an error naming the first flag out of its range.
+func checkFlagRanges(flags []flagRange) error {
+	for _, r := range flags {
+		if rg := settings.Ranges[r.name]; r.val < rg.Min || r.val > rg.Max {
+			return fmt.Errorf("-%s must be %d-%d (got %d)", r.flag, rg.Min, rg.Max, r.val)
+		}
+	}
+	return nil
 }
 
 // configDirPath is ~/.config/net-finder, where the database (users,
