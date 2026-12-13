@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"net-finder/internal/alert"
@@ -59,7 +60,9 @@ func StartWebServer(cfg Config) error {
 	currentIface, version := cfg.Iface, cfg.Version
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
-	newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked).register(mux)
+	sets := newSettingsAPI(cfg.Settings, am, cfg.Running, cfg.Locked)
+	sets.register(mux)
+	writeMu := sets.writeMu
 	registerLogs(mux)
 	var (
 		coll   sshCollector
@@ -69,7 +72,7 @@ func StartWebServer(cfg Config) error {
 		coll, reload = cfg.Collector, cfg.Collector.Reload
 	}
 	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, targets: cfg.SSHTargets, reloadTargets: reload, locked: cfg.Locked, running: cfg.Running, version: version,
-		ifaceExists: settings.InterfaceExists, setLevel: logx.SetLevel}).register(mux)
+		ifaceExists: settings.InterfaceExists, setLevel: logx.SetLevel, writeMu: writeMu}).register(mux)
 	if cfg.SSHTargets != nil {
 		(&sshTargetAPI{st: cfg.SSHTargets, coll: coll}).register(mux)
 	}
@@ -254,7 +257,7 @@ func StartWebServer(cfg Config) error {
 		writeJSON(w, scanner.GetInterfaces(currentIface))
 	})
 
-	registerAlertRules(mux, alertMgr)
+	registerAlertRules(mux, alertMgr, writeMu)
 
 	mux.HandleFunc("/api/alerts/test", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -299,8 +302,9 @@ func StartWebServer(cfg Config) error {
 }
 
 // registerAlertRules serves /api/alerts, which lists, adds, changes and
-// deletes the email alert rules.
-func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager) {
+// deletes the email alert rules. A change holds writeMu, the settings API's,
+// so a failed settings import does not put back the rules over it.
+func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager, writeMu *sync.Mutex) {
 	mux.HandleFunc("/api/alerts", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -315,7 +319,10 @@ func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager) {
 				writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
 				return
 			}
-			if err := alertMgr.AddConfig(cfg); err != nil {
+			writeMu.Lock()
+			err := alertMgr.AddConfig(cfg)
+			writeMu.Unlock()
+			if err != nil {
 				logx.Errorf("Saving an alert rule: %v", err)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
@@ -337,7 +344,10 @@ func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager) {
 				writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
 				return
 			}
-			switch err := alertMgr.UpdateConfig(cfg); {
+			writeMu.Lock()
+			err := alertMgr.UpdateConfig(cfg)
+			writeMu.Unlock()
+			switch {
 			case err == nil:
 				writeJSON(w, map[string]string{"status": "ok"})
 			case errors.Is(err, alert.ErrPassNeeded):
@@ -354,7 +364,10 @@ func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager) {
 				http.Error(w, "id required", http.StatusBadRequest)
 				return
 			}
-			switch err := alertMgr.DeleteConfig(id); {
+			writeMu.Lock()
+			err := alertMgr.DeleteConfig(id)
+			writeMu.Unlock()
+			switch {
 			case err == nil:
 				writeJSON(w, map[string]string{"status": "ok"})
 			case errors.Is(err, alert.ErrRuleNotFound):

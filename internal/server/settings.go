@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -26,6 +27,10 @@ type settingsAPI struct {
 	locked      []string
 	ifaceExists func(string) bool
 	setLevel    func(logx.Level)
+	// writeMu makes a save one step from reading the stored settings to
+	// putting the saved ones in effect. The settings import and the alert
+	// rule API hold it too.
+	writeMu *sync.Mutex
 
 	restartDelay time.Duration
 	cleanup      func()
@@ -45,6 +50,7 @@ func newSettingsAPI(st *settings.Store, am *auth.Manager, running settings.Setti
 		locked:       locked,
 		ifaceExists:  settings.InterfaceExists,
 		setLevel:     logx.SetLevel,
+		writeMu:      new(sync.Mutex),
 		restartDelay: time.Second,
 		cleanup:      netutil.RemoveScanNotrack,
 		executable:   os.Executable,
@@ -78,15 +84,18 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 				return
 			}
 			p := body.Patch
-			// Turning HTTPS off and letting updates install on their own
-			// both take the account password again.
-			cur := a.store.Get()
-			httpsOff := p.HTTPS != nil && p.HTTPS.Enabled != nil && !*p.HTTPS.Enabled && cur.HTTPS.Enabled
-			autoOn := p.Update != nil && p.Update.AutoInstall != nil && *p.Update.AutoInstall && !cur.Update.AutoInstall
-			if (httpsOff || autoOn) && !reauth(w, r, a.am, body.CurrentPassword) {
-				return
+			a.writeMu.Lock()
+			if needsReauth(p, a.store.Get()) {
+				// The password check is slow, so it runs without the lock.
+				// Once it passes the save may go on whatever is stored then.
+				a.writeMu.Unlock()
+				if !reauth(w, r, a.am, body.CurrentPassword) {
+					return
+				}
+				a.writeMu.Lock()
 			}
-			stored, changes, err := a.store.Update(p, a.locked, a.ifaceExists)
+			stored, changes, err := a.saveLocked(p)
+			a.writeMu.Unlock()
 			var fe *settings.FieldError
 			switch {
 			case errors.As(err, &fe):
@@ -103,14 +112,6 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 				jsonError(w, http.StatusInternalServerError, "could not save the settings")
 				return
 			}
-			for _, c := range changes {
-				if c.Name == "log.level" {
-					if lv, err := logx.ParseLevel(stored.Log.Level); err == nil {
-						a.setLevel(lv)
-					}
-				}
-			}
-			applyScanExclude(changes, stored)
 			if len(changes) > 0 {
 				logx.Infof("Settings changed from %s: %v", clientIP(r), changes)
 			}
@@ -143,6 +144,33 @@ func (a *settingsAPI) register(mux *http.ServeMux) {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
+}
+
+// needsReauth reports whether p takes the account password again against
+// the stored settings cur: turning HTTPS off and letting updates install on
+// their own both do.
+func needsReauth(p settings.Patch, cur settings.Settings) bool {
+	httpsOff := p.HTTPS != nil && p.HTTPS.Enabled != nil && !*p.HTTPS.Enabled && cur.HTTPS.Enabled
+	autoOn := p.Update != nil && p.Update.AutoInstall != nil && *p.Update.AutoInstall && !cur.Update.AutoInstall
+	return httpsOff || autoOn
+}
+
+// saveLocked stores p and puts the log level and the scan exclusion list
+// it changes in effect. The caller holds writeMu.
+func (a *settingsAPI) saveLocked(p settings.Patch) (settings.Settings, []settings.Change, error) {
+	stored, changes, err := a.store.Update(p, a.locked, a.ifaceExists)
+	if err != nil {
+		return stored, changes, err
+	}
+	for _, c := range changes {
+		if c.Name == "log.level" {
+			if lv, err := logx.ParseLevel(stored.Log.Level); err == nil {
+				a.setLevel(lv)
+			}
+		}
+	}
+	applyScanExclude(changes, stored)
+	return stored, changes, nil
 }
 
 // restart waits for the answer to reach the browser, takes the conntrack

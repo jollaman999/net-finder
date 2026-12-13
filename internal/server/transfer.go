@@ -70,16 +70,21 @@ type transferAPI struct {
 	// setLevel puts an imported log level in effect at once, as a save on
 	// the Logs tab does.
 	setLevel func(logx.Level)
-	// mu makes an export or an import one step: two imports at once could
-	// otherwise leave the settings of one file and the rules of the other,
-	// and an export taken during an import half of each.
-	mu sync.Mutex
+	// writeMu is the settings API's writeMu. An import holds it from
+	// storing the settings to putting them in effect or back, so two
+	// imports do not leave the settings of one file and the rules of the
+	// other, and a failed import puts back nothing saved meanwhile. An
+	// export holds it while reading, so it does not take half an import.
+	writeMu *sync.Mutex
 	// ifaceExists says whether a network interface named in a file is on
 	// this machine; tests replace it.
 	ifaceExists func(string) bool
 }
 
 func (a *transferAPI) register(mux *http.ServeMux) {
+	if a.writeMu == nil {
+		a.writeMu = new(sync.Mutex)
+	}
 	mux.HandleFunc("/api/export/settings", a.exportSettings)
 	mux.HandleFunc("/api/import/settings", a.importSettings)
 }
@@ -115,22 +120,27 @@ func (a *transferAPI) exportSettings(w http.ResponseWriter, r *http.Request) {
 	if !a.checkAccount(w, r, body.AccountPassword) {
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	cur, err := json.Marshal(a.st.Get())
+	a.writeMu.Lock()
+	st, rules := a.st.Get(), a.alerts.GetConfigs()
+	var (
+		targets []sshtarget.Exported
+		err     error
+	)
+	if a.targets != nil {
+		targets, err = a.targets.Export()
+	}
+	a.writeMu.Unlock()
+	if err != nil {
+		logx.Errorf("Settings export: %v", err)
+		jsonError(w, http.StatusInternalServerError, "could not read the SSH targets")
+		return
+	}
+	cur, err := json.Marshal(st)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var targets []sshtarget.Exported
-	if a.targets != nil {
-		if targets, err = a.targets.Export(); err != nil {
-			logx.Errorf("Settings export: %v", err)
-			jsonError(w, http.StatusInternalServerError, "could not read the SSH targets")
-			return
-		}
-	}
-	content, err := json.Marshal(settingsContent{Settings: cur, Alerts: a.alerts.GetConfigs(), SSHTargets: targets})
+	content, err := json.Marshal(settingsContent{Settings: cur, Alerts: rules, SSHTargets: targets})
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -148,7 +158,7 @@ func (a *transferAPI) exportSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logx.Infof("Settings exported by %q from %s", sessionFrom(r).Username, clientIP(r))
-	writeJSON(w, map[string]any{"kind": transferKindSettings, "file": sealed, "exportedAt": now, "alerts": len(a.alerts.GetConfigs()), "sshTargets": len(targets)})
+	writeJSON(w, map[string]any{"kind": transferKindSettings, "file": sealed, "exportedAt": now, "alerts": len(rules), "sshTargets": len(targets)})
 }
 
 func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
@@ -218,8 +228,29 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	stored, changes, ok := a.store(w, patch, c, importTargets)
+	if !ok {
+		return
+	}
+	if importTargets && a.reloadTargets != nil {
+		a.reloadTargets()
+	}
+	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules, SSH targets %s", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts), importedCount(importTargets, len(c.SSHTargets)))
+	restart := len(settings.PendingRestart(a.running, stored, a.locked)) > 0
+	out := map[string]any{"status": "ok", "changes": changes, "skipped": skipped,
+		"alerts": len(c.Alerts), "restartRequired": restart, "exportedAt": f.ExportedAt, "exportedBy": f.ExportedBy}
+	if importTargets {
+		out["sshTargets"] = len(c.SSHTargets)
+	}
+	writeJSON(w, out)
+}
+
+// store stores the settings, alert rules and SSH targets of an import and
+// puts the settings in effect, or on an error answers the request, puts
+// back what it changed and reports false.
+func (a *transferAPI) store(w http.ResponseWriter, patch settings.Patch, c settingsContent, importTargets bool) (settings.Settings, []settings.Change, bool) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
 	before := a.st.Get()
 	beforeAlerts := a.alerts.GetConfigs()
 	stored, changes, err := a.st.Update(patch, a.locked, a.ifaceExists)
@@ -229,10 +260,10 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]string{"error": fe.Error(), "field": fe.Field})
-			return
+			return settings.Settings{}, nil, false
 		}
 		jsonError(w, http.StatusInternalServerError, err.Error())
-		return
+		return settings.Settings{}, nil, false
 	}
 	// Put the settings back, so a failed import changes nothing.
 	putBack := func(err error) {
@@ -246,7 +277,7 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 	if err := a.alerts.ReplaceConfigs(c.Alerts); err != nil {
 		putBack(err)
 		jsonError(w, http.StatusInternalServerError, "could not store the alert rules; nothing was imported")
-		return
+		return settings.Settings{}, nil, false
 	}
 	if importTargets {
 		if err := a.targets.Import(c.SSHTargets); err != nil {
@@ -255,7 +286,7 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			putBack(err)
 			jsonError(w, http.StatusInternalServerError, "could not store the SSH targets; nothing was imported")
-			return
+			return settings.Settings{}, nil, false
 		}
 	}
 	for _, ch := range changes {
@@ -266,17 +297,7 @@ func (a *transferAPI) importSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	applyScanExclude(changes, stored)
-	if importTargets && a.reloadTargets != nil {
-		a.reloadTargets()
-	}
-	logx.Infof("Settings imported by %q from %s: %d settings changed, %d alert rules, SSH targets %s", sessionFrom(r).Username, clientIP(r), len(changes), len(c.Alerts), importedCount(importTargets, len(c.SSHTargets)))
-	restart := len(settings.PendingRestart(a.running, stored, a.locked)) > 0
-	out := map[string]any{"status": "ok", "changes": changes, "skipped": skipped,
-		"alerts": len(c.Alerts), "restartRequired": restart, "exportedAt": f.ExportedAt, "exportedBy": f.ExportedBy}
-	if importTargets {
-		out["sshTargets"] = len(c.SSHTargets)
-	}
-	writeJSON(w, out)
+	return stored, changes, true
 }
 
 // importedCount says how many SSH targets an import stored, or that the file
