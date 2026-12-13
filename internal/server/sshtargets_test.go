@@ -51,7 +51,7 @@ func newSSHTargetServerWith(t *testing.T, coll sshCollector) (*authClient, *ssht
 	}
 	mux := http.NewServeMux()
 	registerAuth(mux, am)
-	(&sshTargetAPI{st: targets, coll: coll}).register(mux)
+	(&sshTargetAPI{st: targets, coll: coll, am: am}).register(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	ts := httptest.NewServer(http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))
 	t.Cleanup(ts.Close)
@@ -105,12 +105,13 @@ func TestSSHTargetsCRUD(t *testing.T) {
 	if code, _ := a.do("POST", "/api/ssh-targets", `{"name":"x","bogus":1}`, true); code != 400 {
 		t.Errorf("unknown field: %d", code)
 	}
-	if code, out := a.do("PUT", fmt.Sprintf("/api/ssh-targets/%d", innerID), fmt.Sprintf(`{"name":"inner","address":"198.51.100.7","user":"root","jumps":[%d]}`, innerID), true); code != 400 || out["field"] != "jumps" {
+	if code, out := a.do("PUT", fmt.Sprintf("/api/ssh-targets/%d", innerID), fmt.Sprintf(`{"name":"inner","address":"198.51.100.7","user":"root","jumps":[%d],"currentPassword":"correct horse"}`, innerID), true); code != 400 || out["field"] != "jumps" { // hook:allow (a fake test password)
 		t.Errorf("own jump: %d %v", code, out)
 	}
 
 	// A PUT without secrets keeps them, and without enabled keeps it off.
-	code, out = a.do("PUT", fmt.Sprintf("/api/ssh-targets/%d", innerID), `{"name":"inner2","address":"198.51.100.8","user":"root","kind":"netdev","description":"core"}`, true)
+	// Keeping them for another address takes the account password.
+	code, out = a.do("PUT", fmt.Sprintf("/api/ssh-targets/%d", innerID), `{"name":"inner2","address":"198.51.100.8","user":"root","kind":"netdev","description":"core","currentPassword":"correct horse"}`, true) // hook:allow (a fake test password)
 	if code != 200 || out["name"] != "inner2" || out["passwordSet"] != true || out["enabled"] != false || out["kind"] != "netdev" || fmt.Sprint(out["jumps"]) != fmt.Sprintf("[%d]", jumpID) {
 		t.Fatalf("update: %d %v", code, out)
 	}
@@ -197,7 +198,8 @@ func TestSSHTargetHostKeyOverHTTP(t *testing.T) {
 	_, out := a.do("POST", "/api/ssh-targets", `{"name":"h","address":"192.0.2.1","user":"u","password":"p"}`, true)
 	id := uint(out["id"].(float64))
 	path := fmt.Sprintf("/api/ssh-targets/%d/host-key", id)
-	if code, _ := a.do("POST", path, `{"fingerprint":"SHA256:x"}`, true); code != 409 {
+	const cur = `,"currentPassword":"correct horse"` // hook:allow (a fake test password)
+	if code, _ := a.do("POST", path, `{"fingerprint":"SHA256:x"`+cur+`}`, true); code != 409 {
 		t.Errorf("approve with nothing waiting: %d", code)
 	}
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
@@ -209,16 +211,34 @@ func TestSSHTargetHostKeyOverHTTP(t *testing.T) {
 	if _, out := a.do("GET", fmt.Sprintf("/api/ssh-targets/%d", id), "", false); out["pendingHostKeyFingerprint"] != fp || out["hostKeyFingerprint"] != "" {
 		t.Fatalf("waiting key: %v", out)
 	}
-	if code, _ := a.do("POST", path, `{"fingerprint":"SHA256:AAAA"}`, true); code != 409 {
+	if code, _ := a.do("POST", path, `{"fingerprint":"SHA256:AAAA"`+cur+`}`, true); code != 409 {
 		t.Errorf("approve with a wrong fingerprint: %d", code)
 	}
-	if code, out := a.do("POST", path, `{"fingerprint":"`+fp+`"}`, true); code != 200 || out["hostKeyFingerprint"] != fp || out["pendingHostKeyFingerprint"] != "" {
+	// Approving and forgetting take the account password.
+	if code, out := a.do("POST", path, `{"fingerprint":"`+fp+`"}`, true); code != 400 || out["code"] != "reauth_required" {
+		t.Errorf("approve without the account password: %d %v", code, out)
+	}
+	if code, out := a.do("POST", path, `{"fingerprint":"`+fp+`","currentPassword":"wrong"}`, true); code != 403 || out["code"] != "bad_credentials" {
+		t.Errorf("approve with a wrong account password: %d %v", code, out)
+	}
+	if _, out := a.do("GET", fmt.Sprintf("/api/ssh-targets/%d", id), "", false); out["pendingHostKeyFingerprint"] != fp || out["hostKeyFingerprint"] != "" {
+		t.Fatalf("a refused approval changed the key: %v", out)
+	}
+	if code, out := a.do("POST", path, `{"fingerprint":"`+fp+`"`+cur+`}`, true); code != 200 || out["hostKeyFingerprint"] != fp || out["pendingHostKeyFingerprint"] != "" {
 		t.Errorf("approve: %d %v", code, out)
 	}
-	if code, out := a.do("DELETE", path, "", true); code != 200 || out["hostKeyFingerprint"] != "" {
+	for _, body := range []string{"", `{}`, `{"currentPassword":"wrong"}`} {
+		if code, _ := a.do("DELETE", path, body, true); code != 400 && code != 403 {
+			t.Errorf("clear with %q: %d, want 400 or 403", body, code)
+		}
+	}
+	if _, out := a.do("GET", fmt.Sprintf("/api/ssh-targets/%d", id), "", false); out["hostKeyFingerprint"] != fp {
+		t.Fatalf("a refused clear forgot the key: %v", out)
+	}
+	if code, out := a.do("DELETE", path, `{"currentPassword":"correct horse"}`, true); code != 200 || out["hostKeyFingerprint"] != "" { // hook:allow (a fake test password)
 		t.Errorf("clear: %d %v", code, out)
 	}
-	if code, _ := a.do("POST", "/api/ssh-targets/999/host-key", `{"fingerprint":"x"}`, true); code != 404 {
+	if code, _ := a.do("POST", "/api/ssh-targets/999/host-key", `{"fingerprint":"x"`+cur+`}`, true); code != 404 {
 		t.Errorf("approve on a missing target: %d", code)
 	}
 }
@@ -325,13 +345,17 @@ func TestSSHTargetsReloadAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := fmt.Sprintf("/api/ssh-targets/%d/host-key", id)
-	if code, _ := a.do("POST", path, `{"fingerprint":"`+ssh.FingerprintSHA256(pk)+`"}`, true); code != 200 || coll.reloadCount() != 3 {
+	const cur = `,"currentPassword":"correct horse"` // hook:allow (a fake test password)
+	if code, _ := a.do("POST", path, `{"fingerprint":"`+ssh.FingerprintSHA256(pk)+`"}`, true); code != 400 || coll.reloadCount() != 2 {
+		t.Errorf("approve without the account password: %d, %d reloads", code, coll.reloadCount())
+	}
+	if code, _ := a.do("POST", path, `{"fingerprint":"`+ssh.FingerprintSHA256(pk)+`"`+cur+`}`, true); code != 200 || coll.reloadCount() != 3 {
 		t.Errorf("approve: %d, %d reloads", code, coll.reloadCount())
 	}
-	if code, _ := a.do("POST", path, `{"fingerprint":"SHA256:x"}`, true); code != 409 || coll.reloadCount() != 3 {
+	if code, _ := a.do("POST", path, `{"fingerprint":"SHA256:x"`+cur+`}`, true); code != 409 || coll.reloadCount() != 3 {
 		t.Errorf("refused approve: %d, %d reloads", code, coll.reloadCount())
 	}
-	if code, _ := a.do("DELETE", path, "", true); code != 200 || coll.reloadCount() != 4 {
+	if code, _ := a.do("DELETE", path, `{`+cur[1:]+`}`, true); code != 200 || coll.reloadCount() != 4 {
 		t.Errorf("clear: %d, %d reloads", code, coll.reloadCount())
 	}
 	if code, _ := a.do("DELETE", fmt.Sprintf("/api/ssh-targets/%d", id), "", true); code != 200 || coll.reloadCount() != 5 {

@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"net-finder/internal/auth"
 	"net-finder/internal/collect"
 	"net-finder/internal/logx"
 	"net-finder/internal/sshtarget"
@@ -15,9 +20,12 @@ import (
 
 // sshTargetAPI serves the SSH targets of the SSH collection tab. Every path
 // is the admin's (permitted names none of them). The secrets go in and never
-// come out: an answer says only whether each is stored.
+// come out: an answer says only whether each is stored. Sending a stored
+// secret somewhere new, and trusting or forgetting a host key, take the
+// account password again (see repointNeedsReauth).
 type sshTargetAPI struct {
 	st *sshtarget.Store
+	am *auth.Manager
 	// coll is the collection from the targets; nil where none runs. It is
 	// told of every change to the targets.
 	coll sshCollector
@@ -113,6 +121,8 @@ func sshTargetViewOf(t sshtarget.Target, jumps []uint, status sshTargetStatus) s
 // sshTargetBody is what POST and PUT take. An empty secret on a PUT keeps
 // the stored one; its clear flag removes it. Enabled left out is on for a new
 // target and unchanged on a PUT, and so are Jumps (none for a new target).
+// CurrentPassword is the account password a PUT needs when it keeps a
+// stored secret for another server (see repointNeedsReauth).
 type sshTargetBody struct {
 	Name               string  `json:"name"`
 	Address            string  `json:"address"`
@@ -128,6 +138,7 @@ type sshTargetBody struct {
 	ClearPrivateKey    bool    `json:"clearPrivateKey"`
 	ClearKeyPassphrase bool    `json:"clearKeyPassphrase"`
 	Jumps              *[]uint `json:"jumps"`
+	CurrentPassword    string  `json:"currentPassword"`
 }
 
 func (b sshTargetBody) input(enabled bool) sshtarget.Input {
@@ -213,6 +224,14 @@ func (a *sshTargetAPI) item(w http.ResponseWriter, r *http.Request) {
 			a.refuse(w, "Saving an SSH target", err)
 			return
 		}
+		jumps, err := a.st.Jumps(id)
+		if err != nil {
+			a.fail(w, "Saving an SSH target", err)
+			return
+		}
+		if repointNeedsReauth(cur, jumps, b) && !reauth(w, r, a.am, b.CurrentPassword) {
+			return
+		}
 		t, err := a.st.Update(id, b.input(cur.Enabled))
 		if err != nil {
 			a.refuse(w, "Saving an SSH target", err)
@@ -240,33 +259,43 @@ func (a *sshTargetAPI) item(w http.ResponseWriter, r *http.Request) {
 
 // hostKey approves the host key waiting on a target (POST, with the
 // fingerprint the person compared) or forgets the trusted and the waiting
-// key (DELETE).
+// key (DELETE). Both take the account password: a key trusted is a server
+// the stored secrets are sent to.
 func (a *sshTargetAPI) hostKey(w http.ResponseWriter, r *http.Request) {
 	id, ok := sshTargetID(w, r)
 	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var b struct {
+		Fingerprint     string `json:"fingerprint"`
+		CurrentPassword string `json:"currentPassword"`
+	}
+	// A DELETE may come without a body; it then lacks the password.
+	if err := json.NewDecoder(r.Body).Decode(&b); err != nil && (r.Method == http.MethodPost || !errors.Is(err, io.EOF)) {
+		jsonError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if _, err := a.st.Get(id); err != nil {
+		a.refuse(w, "Changing the host key of an SSH target", err)
+		return
+	}
+	if !reauth(w, r, a.am, b.CurrentPassword) {
 		return
 	}
 	var (
 		err  error
 		done string
 	)
-	switch r.Method {
-	case http.MethodPost:
-		var b struct {
-			Fingerprint string `json:"fingerprint"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
-			jsonError(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
+	if r.Method == http.MethodPost {
 		err = a.st.ApproveHostKey(id, b.Fingerprint)
 		done = "approved"
-	case http.MethodDelete:
+	} else {
 		err = a.st.ClearHostKey(id)
 		done = "cleared"
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
 	}
 	if err != nil {
 		a.refuse(w, "Changing the host key of an SSH target", err)
@@ -318,6 +347,52 @@ func (a *sshTargetAPI) test(w http.ResponseWriter, r *http.Request) {
 	}
 	logx.Infof("SSH target %q (%s) tested by %q: %s", t.Name, t.Addr(), sessionFrom(r).Username, outcome)
 	writeJSON(w, res)
+}
+
+// repointNeedsReauth says whether a PUT of b on cur, whose jump route is jumps,
+// takes the account password: it keeps a stored secret (sends none in its
+// place and does not clear it) while it changes where that secret goes, the
+// address, port, account or jump route. A secret sent anew is the sender's
+// own, as with the SMTP password of an alert rule.
+func repointNeedsReauth(cur sshtarget.Target, jumps []uint, b sshTargetBody) bool {
+	kept := (cur.PasswordSet() && b.Password == "" && !b.ClearPassword) ||
+		(cur.KeySet() && strings.TrimSpace(b.PrivateKey) == "" && !b.ClearPrivateKey) ||
+		(cur.PassphraseSet() && b.KeyPassphrase == "" && !b.ClearKeyPassphrase)
+	if !kept {
+		return false
+	}
+	port := b.Port
+	if port == 0 {
+		port = sshtarget.DefaultPort
+	}
+	same := sameSSHHost(cur.Address, b.Address) && port == cur.Port && strings.TrimSpace(b.User) == cur.User &&
+		(b.Jumps == nil || slices.Equal(*b.Jumps, jumps))
+	return !same
+}
+
+// sameSSHHost says whether two addresses name the same host: IP addresses
+// are compared as addresses, whatever way they are written, and host names
+// without regard to the case of ASCII letters. Other bytes must match: Unicode
+// case folding would take the Kelvin sign for a k.
+func sameSSHHost(a, b string) bool {
+	return sshHostKey(a) == sshHostKey(b)
+}
+
+func sshHostKey(v string) string {
+	v = strings.TrimSpace(v)
+	if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
+		v = v[1 : len(v)-1]
+	}
+	if ip := net.ParseIP(v); ip != nil {
+		return ip.String()
+	}
+	b := []byte(v)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func sshTargetID(w http.ResponseWriter, r *http.Request) (uint, bool) {

@@ -74,7 +74,7 @@ func StartWebServer(cfg Config) error {
 	(&transferAPI{am: am, st: cfg.Settings, alerts: alertMgr, targets: cfg.SSHTargets, reloadTargets: reload, locked: cfg.Locked, running: cfg.Running, version: version,
 		ifaceExists: settings.InterfaceExists, setLevel: logx.SetLevel, writeMu: writeMu}).register(mux)
 	if cfg.SSHTargets != nil {
-		(&sshTargetAPI{st: cfg.SSHTargets, coll: coll}).register(mux)
+		(&sshTargetAPI{st: cfg.SSHTargets, coll: coll, am: am}).register(mux)
 	}
 	if cfg.Update != nil {
 		cfg.Update.register(mux, am)

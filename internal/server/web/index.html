@@ -1578,6 +1578,11 @@ tr.subnet-header:hover { background: var(--control-hover); }
             <div class="ssh-jump-add"><select class="form-input" id="ssh-jumpAdd"></select><button type="button" class="btn" onclick="addSSHJump()" data-i18n="ssh_jump_add">Add</button></div>
             <div class="field-hint" data-i18n="ssh_jumps_hint"></div>
           </div>
+          <div class="form-group" id="sshCurPass" style="display:none">
+            <label class="form-label" for="sshCur" data-i18n="auth_current_pass">Current password</label>
+            <input class="form-input" id="sshCur" type="password" autocomplete="current-password">
+            <div class="field-hint" data-i18n="ssh_reauth_hint"></div>
+          </div>
           <div class="settings-actions">
             <button class="btn btn-primary" type="submit" id="btnSSHSave" data-i18n="btn_save">Save</button>
             <button class="btn btn-danger" type="button" id="btnSSHDelete" onclick="deleteSSHTarget()" data-i18n="btn_delete">Delete</button>
@@ -2121,6 +2126,8 @@ const i18n = {
     ssh_hk_clear: 'Forget the key',
     ssh_hk_clear_confirm: 'Forget the host key of {0}? It is not connected to again until a key is approved.',
     ssh_hk_cleared: 'The host key of {0} is forgotten.',
+    ssh_reauth_hint: 'The stored password or key would be used for another address, port, account or jump route. Enter your own account password to allow it, or type the SSH password and key again. The host key buttons above use this box too.',
+    ssh_hk_cur_hint: 'Approving or forgetting a host key takes your own account password.',
     ssh_added: 'SSH target {0} added.',
     ssh_saved: 'SSH target {0} saved.',
     ssh_deleted: 'SSH target {0} deleted.',
@@ -2667,6 +2674,8 @@ const i18n = {
     ssh_hk_clear: '키 잊기',
     ssh_hk_clear_confirm: '{0} 의 호스트 키를 잊을까요? 키를 다시 승인할 때까지 접속하지 않습니다.',
     ssh_hk_cleared: '{0} 의 호스트 키를 잊었습니다.',
+    ssh_reauth_hint: '저장된 비밀번호·키를 다른 주소·포트·계정·경유 경로에 쓰게 됩니다. 허용하려면 내 계정 비밀번호를 입력하거나, SSH 비밀번호·키를 다시 입력하세요. 위의 호스트 키 버튼도 이 칸을 씁니다.',
+    ssh_hk_cur_hint: '호스트 키를 승인하거나 잊으려면 내 계정 비밀번호가 필요합니다.',
     ssh_added: '{0} SSH 대상을 추가했습니다.',
     ssh_saved: '{0} SSH 대상을 저장했습니다.',
     ssh_deleted: '{0} SSH 대상을 삭제했습니다.',
@@ -3213,6 +3222,8 @@ const i18n = {
     ssh_hk_clear: '鍵を忘れる',
     ssh_hk_clear_confirm: '{0} のホスト鍵を忘れますか? 鍵を承認するまで接続しません。',
     ssh_hk_cleared: '{0} のホスト鍵を忘れました。',
+    ssh_reauth_hint: '保存済みのパスワードや鍵を別のアドレス・ポート・アカウント・経由経路に使うことになります。許可するには自分のアカウントのパスワードを入力するか、SSH のパスワードや鍵を入力し直してください。上のホスト鍵のボタンもこの欄を使います。',
+    ssh_hk_cur_hint: 'ホスト鍵の承認や削除には自分のアカウントのパスワードが必要です。',
     ssh_added: 'SSH 接続先 {0} を追加しました。',
     ssh_saved: 'SSH 接続先 {0} を保存しました。',
     ssh_deleted: 'SSH 接続先 {0} を削除しました。',
@@ -3759,6 +3770,8 @@ const i18n = {
     ssh_hk_clear: '忘记密钥',
     ssh_hk_clear_confirm: '忘记 {0} 的主机密钥吗？在重新批准密钥之前不会连接。',
     ssh_hk_cleared: '已忘记 {0} 的主机密钥。',
+    ssh_reauth_hint: '已保存的密码或密钥将用于其他地址、端口、账户或跳板路径。要允许，请输入你自己的账户密码，或重新输入 SSH 密码和密钥。上方的主机密钥按钮也使用此栏。',
+    ssh_hk_cur_hint: '批准或忘记主机密钥需要你自己的账户密码。',
     ssh_added: '已添加 SSH 目标 {0}。',
     ssh_saved: '已保存 SSH 目标 {0}。',
     ssh_deleted: '已删除 SSH 目标 {0}。',
@@ -4284,7 +4297,8 @@ function showLogin(setupPending) {
   usersData = [];
   ['accCurrent', 'accPass', 'accPass2', 'httpsOffCur', 'renewCur', 'instCur', 'instKeyPass', 'instKey',
     'userAddPass', 'userAddPass2', 'userAddCur', 'userEditPass', 'userEditPass2', 'userEditCur',
-    'updInstallCur', 'updAutoCur'].forEach(id => { document.getElementById(id).value = ''; });
+    'updInstallCur', 'updAutoCur', 'sshCur'].forEach(id => { document.getElementById(id).value = ''; });
+  closeSSHEdit();
   clearBackupForms();
   document.getElementById('btnLogout').style.display = 'none';
   document.getElementById('authTitle').textContent = t('auth_login_title');
@@ -4600,11 +4614,19 @@ async function loadSSHTargets() {
     try { d = await r.json(); } catch (e) {}
     if (!r.ok) throw new Error((d && d.error) || String(r.status));
     sshTargets = Array.isArray(d) ? d : [];
+    clearSSHError('sshListMsg');
   } catch (e) {
     sshTargets = [];
     authMsg('sshListMsg', false, t('ssh_load_fail').replace('{0}', e.message));
   }
   renderSSHTab();
+}
+
+// clearSSHError empties the message at id when it shows an error, so an
+// action that went through does not leave an older failure beside it.
+function clearSSHError(id) {
+  const el = document.getElementById(id);
+  if (el && el.querySelector('.alert-msg-err')) el.innerHTML = '';
 }
 
 function sshTargetName(id) {
@@ -4738,7 +4760,10 @@ async function refreshSSHTargets() {
     const r = await api('/api/ssh-targets');
     if (r.ok) {
       const d = await r.json();
-      if (Array.isArray(d)) sshTargets = d;
+      if (Array.isArray(d)) {
+        sshTargets = d;
+        clearSSHError('sshListMsg');
+      }
     }
   } catch (e) {}
   renderSSHList();
@@ -4786,6 +4811,7 @@ function editSSHTarget(id) {
     document.getElementById('ssh-' + name + '-clearbox').style.display = set ? '' : 'none';
   }
   sshJumps = tg ? tg.jumps.slice() : [];
+  showSSHCurPass(false);
   renderSSHEditTitle();
   document.getElementById('btnSSHDelete').style.display = tg ? '' : 'none';
   markSSHField('');
@@ -4800,12 +4826,37 @@ function closeSSHEdit() {
   sshEditing = null;
   sshJumps = [];
   for (const [name] of sshSecrets) document.getElementById('ssh-' + name).value = '';
+  showSSHCurPass(false);
   authMsg('sshEditMsg', true, '');
   document.getElementById('sshEditBox').style.display = 'none';
+  document.getElementById('sshHostKeyBox').innerHTML = '';
+}
+
+// showSSHCurPass shows the account password box of the form, which the
+// server asks for when a save would use a stored secret somewhere new, or
+// hides and empties it. One box at a time takes the account password: while
+// this one shows, the host key box hides its own and its buttons use this
+// one, keeping what was typed there.
+function showSSHCurPass(on) {
+  const cur = document.getElementById('sshCur');
+  const hk = document.getElementById('sshHkCur');
+  document.getElementById('sshCurPass').style.display = on ? '' : 'none';
+  const hkBox = document.getElementById('sshHkCurBox');
+  if (hkBox) hkBox.style.display = on ? 'none' : '';
+  if (on && hk && !cur.value) cur.value = hk.value;
+  if (!on) cur.value = '';
+}
+
+// sshPassInput is the account password box in use in the form: the one by
+// Save when the server asked for it there, else the host key box's, if any.
+function sshPassInput() {
+  if (document.getElementById('sshCurPass').style.display !== 'none') return document.getElementById('sshCur');
+  return document.getElementById('sshHkCur');
 }
 
 // renderSSHHostKey shows, for the target in the form, the trusted key and
-// the one waiting, with Approve for a waiting key and Forget for any.
+// the one waiting, with Approve for a waiting key and Forget for any, and
+// the account password box both of them take.
 function renderSSHHostKey() {
   const box = document.getElementById('sshHostKeyBox');
   const tg = sshEditing ? sshTargets.find(x => x.id === sshEditing) : null;
@@ -4819,7 +4870,13 @@ function renderSSHHostKey() {
   if (tg.pendingHostKeyFingerprint) html += '<div style="margin-top:4px">' + esc(t('ssh_hk_pending')).replace('{0}', fp(tg.pendingHostKeyFingerprint)) + '</div>';
   const buttons = (tg.pendingHostKeyFingerprint ? '<button class="btn btn-warning" type="button" id="btnSSHApprove" onclick="approveSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_approve')) + '</button>' : '')
     + (st !== 'none' ? '<button class="btn" type="button" onclick="clearSSHHostKey(' + tg.id + ')">' + esc(t('ssh_hk_clear')) + '</button>' : '');
-  if (buttons) html += '<div class="settings-actions">' + buttons + '</div>';
+  if (buttons) {
+    const hide = document.getElementById('sshCurPass').style.display !== 'none' ? ';display:none' : '';
+    html += '<div class="form-group" id="sshHkCurBox" style="margin-top:8px' + hide + '"><label class="form-label" for="sshHkCur">' + esc(t('auth_current_pass')) + '</label>'
+      + '<input class="form-input" id="sshHkCur" type="password" autocomplete="current-password">'
+      + '<div class="field-hint">' + esc(t('ssh_hk_cur_hint')) + '</div></div>';
+    html += '<div class="settings-actions">' + buttons + '</div>';
+  }
   box.innerHTML = html + '<div id="sshHostKeyMsg"></div></div>';
 }
 
@@ -4865,7 +4922,8 @@ function sshErrorText(res) {
   const field = res.data.field || '';
   const detail = res.data.error || String(res.status);
   if (sshFieldNames.includes(field)) return t('set_err_field').replace('{0}', t(sshFieldLabel(field))).replace('{1}', detail);
-  return t('auth_error').replace('{0}', detail);
+  if (res.data.code === 'reauth_required') return t('https_cur_pass_required');
+  return authErrorText(res, 'auth_wrong_current');
 }
 
 async function saveSSHTarget() {
@@ -4884,14 +4942,19 @@ async function saveSSHTarget() {
     if (v) body[name] = v;
     else if (document.getElementById('ssh-' + name + '-clear').checked) body['clear' + name[0].toUpperCase() + name.slice(1)] = true;
   }
+  const pass = sshPassInput();
+  if (pass && pass.value) body.currentPassword = pass.value; // hook:allow (a field name; the value is what the user typed)
   const editing = sshEditing;
   const btn = document.getElementById('btnSSHSave');
   btn.disabled = true;
   try {
     const res = await apiJSON(editing ? '/api/ssh-targets/' + editing : '/api/ssh-targets', editing ? 'PUT' : 'POST', body);
     if (res.status !== 200) {
-      markSSHField(res.data.field || '');
+      const reauth = res.data.code === 'reauth_required' || res.data.code === 'bad_credentials' || res.status === 429;
+      if (reauth) showSSHCurPass(true);
+      markSSHField(reauth ? '' : res.data.field || '');
       authMsg('sshEditMsg', false, sshErrorText(res));
+      if (reauth) document.getElementById('sshCur').focus();
       return;
     }
     closeSSHEdit();
@@ -4923,36 +4986,63 @@ async function deleteSSHTarget() {
   }
 }
 
-// sshHostKeyRequest sends an approval or a forget and shows the outcome
-// where it was asked from: the form when the target is open in it, else the
-// list.
+// sshHostKeyRequest sends an approval or a forget with the account password
+// typed in the form and shows the outcome there.
 async function sshHostKeyRequest(id, method, body, okKey) {
   const tg = sshTargets.find(x => x.id === id);
   const msgId = sshEditing === id ? 'sshHostKeyMsg' : 'sshListMsg';
   try {
     const res = await apiJSON('/api/ssh-targets/' + id + '/host-key', method, body);
-    if (res.status !== 200) { authMsg(msgId, false, sshErrorText(res)); return; }
+    if (res.status !== 200) {
+      authMsg(msgId, false, sshErrorText(res));
+      const pass = sshEditing === id && sshPassInput();
+      if (pass && (res.data.code === 'reauth_required' || res.data.code === 'bad_credentials' || res.status === 429)) pass.focus();
+      return;
+    }
     const i = sshTargets.findIndex(x => x.id === id);
     if (i >= 0) sshTargets[i] = res.data;
     renderSSHTab();
+    if (sshEditing === id) clearSSHError('sshEditMsg');
     authMsg(sshEditing === id ? 'sshHostKeyMsg' : 'sshListMsg', true, t(okKey).replace('{0}', tg ? tg.name : id));
   } catch (e) {
     authMsg(msgId, false, t('auth_error').replace('{0}', e.message));
   }
 }
 
+// sshHostKeyPass returns the account password typed for the host key of
+// the target id, '' when none is. Asked from the list, it opens the target
+// in the form with the password box in focus and returns null: the request
+// waits for the person to type it. An empty one goes to the server, which
+// says what is missing.
+function sshHostKeyPass(id) {
+  if (sshEditing !== id) {
+    editSSHTarget(id);
+    if (sshEditing !== id) return null;
+    document.getElementById('sshHostKey').scrollIntoView({ block: 'nearest' });
+    const pass = sshPassInput();
+    if (pass) pass.focus();
+    return null;
+  }
+  const pass = sshPassInput();
+  return pass ? pass.value : '';
+}
+
 function approveSSHHostKey(id) {
   const tg = sshTargets.find(x => x.id === id);
   if (!tg || !tg.pendingHostKeyFingerprint) return;
-  if (!confirm(t('ssh_hk_approve_confirm').replace('{0}', tg.pendingHostKeyFingerprint).replace('{1}', tg.name))) return;
-  sshHostKeyRequest(id, 'POST', { fingerprint: tg.pendingHostKeyFingerprint }, 'ssh_hk_approved');
+  const cur = sshHostKeyPass(id);
+  if (cur === null) return;
+  if (cur && !confirm(t('ssh_hk_approve_confirm').replace('{0}', tg.pendingHostKeyFingerprint).replace('{1}', tg.name))) return;
+  sshHostKeyRequest(id, 'POST', { fingerprint: tg.pendingHostKeyFingerprint, currentPassword: cur }, 'ssh_hk_approved'); // hook:allow (a field name; the value is what the user typed)
 }
 
 function clearSSHHostKey(id) {
   const tg = sshTargets.find(x => x.id === id);
   if (!tg) return;
-  if (!confirm(t('ssh_hk_clear_confirm').replace('{0}', tg.name))) return;
-  sshHostKeyRequest(id, 'DELETE', undefined, 'ssh_hk_cleared');
+  const cur = sshHostKeyPass(id);
+  if (cur === null) return;
+  if (cur && !confirm(t('ssh_hk_clear_confirm').replace('{0}', tg.name))) return;
+  sshHostKeyRequest(id, 'DELETE', { currentPassword: cur }, 'ssh_hk_cleared'); // hook:allow (a field name; the value is what the user typed)
 }
 
 // -- Backup tab --
