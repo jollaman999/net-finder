@@ -2188,6 +2188,71 @@ func fillVendor(macs, vendors []string, set map[string]bool, vendor string) []st
 	return out
 }
 
+// lookupMonitorVendors starts the online lookups of unknown for what the
+// re-check or the ARP or NDP watch of generation gen wrote. The mails m,
+// when not nil, wait for them, and go at once when the mail queue was full.
+// The caller holds no lock.
+func (s *Scanner) lookupMonitorVendors(gen uint64, unknown map[[3]byte][]string, m *sshMail) {
+	s.lookupVendorsLater(unknown, m, func(macs []string, vendor string) {
+		s.monitorVendorFound(gen, macs, vendor)
+	})
+	if m != nil && !m.queued {
+		go s.sendSSHMail(m.ch)
+	}
+}
+
+// monitorVendorFound gives the vendor an online lookup found to what lists
+// one of macs with vendor Unknown: the hosts and their bond MACs, the
+// conflicts, and the ARP and NDP spoof alerts. The lists of a scan that
+// replaced gen are left alone.
+func (s *Scanner) monitorVendorFound(gen uint64, macs []string, vendor string) {
+	if vendor == "" || vendor == "Unknown" {
+		return
+	}
+	set := make(map[string]bool, len(macs))
+	for _, m := range macs {
+		set[strings.ToLower(m)] = true
+	}
+	s.state.Mu.Lock()
+	defer s.state.Mu.Unlock()
+	if gen != s.dataGen {
+		return
+	}
+	for i := range s.state.Hosts {
+		h := &s.state.Hosts[i]
+		if set[strings.ToLower(h.MAC)] && h.Vendor == "Unknown" {
+			h.Vendor = vendor
+		}
+		if v := fillVendor(h.BondMACs, h.BondVendors, set, vendor); v != nil {
+			h.BondVendors = v
+		}
+	}
+	for i := range s.state.Conflicts {
+		c := &s.state.Conflicts[i]
+		if v := fillVendor(c.MACs, c.Vendors, set, vendor); v != nil {
+			c.Vendors = v
+		}
+	}
+	for i := range s.state.ARPAlerts {
+		a := &s.state.ARPAlerts[i]
+		if v := fillVendor(a.OldMACs, a.OldVendors, set, vendor); v != nil {
+			a.OldVendors = v
+		}
+		if set[strings.ToLower(a.NewMAC)] && a.NewVendor == "Unknown" {
+			a.NewVendor = vendor
+		}
+	}
+	for i := range s.state.NDPAlerts {
+		a := &s.state.NDPAlerts[i]
+		if v := fillVendor(a.OldMACs, a.OldVendors, set, vendor); v != nil {
+			a.OldVendors = v
+		}
+		if set[strings.ToLower(a.NewMAC)] && a.NewVendor == "Unknown" {
+			a.NewVendor = vendor
+		}
+	}
+}
+
 // sweepSubnets discovers hosts in newly-learned subnets and merges them into the
 // host list additively. Attached subnets use ARP; remote (routed) subnets use
 // L3 probes - never spoofed cross-subnet ARP.
@@ -2891,30 +2956,6 @@ func sortHostsByIP(hosts []models.HostEntry) {
 	})
 }
 
-// lookupVendor resolves a MAC address string to its vendor name
-// vendorsFor looks up the vendor of every MAC in macs. A MAC missing from the
-// local OUI tables makes Lookup ask an online API (up to two 5s requests),
-// so callers do this before taking state.Mu, never while holding it: every
-// API read and the other monitors wait on that lock.
-func (s *Scanner) vendorsFor(macs []string) map[string]string {
-	out := make(map[string]string, len(macs))
-	for _, m := range macs {
-		if _, ok := out[m]; !ok {
-			out[m] = s.lookupVendor(m)
-		}
-	}
-	return out
-}
-
-func (s *Scanner) lookupVendor(macStr string) string {
-	if db := s.ouiDB(); db != nil {
-		if hw, err := net.ParseMAC(macStr); err == nil {
-			return db.Lookup(hw)
-		}
-	}
-	return "Unknown"
-}
-
 // backgroundProtocolListeners continuously listens for protocol advertisements
 func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 	var backoff retryBackoff
@@ -3136,14 +3177,14 @@ func (s *Scanner) reverifyIPv6(gen uint64) {
 	}
 	ndpResult.Mu.Unlock()
 
-	// Vendors may be looked up online: not under state.Mu.
 	var seenMACs []string
 	for _, set := range currentMACs {
 		for m := range set {
 			seenMACs = append(seenMACs, m)
 		}
 	}
-	vendors := s.vendorsFor(seenMACs)
+	vendors, unknown := s.sshVendors(seenMACs)
+	defer s.lookupMonitorVendors(gen, unknown, nil)
 
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
@@ -3297,7 +3338,9 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 			seenMACs = append(seenMACs, m)
 		}
 	}
-	vendors := s.vendorsFor(seenMACs)
+	vendors, unknown := s.sshVendors(seenMACs)
+	var m *sshMail
+	defer func() { s.lookupMonitorVendors(gen, unknown, m) }()
 
 	s.state.Mu.Lock()
 	defer s.state.Mu.Unlock()
@@ -3333,9 +3376,6 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 
 	s.adoptReprobedMACs(4, currentMACs, vendors)
 	flipped := s.reclassifyLive(currentMACs, time.Now())
-	if len(flipped) > 0 && s.alertMgr != nil {
-		go s.alertMgr.SendConflictAlerts(flipped)
-	}
 
 	// Clean up ARP spoof alerts. Drop an alert when any of:
 	//   - its IP's conflict has resolved,
@@ -3367,9 +3407,7 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 			mailResolved = append(mailResolved, e)
 		}
 	}
-	if len(resolved) > 0 && s.alertMgr != nil && len(mailResolved) > 0 {
-		go s.alertMgr.SendConflictResolvedAlerts(mailResolved)
-	}
+	m = s.queueSSHMailLocked(sshChanges{conflicts: flipped, resolved: mailResolved})
 }
 
 // resolveConflictsLocked sorts the conflicts by what the re-check found:
@@ -3672,7 +3710,7 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 			for _, a := range alerts {
 				alertMACs = append(append(alertMACs, a.OldMACs...), a.NewMAC)
 			}
-			vendors := s.vendorsFor(alertMACs)
+			vendors, unknown := s.sshVendors(alertMACs)
 			var newARPAlerts []models.ARPSpoofAlert
 			s.state.Mu.Lock()
 			if gen != s.dataGen {
@@ -3739,10 +3777,9 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 					}
 				}
 			}
+			m := s.queueSSHMailLocked(sshChanges{arp: newARPAlerts})
 			s.state.Mu.Unlock()
-			if s.alertMgr != nil && len(newARPAlerts) > 0 {
-				go s.alertMgr.SendSecurityAlerts(newARPAlerts, nil)
-			}
+			s.lookupMonitorVendors(gen, unknown, m)
 		}
 	}
 }
@@ -3919,7 +3956,7 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 			for _, a := range alerts {
 				alertMACs = append(append(alertMACs, a.OldMACs...), a.NewMAC)
 			}
-			vendors := s.vendorsFor(alertMACs)
+			vendors, unknown := s.sshVendors(alertMACs)
 			var newNDPAlerts []models.NDPSpoofAlert
 			s.state.Mu.Lock()
 			if gen != s.dataGen {
@@ -3952,10 +3989,9 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 					}
 				}
 			}
+			m := s.queueSSHMailLocked(sshChanges{ndp: newNDPAlerts})
 			s.state.Mu.Unlock()
-			if s.alertMgr != nil && len(newNDPAlerts) > 0 {
-				go s.alertMgr.SendNDPAlerts(newNDPAlerts)
-			}
+			s.lookupMonitorVendors(gen, unknown, m)
 		}
 	}
 }

@@ -103,11 +103,13 @@ type sshChanges struct {
 	conflicts []models.ConflictEntry
 	dhcp      []models.DHCPServerJSON
 	dhcpv6    []models.DHCPv6ServerJSON
+	arp       []models.ARPSpoofAlert
+	ndp       []models.NDPSpoofAlert
 }
 
 // mails reports whether ch has anything to mail.
 func (ch sshChanges) mails() bool {
-	return len(ch.added) > 0 || len(ch.conflicts) > 0 || len(ch.resolved) > 0 || len(ch.dhcp) > 0 || len(ch.dhcpv6) > 0
+	return len(ch.added) > 0 || len(ch.conflicts) > 0 || len(ch.resolved) > 0 || len(ch.dhcp) > 0 || len(ch.dhcpv6) > 0 || len(ch.arp) > 0 || len(ch.ndp) > 0
 }
 
 // mailMACs returns the MACs the mails of ch name.
@@ -127,6 +129,12 @@ func (ch sshChanges) mailMACs() []string {
 	}
 	for _, d := range ch.dhcpv6 {
 		out = append(out, d.ServerMAC)
+	}
+	for _, a := range ch.arp {
+		out = append(append(out, a.OldMACs...), a.NewMAC)
+	}
+	for _, a := range ch.ndp {
+		out = append(append(out, a.OldMACs...), a.NewMAC)
 	}
 	return out
 }
@@ -338,6 +346,16 @@ func (s *Scanner) sendSSHMail(ch sshChanges) {
 	for i := range dhcpv6 {
 		dhcpv6[i].Vendor = vendor(dhcpv6[i].ServerMAC, dhcpv6[i].Vendor)
 	}
+	arp := slices.Clone(ch.arp)
+	for i := range arp {
+		arp[i].OldVendors = vendors(arp[i].OldMACs, arp[i].OldVendors)
+		arp[i].NewVendor = vendor(arp[i].NewMAC, arp[i].NewVendor)
+	}
+	ndp := slices.Clone(ch.ndp)
+	for i := range ndp {
+		ndp[i].OldVendors = vendors(ndp[i].OldMACs, ndp[i].OldVendors)
+		ndp[i].NewVendor = vendor(ndp[i].NewMAC, ndp[i].NewVendor)
+	}
 	am := s.alertMgr
 	if len(added) > 0 {
 		go am.SendHostAlerts(added)
@@ -353,6 +371,12 @@ func (s *Scanner) sendSSHMail(ch sshChanges) {
 	}
 	if len(dhcpv6) > 0 {
 		go am.SendDHCPv6Alerts(dhcpv6)
+	}
+	if len(arp) > 0 {
+		go am.SendSecurityAlerts(arp, nil)
+	}
+	if len(ndp) > 0 {
+		go am.SendNDPAlerts(ndp)
 	}
 }
 

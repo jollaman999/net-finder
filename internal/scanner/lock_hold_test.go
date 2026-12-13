@@ -217,6 +217,9 @@ func TestOnlineVendorLookupHoldsNoLock(t *testing.T) {
 			if !waitUntil(5*time.Second, func() bool { return tc.landed(s) }) {
 				t.Fatal("what the work found was not written after the lookup ended")
 			}
+			// The lookup goes on after the work is over: let it end before
+			// the test puts the HTTP transport back.
+			waitVendorKnown(t, s.ouiDB(), unknownMAC1)
 		})
 	}
 }
