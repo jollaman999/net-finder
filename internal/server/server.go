@@ -254,6 +254,53 @@ func StartWebServer(cfg Config) error {
 		writeJSON(w, scanner.GetInterfaces(currentIface))
 	})
 
+	registerAlertRules(mux, alertMgr)
+
+	mux.HandleFunc("/api/alerts/test", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var cfg models.AlertConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			http.Error(w, "Invalid JSON", http.StatusBadRequest)
+			return
+		}
+		// A form opened from a saved rule comes back without the password,
+		// which is never sent out; test with the one that is stored.
+		cfg, err := alertMgr.FillStoredPass(cfg)
+		if err != nil {
+			passNeeded(w)
+			return
+		}
+		if err := alertMgr.TestAlert(cfg); err != nil {
+			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]string{"status": "ok"})
+	})
+
+	// Every API call but login needs a session (requireAuth). Cross-origin
+	// protection also turns away state-changing requests a browser sends
+	// from another site, the login form included.
+	server := newHTTPServer(fmt.Sprintf(":%d", port), logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))))
+
+	if !cfg.Running.HTTPS.Enabled {
+		return server.ListenAndServe()
+	}
+	if cfg.TLS == nil || cfg.TLS.Current() == nil {
+		return fmt.Errorf("HTTPS is on but no certificate is loaded")
+	}
+	ln, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	return serveHTTPS(ln, server, port, cfg.TLS)
+}
+
+// registerAlertRules serves /api/alerts, which lists, adds, changes and
+// deletes the email alert rules.
+func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager) {
 	mux.HandleFunc("/api/alerts", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -320,47 +367,6 @@ func StartWebServer(cfg Config) error {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
-
-	mux.HandleFunc("/api/alerts/test", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		var cfg models.AlertConfig
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-			http.Error(w, "Invalid JSON", http.StatusBadRequest)
-			return
-		}
-		// A form opened from a saved rule comes back without the password,
-		// which is never sent out; test with the one that is stored.
-		cfg, err := alertMgr.FillStoredPass(cfg)
-		if err != nil {
-			passNeeded(w)
-			return
-		}
-		if err := alertMgr.TestAlert(cfg); err != nil {
-			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
-			return
-		}
-		writeJSON(w, map[string]string{"status": "ok"})
-	})
-
-	// Every API call but login needs a session (requireAuth). Cross-origin
-	// protection also turns away state-changing requests a browser sends
-	// from another site, the login form included.
-	server := newHTTPServer(fmt.Sprintf(":%d", port), logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))))
-
-	if !cfg.Running.HTTPS.Enabled {
-		return server.ListenAndServe()
-	}
-	if cfg.TLS == nil || cfg.TLS.Current() == nil {
-		return fmt.Errorf("HTTPS is on but no certificate is loaded")
-	}
-	ln, err := net.Listen("tcp", server.Addr)
-	if err != nil {
-		return err
-	}
-	return serveHTTPS(ln, server, port, cfg.TLS)
 }
 
 // readTimeout bounds reading a whole request, body included, so a client
