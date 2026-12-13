@@ -1982,14 +1982,9 @@ func (s *Scanner) ingestObserved(gen uint64, observed map[string]string, baselin
 			continue
 		}
 		known[ipStr] = true
-		vendor := "Unknown"
-		if mac, err := net.ParseMAC(macStr); err == nil && s.ouiDB() != nil {
-			vendor = s.ouiDB().Lookup(mac)
-		}
 		newHosts = append(newHosts, models.HostEntry{
 			IP:        ipStr,
 			MAC:       macStr,
-			Vendor:    vendor,
 			IPVersion: 4,
 		})
 	}
@@ -2011,12 +2006,66 @@ func (s *Scanner) ingestObserved(gen uint64, observed map[string]string, baselin
 		for i := range newHosts {
 			newHosts[i].Subnet = s.findSubnet(net.ParseIP(newHosts[i].IP))
 		}
-		added := s.addHosts(gen, newHosts)
-		if len(added) > 0 {
-			s.resolveWatchNames()
-			if s.alertMgr != nil {
-				go s.alertMgr.SendHostAlerts(added)
-			}
+		s.addWatchedHosts(gen, newHosts)
+	}
+}
+
+// addWatchedHosts lists the hosts an ARP or NDP watch window saw, with the
+// vendors known without asking online. A vendor only an online lookup knows
+// is looked up in the background, shown as Unknown until it answers, and
+// the new-host mail waits for it, behind the new-host mails before it: the
+// watch goes on watching meanwhile.
+func (s *Scanner) addWatchedHosts(gen uint64, hosts []models.HostEntry) {
+	macs := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		macs = append(macs, h.MAC)
+	}
+	vendors, unknown := s.sshVendors(macs)
+	for i := range hosts {
+		hosts[i].Vendor = vendors[hosts[i].MAC]
+	}
+
+	s.state.Mu.Lock()
+	if gen != s.dataGen {
+		s.state.Mu.Unlock()
+		return
+	}
+	added := s.addHostsLocked(hosts)
+	m := s.queueSSHMailLocked(sshChanges{added: added})
+	s.state.Mu.Unlock()
+	if len(added) == 0 {
+		return
+	}
+
+	s.resolveWatchNames()
+	ips := make(map[string]bool, len(added))
+	for _, h := range added {
+		ips[h.IP] = true
+	}
+	s.lookupVendorsLater(unknown, m, func(macs []string, vendor string) {
+		s.watchVendorFound(ips, macs, vendor)
+	})
+	if m != nil && !m.queued {
+		go s.sendSSHMail(m.ch)
+	}
+}
+
+// watchVendorFound gives the hosts at ips that a watch listed with one of
+// macs and vendor Unknown the vendor an online lookup found.
+func (s *Scanner) watchVendorFound(ips map[string]bool, macs []string, vendor string) {
+	if vendor == "" || vendor == "Unknown" {
+		return
+	}
+	set := make(map[string]bool, len(macs))
+	for _, m := range macs {
+		set[strings.ToLower(m)] = true
+	}
+	s.state.Mu.Lock()
+	defer s.state.Mu.Unlock()
+	for i := range s.state.Hosts {
+		h := &s.state.Hosts[i]
+		if ips[h.IP] && set[strings.ToLower(h.MAC)] && h.Vendor == "Unknown" {
+			h.Vendor = vendor
 		}
 	}
 }
@@ -2354,14 +2403,9 @@ func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, basel
 			continue
 		}
 		known[ipStr] = true
-		vendor := "Unknown"
-		if mac, err := net.ParseMAC(macStr); err == nil && s.ouiDB() != nil {
-			vendor = s.ouiDB().Lookup(mac)
-		}
 		newHosts = append(newHosts, models.HostEntry{
 			IP:        ipStr,
 			MAC:       macStr,
-			Vendor:    vendor,
 			IPVersion: 6,
 		})
 	}
@@ -2381,13 +2425,7 @@ func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, basel
 		for i := range newHosts {
 			newHosts[i].Subnet = s.findSubnet(net.ParseIP(newHosts[i].IP))
 		}
-		added := s.addHosts(gen, newHosts)
-		if len(added) > 0 {
-			s.resolveWatchNames()
-			if s.alertMgr != nil {
-				go s.alertMgr.SendHostAlerts(added)
-			}
-		}
+		s.addWatchedHosts(gen, newHosts)
 	}
 }
 

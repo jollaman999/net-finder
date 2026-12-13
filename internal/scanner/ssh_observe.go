@@ -365,6 +365,13 @@ func (s *Scanner) sshVendors(macs []string) (map[string]string, map[[3]byte][]st
 // answer fills in the vendor of its MACs, and has m, when not nil, wait for
 // them.
 func (s *Scanner) sshLookupVendors(unknown map[[3]byte][]string, m *sshMail) {
+	s.lookupVendorsLater(unknown, m, s.sshVendorFound)
+}
+
+// lookupVendorsLater starts the online lookup of each prefix in unknown,
+// whose answer is handed to found with the prefix's MACs, and has m, when
+// not nil, wait for them.
+func (s *Scanner) lookupVendorsLater(unknown map[[3]byte][]string, m *sshMail, found func(macs []string, vendor string)) {
 	db := s.ouiDB()
 	for _, macs := range unknown {
 		hw, err := net.ParseMAC(macs[0])
@@ -377,7 +384,7 @@ func (s *Scanner) sshLookupVendors(unknown map[[3]byte][]string, m *sshMail) {
 			s.ssh.mailMu.Unlock()
 		}
 		queued := db.LookupOnline(hw, func(vendor string) {
-			s.sshVendorFound(macs, vendor)
+			found(macs, vendor)
 			if m != nil {
 				s.sshMailDone(m)
 			}
