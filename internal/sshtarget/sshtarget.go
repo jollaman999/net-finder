@@ -96,6 +96,9 @@ var (
 	ErrTooManyJumps        = fmt.Errorf("the jump route is longer than %d targets", MaxJumps)
 	ErrNoPendingKey        = errors.New("no host key is waiting for approval")
 	ErrFingerprintMismatch = errors.New("the fingerprint is not the one of the host key waiting for approval")
+	// ErrChanged is what Update returns when the target kept changing
+	// while it was being saved.
+	ErrChanged = errors.New("the SSH target was changed elsewhere while this was being saved; open it again and save your changes")
 )
 
 // FieldError is a value of a target that cannot be saved; Field names it as
@@ -239,8 +242,6 @@ func (s *Store) Create(in Input) (Target, error) {
 // keeps changing while it is built.
 const updateAttempts = 3
 
-var errChanged = errors.New("the SSH target changed while it was being saved; save it again")
-
 // Update sets in on the target id. As in Create the row is built outside the
 // transaction; the transaction stores it only if the target is still as it
 // was read, and the row is built again from the new one otherwise.
@@ -260,7 +261,7 @@ func (s *Store) Update(id uint, in Input) (Target, error) {
 				return err
 			}
 			if !sameRow(now, cur) {
-				return errChanged
+				return ErrChanged
 			}
 			if err := nameFree(tx, t.Name, id); err != nil {
 				return err
@@ -278,7 +279,7 @@ func (s *Store) Update(id uint, in Input) (Target, error) {
 			}
 			return nil
 		})
-		if errors.Is(err, errChanged) && attempt < updateAttempts {
+		if errors.Is(err, ErrChanged) && attempt < updateAttempts {
 			continue
 		}
 		if err != nil {

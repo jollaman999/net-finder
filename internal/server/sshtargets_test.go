@@ -456,3 +456,46 @@ func TestImportReloadsTheSSHTargets(t *testing.T) {
 		t.Errorf("refused import: %d, %d reloads", code, reloads.Load())
 	}
 }
+
+// A PUT on a target that keeps changing while it is saved is a 409 that
+// says to open it again, not a 500 that points to the log.
+func TestSSHTargetUpdateConflictOverHTTP(t *testing.T) {
+	a, targets, _ := newSSHTargetServer(t)
+	const phrase = "slow key phrase" // hook:allow (a fake test password)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte(phrase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := targets.Create(sshtarget.Input{Name: "k", Address: "192.0.2.1", User: "u",
+		PrivateKey: string(pem.EncodeToMemory(block)), KeyPassphrase: phrase, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			pub, _, _ := ed25519.GenerateKey(rand.Reader)
+			pk, _ := ssh.NewPublicKey(pub)
+			if err := targets.SetPendingHostKey(k.ID, sshtarget.FormatHostKey(pk)); err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	code, out := a.do("PUT", fmt.Sprintf("/api/ssh-targets/%d", k.ID), `{"name":"k","address":"192.0.2.1","user":"u","keyPassphrase":"`+phrase+`"}`, true)
+	close(stop)
+	<-done
+	msg, _ := out["error"].(string)
+	if code != http.StatusConflict || !strings.Contains(msg, "open it again") {
+		t.Fatalf("PUT of a target that keeps changing: %d %v, want 409 saying to open it again", code, out)
+	}
+}

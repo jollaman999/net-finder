@@ -398,8 +398,8 @@ func TestUpdateGivesUpWhenTargetKeepsChanging(t *testing.T) {
 	_, err = s.Update(a.ID, Input{Name: "k", Address: "192.0.2.2", User: "u", KeyPassphrase: pass, Enabled: true})
 	close(stop)
 	<-done
-	if !errors.Is(err, errChanged) {
-		t.Fatalf("update of a target that keeps changing: %v, want %v", err, errChanged)
+	if !errors.Is(err, ErrChanged) {
+		t.Fatalf("update of a target that keeps changing: %v, want %v", err, ErrChanged)
 	}
 	got, err := s.Get(a.ID)
 	if err != nil {

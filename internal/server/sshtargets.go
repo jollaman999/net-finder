@@ -427,7 +427,7 @@ func (a *sshTargetAPI) refuse(w http.ResponseWriter, doing string, err error) {
 	case errors.Is(err, sshtarget.ErrNotFound):
 		jsonError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, sshtarget.ErrInUse), errors.Is(err, sshtarget.ErrNoPendingKey),
-		errors.Is(err, sshtarget.ErrFingerprintMismatch):
+		errors.Is(err, sshtarget.ErrFingerprintMismatch), errors.Is(err, sshtarget.ErrChanged):
 		jsonError(w, http.StatusConflict, err.Error())
 	default:
 		a.fail(w, doing, err)
