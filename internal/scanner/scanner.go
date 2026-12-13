@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"slices"
 	"sort"
@@ -85,12 +86,18 @@ type Scanner struct {
 	// used to re-query all unnamed ones (PTR, NetBIOS, mDNS, TLS, SMTP), which
 	// on a LAN of silent hosts took minutes and held up the ARP monitor.
 	hostnameMiss map[string]time.Time
-	// nameGen counts, per IP, how often forgetHosts dropped what was known
-	// about it. A name lookup or service probe started before a forget
-	// asked the device that was there then; its result is dropped when the
-	// count has moved. Under hostnameMu. Never reset: a result from before
-	// a reset would match the count again.
-	nameGen map[string]uint64
+	// A name lookup or service probe asks the device that is at an address
+	// when it starts; what it finds is dropped when the address was
+	// forgotten (forgetHosts) or the names cleared (clearNames) since.
+	// nameClock is moved by both and never goes back. A lookup takes it when
+	// it starts (nameLookupBeginLocked) and nameLookups counts the lookups
+	// out by that value. nameGen holds the clock of the last forget of an
+	// address, only while a lookup that started before it is out, and
+	// namesCleared the clock of the last clearNames. Under hostnameMu.
+	nameClock    uint64
+	nameGen      map[string]uint64
+	namesCleared uint64
+	nameLookups  map[uint64]int
 	// When a spoofing alert (IP:new MAC) or a conflict resolution was last
 	// mailed, guarded by state.Mu. The same one is mailed again only after
 	// repeatMailWindow: an IP handed to another device (DHCP, a replaced
@@ -184,6 +191,7 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 		certNames:           make(map[string]string),
 		hostnameMiss:        make(map[string]time.Time),
 		nameGen:             make(map[string]uint64),
+		nameLookups:         make(map[uint64]int),
 		emailedARPKeys:      make(map[string]time.Time),
 		emailedNDPKeys:      make(map[string]time.Time),
 		emailedResolvedKeys: make(map[string]time.Time),
@@ -646,13 +654,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	}()
 	stopped := func() bool { return closed(stop) }
 
-	// A new scan names every host anew: the cache could hold the name of a
-	// device that has since left an address to another.
-	s.hostnameMu.Lock()
-	s.hostnameMap = make(map[string]string)
-	s.certNames = make(map[string]string)
-	s.hostnameMiss = make(map[string]time.Time)
-	s.hostnameMu.Unlock()
+	s.clearNames()
 	s.hostMissMu.Lock()
 	s.hostMissCount = make(map[string]int)
 	s.hostMissMu.Unlock()
@@ -1156,19 +1158,79 @@ var resolveHostnamesFn = hostname.ResolveHostnames
 // when it cannot SYN-scan; tests replace it so they send nothing.
 var resolveNotesStreamFn = hostname.ResolveNotesStream
 
+// synScanIPv4Fn is the SYN scan resolveNotes uses for IPv4 hosts; tests
+// replace it so they send nothing.
+var synScanIPv4Fn = protocol.SYNScanIPv4
+
+// clearNames drops every cached name, so a new scan names every host anew:
+// the cache could hold the name of a device that has since left an address
+// to another. What a lookup still out finds is not put into the new cache.
+func (s *Scanner) clearNames() {
+	s.hostnameMu.Lock()
+	s.hostnameMap = make(map[string]string)
+	s.certNames = make(map[string]string)
+	s.hostnameMiss = make(map[string]time.Time)
+	s.nameClock++
+	s.namesCleared = s.nameClock
+	s.hostnameMu.Unlock()
+}
+
+// nameLookupBeginLocked marks a name lookup or service probe as out and
+// returns the clock it started at, for forgotSinceLocked and
+// staleNameLocked. nameLookupEnd must follow. The caller holds hostnameMu
+// for writing.
+func (s *Scanner) nameLookupBeginLocked() uint64 {
+	s.nameLookups[s.nameClock]++
+	return s.nameClock
+}
+
+// nameLookupEnd marks the lookup that started at start as done, and drops
+// the forget marks no lookup still out is older than.
+func (s *Scanner) nameLookupEnd(start uint64) {
+	s.hostnameMu.Lock()
+	defer s.hostnameMu.Unlock()
+	if s.nameLookups[start]--; s.nameLookups[start] <= 0 {
+		delete(s.nameLookups, start)
+	}
+	if len(s.nameLookups) == 0 {
+		clear(s.nameGen)
+		return
+	}
+	oldest := uint64(math.MaxUint64)
+	for at := range s.nameLookups {
+		oldest = min(oldest, at)
+	}
+	for ip, at := range s.nameGen {
+		if at <= oldest {
+			delete(s.nameGen, ip)
+		}
+	}
+}
+
+// forgotSinceLocked reports whether ip was forgotten after a lookup that
+// started at start. The caller holds hostnameMu.
+func (s *Scanner) forgotSinceLocked(ip string, start uint64) bool {
+	return s.nameGen[ip] > start
+}
+
+// staleNameLocked reports whether what a lookup that started at start found
+// for ip is to be dropped: ip was forgotten or the names were cleared since.
+// The caller holds hostnameMu.
+func (s *Scanner) staleNameLocked(ip string, start uint64) bool {
+	return s.namesCleared > start || s.forgotSinceLocked(ip, start)
+}
+
 func (s *Scanner) resolveHostnames() {
-	// The forget count of each host is taken with the snapshot, so a host
-	// whose address passes to another device after it is told apart.
+	// The lookup starts with the snapshot, so a host whose address passes
+	// to another device after it is told apart.
 	s.state.Mu.RLock()
 	hostsCopy := make([]models.HostEntry, len(s.state.Hosts))
 	copy(hostsCopy, s.state.Hosts)
-	gens := make(map[string]uint64, len(hostsCopy))
-	s.hostnameMu.RLock()
-	for _, h := range hostsCopy {
-		gens[h.IP] = s.nameGen[h.IP]
-	}
-	s.hostnameMu.RUnlock()
+	s.hostnameMu.Lock()
+	start := s.nameLookupBeginLocked()
+	s.hostnameMu.Unlock()
 	s.state.Mu.RUnlock()
+	defer s.nameLookupEnd(start)
 
 	// In IPv6-only mode, do an internal ARP scan to obtain IPv4->MAC mappings.
 	// Hostnames resolved from IPv4 will be shared to IPv6 hosts via MAC matching.
@@ -1189,9 +1251,6 @@ func (s *Scanner) resolveHostnames() {
 			continue
 		}
 		seen[h.IP] = true
-		if _, ok := gens[h.IP]; !ok {
-			gens[h.IP] = s.nameGen[h.IP]
-		}
 		if _, ok := s.hostnameMap[h.IP]; ok {
 			continue
 		}
@@ -1207,17 +1266,18 @@ func (s *Scanner) resolveHostnames() {
 
 		// Merge into hostname map, leaving out addresses forgotten while
 		// the lookup was out: it named the device that was there before.
+		// After clearNames the cache belongs to a new scan.
 		s.hostnameMu.Lock()
 		found := make(map[string]bool, len(entries))
 		for _, e := range entries {
-			if s.nameGen[e.IP] != gens[e.IP] {
+			if s.staleNameLocked(e.IP, start) {
 				continue
 			}
 			s.hostnameMap[e.IP] = e.Hostname
 			found[e.IP] = true
 		}
 		for _, ip := range ips {
-			if s.nameGen[ip] != gens[ip] {
+			if s.staleNameLocked(ip, start) {
 				continue
 			}
 			if found[ip] {
@@ -1254,7 +1314,7 @@ func (s *Scanner) resolveHostnames() {
 	macHostname := make(map[string]string)
 	// First pass: collect known hostnames per MAC
 	for _, h := range hostsCopy {
-		if s.nameGen[h.IP] != gens[h.IP] {
+		if s.staleNameLocked(h.IP, start) {
 			continue
 		}
 		if hn, ok := s.hostnameMap[h.IP]; ok && hn != "" {
@@ -1272,7 +1332,7 @@ func (s *Scanner) resolveHostnames() {
 	}
 	// Second pass: fill missing hostnames from MAC match
 	for _, h := range hostsCopy {
-		if s.nameGen[h.IP] != gens[h.IP] {
+		if s.staleNameLocked(h.IP, start) {
 			continue
 		}
 		if hn, ok := s.hostnameMap[h.IP]; (!ok || hn == "") && h.MAC != "" {
@@ -1392,9 +1452,9 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 }
 
 // forgetHosts drops what is known about the device at each of ips: its
-// cached hostname, its certificate name and the mark that its services were
-// scanned, and moves its forget count so a lookup or probe still out drops
-// what it finds. It is called
+// cached hostname, its certificate name, its open ports and the mark that
+// its services were scanned, and marks it forgotten so a lookup or probe
+// still out drops what it finds. It is called
 // when an address is taken by another device or its host is removed, so the
 // device found there next is named and service-scanned anew instead of
 // showing the old one's. The caller holds s.state.Mu.
@@ -1403,12 +1463,22 @@ func (s *Scanner) forgetHosts(ips []string) {
 		return
 	}
 	s.hostnameMu.Lock()
+	s.nameClock++
 	for _, ip := range ips {
 		delete(s.hostnameMap, ip)
 		delete(s.hostnameMiss, ip)
 		delete(s.certNames, ip)
-		s.nameGen[ip]++
+		if len(s.nameLookups) > 0 {
+			s.nameGen[ip] = s.nameClock
+		}
 	}
+	// Lock order hostnameMu, then sameHost.mu, as resolveNotes takes them
+	// to record open ports.
+	s.sameHost.mu.Lock()
+	for _, ip := range ips {
+		delete(s.sameHost.openPorts, ip)
+	}
+	s.sameHost.mu.Unlock()
 	s.hostnameMu.Unlock()
 	s.noteScanMu.Lock()
 	if s.noteForget == nil {
@@ -1486,15 +1556,10 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 
 	// A probe answered by the device at an address before it was forgotten
 	// (forgetHosts) describes that device, not the one there now.
-	gens := make(map[string]uint64, totalIPs)
-	s.hostnameMu.RLock()
-	for _, ip := range v4ips {
-		gens[ip] = s.nameGen[ip]
-	}
-	for _, ip := range v6ips {
-		gens[ip] = s.nameGen[ip]
-	}
-	s.hostnameMu.RUnlock()
+	s.hostnameMu.Lock()
+	since := s.nameLookupBeginLocked()
+	s.hostnameMu.Unlock()
+	defer s.nameLookupEnd(since)
 
 	// Lock order state.Mu, then noteScanMu, as GetStatus takes them.
 	setNote := func(ip, note, name string) {
@@ -1507,7 +1572,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 			return
 		}
 		s.hostnameMu.RLock()
-		forgotten := s.nameGen[ip] != gens[ip]
+		forgotten := s.staleNameLocked(ip, since)
 		s.hostnameMu.RUnlock()
 		if forgotten {
 			return
@@ -1549,8 +1614,13 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 					targets = append(targets, ip)
 				}
 			}
-			openMap := protocol.SYNScanIPv4(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
-			s.noteOpenPorts(batch, openMap)
+			openMap := synScanIPv4Fn(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
+			// Under hostnameMu, so that no forget falls between the check
+			// and the write.
+			s.hostnameMu.RLock()
+			kept := slices.DeleteFunc(slices.Clone(batch), func(ip string) bool { return s.forgotSinceLocked(ip, since) })
+			s.noteOpenPorts(kept, openMap)
+			s.hostnameMu.RUnlock()
 			for _, ipStr := range batch {
 				if bgStopped() {
 					break
