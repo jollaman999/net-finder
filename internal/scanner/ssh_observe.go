@@ -71,6 +71,14 @@ type sshState struct {
 	resolveMu sync.Mutex
 	resolving bool
 	again     bool
+
+	// mails holds the mails of the SSH updates in the order the updates
+	// were made, each waiting for the vendor lookups it needs; mailing is
+	// whether a goroutine sends them. Both are guarded by mailMu, which is
+	// taken after state.Mu.
+	mailMu  sync.Mutex
+	mails   []*sshMail
+	mailing bool
 }
 
 func (st *sshState) init() {
@@ -84,13 +92,34 @@ func (st *sshState) init() {
 }
 
 // sshChanges is what an SSH update did that is acted on once state.Mu is
-// released.
+// released. conflicts holds copies of the conflicts it opened that are to
+// be mailed, as they were classified then.
 type sshChanges struct {
-	gen      uint64
-	added    []models.HostEntry
-	adopted  []models.HostEntry
-	opened   map[string]bool
-	resolved []models.ConflictResolvedEntry
+	added     []models.HostEntry
+	adopted   []models.HostEntry
+	opened    map[string]bool
+	resolved  []models.ConflictResolvedEntry
+	conflicts []models.ConflictEntry
+}
+
+// mails reports whether ch has anything to mail.
+func (ch sshChanges) mails() bool {
+	return len(ch.added) > 0 || len(ch.conflicts) > 0 || len(ch.resolved) > 0
+}
+
+// mailMACs returns the MACs the mails of ch name.
+func (ch sshChanges) mailMACs() []string {
+	var out []string
+	for _, h := range ch.added {
+		out = append(append(out, h.MAC), h.BondMACs...)
+	}
+	for _, c := range ch.conflicts {
+		out = append(out, c.MACs...)
+	}
+	for _, e := range ch.resolved {
+		out = append(append(out, e.CurrentMAC), e.PrevMACs...)
+	}
+	return out
 }
 
 // sshObs is an observation checked and put in canonical form.
@@ -152,13 +181,274 @@ func (s *Scanner) ObserveSSH(target string, obs []models.SSHObservation) {
 	if len(list) == 0 {
 		return
 	}
-	// Vendors may be looked up online: not under state.Mu.
-	vendors := s.vendorsFor(macs)
+	// The caller may hold its own lock while this runs: vendors only an
+	// online lookup knows are looked up in the background, after the
+	// sightings are in, and filled in when the answer comes.
+	vendors, unknown := s.sshVendors(macs)
 
 	s.state.Mu.Lock()
 	ch := s.observeSSHLocked(target, list, vendors)
+	m := s.queueSSHMailLocked(ch)
 	s.state.Mu.Unlock()
-	s.sshAfter(ch)
+	s.sshAfter(ch, m, unknown)
+}
+
+// sshMailWait bounds how long the mails of an SSH update wait for the online
+// vendor lookups they need: two requests of 5s each, and some to spare for
+// the lookups queued before them. They go with what is known by then. A
+// variable so tests can set it.
+var sshMailWait = 30 * time.Second
+
+// maxSSHMails bounds the SSH updates whose mails wait. The mails of one
+// past that go at once with the vendors known by then. A variable so tests
+// can set it.
+var maxSSHMails = 256
+
+// sshMail is the mails of one SSH update, waiting until ready is closed or
+// deadline has passed.
+type sshMail struct {
+	ch       sshChanges
+	deadline time.Time
+	// pending counts the lookups not over yet and one more until they are
+	// all started; ready is closed once it is down to 0. Guarded by
+	// sshState.mailMu.
+	pending int
+	ready   chan struct{}
+	queued  bool
+}
+
+// queueSSHMailLocked queues the mails of ch, if any, behind those of the
+// updates made before. The caller holds state.Mu, so the mails go in the
+// order the updates were made.
+func (s *Scanner) queueSSHMailLocked(ch sshChanges) *sshMail {
+	if !ch.mails() || s.alertMgr == nil {
+		return nil
+	}
+	m := &sshMail{ch: ch, deadline: time.Now().Add(sshMailWait), pending: 1, ready: make(chan struct{})}
+	st := &s.ssh
+	st.mailMu.Lock()
+	defer st.mailMu.Unlock()
+	if len(st.mails) >= maxSSHMails {
+		return m
+	}
+	m.queued = true
+	st.mails = append(st.mails, m)
+	if !st.mailing {
+		st.mailing = true
+		go s.sendSSHMails()
+	}
+	return m
+}
+
+// sshMailDone notes that one lookup m waits for is over.
+func (s *Scanner) sshMailDone(m *sshMail) {
+	s.ssh.mailMu.Lock()
+	defer s.ssh.mailMu.Unlock()
+	if m.pending--; m.pending == 0 {
+		close(m.ready)
+	}
+}
+
+// sendSSHMails starts the sending of the queued mails in order, each once
+// the lookups it waits for are over or its deadline has passed, until none
+// is left.
+func (s *Scanner) sendSSHMails() {
+	st := &s.ssh
+	for {
+		st.mailMu.Lock()
+		if len(st.mails) == 0 {
+			st.mails = nil
+			st.mailing = false
+			st.mailMu.Unlock()
+			return
+		}
+		m := st.mails[0]
+		st.mails = st.mails[1:]
+		st.mailMu.Unlock()
+
+		t := time.NewTimer(time.Until(m.deadline))
+		select {
+		case <-m.ready:
+		case <-t.C:
+		}
+		t.Stop()
+		s.sendSSHMail(m.ch)
+	}
+}
+
+// sendSSHMail sends the mails of ch, with the vendors the lookups found by
+// now in place of Unknown: the hosts it added, the conflicts it opened and
+// the ones it resolved. Each goes from a goroutine of its own, so an SMTP
+// server that does not answer holds none of the others.
+func (s *Scanner) sendSSHMail(ch sshChanges) {
+	db := s.ouiDB()
+	vendor := func(mac, v string) string {
+		if v != "Unknown" || db == nil {
+			return v
+		}
+		hw, err := net.ParseMAC(mac)
+		if err != nil {
+			return v
+		}
+		if found, final := db.LookupCached(hw); final {
+			return found
+		}
+		return v
+	}
+	vendors := func(macs, vs []string) []string {
+		out := slices.Clone(vs)
+		for k := range out {
+			if k < len(macs) {
+				out[k] = vendor(macs[k], out[k])
+			}
+		}
+		return out
+	}
+	added := slices.Clone(ch.added)
+	for i := range added {
+		h := &added[i]
+		h.Vendor = vendor(h.MAC, h.Vendor)
+		h.BondVendors = vendors(h.BondMACs, h.BondVendors)
+	}
+	conflicts := slices.Clone(ch.conflicts)
+	for i := range conflicts {
+		conflicts[i].Vendors = vendors(conflicts[i].MACs, conflicts[i].Vendors)
+	}
+	resolved := slices.Clone(ch.resolved)
+	for i := range resolved {
+		e := &resolved[i]
+		e.CurrentVendor = vendor(e.CurrentMAC, e.CurrentVendor)
+		e.PrevVendors = vendors(e.PrevMACs, e.PrevVendors)
+	}
+	am := s.alertMgr
+	if len(added) > 0 {
+		go am.SendHostAlerts(added)
+	}
+	if len(conflicts) > 0 {
+		go am.SendConflictAlerts(conflicts)
+	}
+	if len(resolved) > 0 {
+		go am.SendConflictResolvedAlerts(resolved)
+	}
+}
+
+// sshVendors returns the vendor of each MAC in macs as far as the OUI
+// database knows it without asking online, and the MACs only an online
+// lookup could tell, by prefix.
+func (s *Scanner) sshVendors(macs []string) (map[string]string, map[[3]byte][]string) {
+	out := make(map[string]string, len(macs))
+	var unknown map[[3]byte][]string
+	db := s.ouiDB()
+	for _, m := range macs {
+		if _, ok := out[m]; ok {
+			continue
+		}
+		hw, err := net.ParseMAC(m)
+		if db == nil || err != nil {
+			out[m] = "Unknown"
+			continue
+		}
+		v, final := db.LookupCached(hw)
+		out[m] = v
+		if !final {
+			if unknown == nil {
+				unknown = make(map[[3]byte][]string)
+			}
+			k := [3]byte{hw[0], hw[1], hw[2]}
+			unknown[k] = append(unknown[k], m)
+		}
+	}
+	return out, unknown
+}
+
+// sshLookupVendors starts the online lookup of each prefix in unknown, whose
+// answer fills in the vendor of its MACs, and has m, when not nil, wait for
+// them.
+func (s *Scanner) sshLookupVendors(unknown map[[3]byte][]string, m *sshMail) {
+	db := s.ouiDB()
+	for _, macs := range unknown {
+		hw, err := net.ParseMAC(macs[0])
+		if err != nil || db == nil {
+			continue
+		}
+		if m != nil {
+			s.ssh.mailMu.Lock()
+			m.pending++
+			s.ssh.mailMu.Unlock()
+		}
+		queued := db.LookupOnline(hw, func(vendor string) {
+			s.sshVendorFound(macs, vendor)
+			if m != nil {
+				s.sshMailDone(m)
+			}
+		})
+		if !queued && m != nil {
+			s.sshMailDone(m)
+		}
+	}
+	if m != nil {
+		s.sshMailDone(m)
+	}
+}
+
+// sshVendorFound gives the MACs in macs the vendor an online lookup found,
+// where an SSH sighting put one of them with vendor Unknown: in the
+// sightings, the hosts whose MAC a sighting wrote, the bond MACs and the
+// conflicts sightings opened.
+func (s *Scanner) sshVendorFound(macs []string, vendor string) {
+	if vendor == "" || vendor == "Unknown" {
+		return
+	}
+	set := make(map[string]bool, len(macs))
+	for _, m := range macs {
+		set[strings.ToLower(m)] = true
+	}
+	placeholder := func(v string) bool { return v == "Unknown" }
+	fill := func(macs, vendors []string) []string {
+		var out []string
+		for k, m := range macs {
+			if k < len(vendors) && set[strings.ToLower(m)] && placeholder(vendors[k]) {
+				if out == nil {
+					out = slices.Clone(vendors)
+				}
+				out[k] = vendor
+			}
+		}
+		return out
+	}
+
+	s.state.Mu.Lock()
+	defer s.state.Mu.Unlock()
+	st := &s.ssh
+	st.init()
+	for _, m := range st.seen {
+		for _, sg := range m {
+			for mac, x := range sg.macs {
+				if set[mac] && placeholder(x.vendor) {
+					x.vendor = vendor
+					sg.macs[mac] = x
+				}
+			}
+		}
+	}
+	for i := range s.state.Hosts {
+		h := &s.state.Hosts[i]
+		if m := strings.ToLower(h.MAC); set[m] && m == st.macs[h.IP] && placeholder(h.Vendor) {
+			h.Vendor = vendor
+		}
+		if v := fill(h.BondMACs, h.BondVendors); v != nil {
+			h.BondVendors = v
+		}
+	}
+	for i := range s.state.Conflicts {
+		c := &s.state.Conflicts[i]
+		if !st.opened[c.IP] {
+			continue
+		}
+		if v := fill(c.MACs, c.Vendors); v != nil {
+			c.Vendors = v
+		}
+	}
 }
 
 func (s *Scanner) observeSSHLocked(target string, list []sshObs, vendors map[string]string) sshChanges {
@@ -235,7 +525,7 @@ func (s *Scanner) observeSSHLocked(target string, list []sshObs, vendors map[str
 		}
 	}
 
-	ch := sshChanges{gen: s.dataGen}
+	var ch sshChanges
 	ch.added = s.addHostsLocked(fresh)
 	for _, h := range ch.added {
 		st.only[h.IP] = true
@@ -264,10 +554,11 @@ func (s *Scanner) ForgetSSH(target string) {
 		}
 	}
 	touched := s.sshDropLocked(drops)
-	ch := sshChanges{gen: s.dataGen}
+	var ch sshChanges
 	s.sshReconcileLocked(touched, s.sshClock(), &ch)
+	m := s.queueSSHMailLocked(ch)
 	s.state.Mu.Unlock()
-	s.sshAfter(ch)
+	s.sshAfter(ch, m, nil)
 }
 
 // ageSSH runs an aging pass: see sshAgeLocked.
@@ -275,10 +566,11 @@ func (s *Scanner) ageSSH() {
 	s.state.Mu.Lock()
 	s.ssh.init()
 	now := s.sshClock()
-	ch := sshChanges{gen: s.dataGen}
+	var ch sshChanges
 	s.sshReconcileLocked(s.sshAgeLocked(now), now, &ch)
+	m := s.queueSSHMailLocked(ch)
 	s.state.Mu.Unlock()
-	s.sshAfter(ch)
+	s.sshAfter(ch, m, nil)
 }
 
 // sshAgeLocked forgets what a target has not seen for sshAge: a MAC it no
@@ -371,7 +663,8 @@ func (s *Scanner) sshDropLocked(drops map[string][]string) map[string]bool {
 //     target that still sees the address saw last, as adoptReprobedMACs does
 //     for a re-probe.
 //
-// The caller holds state.Mu.
+// The conflicts it opened that are classified as conflicts are noted in ch,
+// as copies, to be mailed. The caller holds state.Mu.
 func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *sshChanges) {
 	st := &s.ssh
 	check := make(map[string]bool, len(ips)+len(st.opened))
@@ -445,6 +738,12 @@ func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *ssh
 	for _, e := range resolvedRaw {
 		if mailDue(s.emailedResolvedKeys, resolvedMailKey(e), now) {
 			ch.resolved = append(ch.resolved, e)
+		}
+	}
+	for _, c := range s.state.Conflicts {
+		if ch.opened[c.IP] && c.Kind == "conflict" {
+			c.MACs, c.Vendors = slices.Clone(c.MACs), slices.Clone(c.Vendors)
+			ch.conflicts = append(ch.conflicts, c)
 		}
 	}
 }
@@ -651,20 +950,25 @@ func macDevices(macs []string) int {
 }
 
 // sshAfter does what an SSH update leaves for after state.Mu: the name
-// lookup and the mails, as the scan does for the hosts and conflicts it
-// adds.
-func (s *Scanner) sshAfter(ch sshChanges) {
+// lookup, as the scan does for the hosts it adds, and the online vendor
+// lookups of unknown and of the MACs the mails m queued name. The mails go
+// once those are over.
+func (s *Scanner) sshAfter(ch sshChanges, m *sshMail, unknown map[[3]byte][]string) {
 	if len(ch.added) > 0 || len(ch.adopted) > 0 {
 		s.resolveSSHNames()
 	}
-	if len(ch.added) > 0 && s.alertMgr != nil {
-		go s.alertMgr.SendHostAlerts(ch.added)
+	if m != nil {
+		_, more := s.sshVendors(ch.mailMACs())
+		for k, macs := range more {
+			if unknown == nil {
+				unknown = make(map[[3]byte][]string)
+			}
+			unknown[k] = append(unknown[k], macs...)
+		}
 	}
-	if len(ch.opened) > 0 {
-		s.reclassifyAndAlert(ch.gen, ch.opened)
-	}
-	if len(ch.resolved) > 0 && s.alertMgr != nil {
-		go s.alertMgr.SendConflictResolvedAlerts(ch.resolved)
+	s.sshLookupVendors(unknown, m)
+	if m != nil && !m.queued {
+		go s.sendSSHMail(m.ch)
 	}
 }
 

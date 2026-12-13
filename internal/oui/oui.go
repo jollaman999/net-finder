@@ -19,7 +19,25 @@ type OUIDatabase struct {
 	prefix2  map[[2]byte]string
 	apiCache map[string]string
 	apiMu    sync.Mutex
+	// apiJobs holds the online lookups queued or running, by prefix, and
+	// apiQueue the prefixes the background worker has yet to look up,
+	// oldest first. apiWorker is whether that worker runs. All are guarded
+	// by apiMu.
+	apiJobs   map[string]*apiJob
+	apiQueue  []string
+	apiWorker bool
 }
+
+// apiJob is one online lookup of a prefix, and what to call with its answer.
+type apiJob struct {
+	oui     [3]byte
+	started bool
+	done    []func(string)
+}
+
+// maxAPIQueued bounds the prefixes waiting for a background online lookup.
+// A burst of forged MACs would otherwise queue lookups without end.
+const maxAPIQueued = 1024
 
 var ouiURLs = []string{
 	"https://standards-oui.ieee.org/oui/oui.txt",
@@ -408,6 +426,10 @@ func (db *OUIDatabase) saveAPICache() {
 	os.WriteFile(path, []byte(sb.String()), 0644)
 }
 
+// apiLookupMAC looks up the vendor of mac's prefix online and returns it, or
+// "" when no API knows it. A prefix asked before is answered from the cache.
+// While a lookup of the prefix runs, it waits for that one rather than
+// asking again; one only queued is run here at once.
 func (db *OUIDatabase) apiLookupMAC(mac net.HardwareAddr) string {
 	prefix := fmt.Sprintf("%02X:%02X:%02X", mac[0], mac[1], mac[2])
 
@@ -416,9 +438,33 @@ func (db *OUIDatabase) apiLookupMAC(mac net.HardwareAddr) string {
 		db.apiMu.Unlock()
 		return v
 	}
+	if db.apiJobs == nil {
+		db.apiJobs = make(map[string]*apiJob)
+	}
+	j := db.apiJobs[prefix]
+	if j != nil && j.started {
+		ch := make(chan string, 1)
+		j.done = append(j.done, func(v string) { ch <- v })
+		db.apiMu.Unlock()
+		return <-ch
+	}
+	if j == nil {
+		j = &apiJob{oui: [3]byte{mac[0], mac[1], mac[2]}}
+		db.apiJobs[prefix] = j
+	}
+	j.started = true
 	db.apiMu.Unlock()
 
-	query := fmt.Sprintf("%02x-%02x-%02x", mac[0], mac[1], mac[2])
+	v := db.askAPIs(j.oui)
+	db.finishAPIJob(prefix, v)
+	return v
+}
+
+// askAPIs asks the online APIs for the vendor of the prefix oui and caches
+// the answer, "" when none knows it.
+func (db *OUIDatabase) askAPIs(oui [3]byte) string {
+	prefix := fmt.Sprintf("%02X:%02X:%02X", oui[0], oui[1], oui[2])
+	query := fmt.Sprintf("%02x-%02x-%02x", oui[0], oui[1], oui[2])
 	urls := []string{
 		"https://api.macvendors.com/" + query,
 		"https://api.maclookup.app/v2/macs/" + query + "/company/name",
@@ -448,7 +494,7 @@ func (db *OUIDatabase) apiLookupMAC(mac net.HardwareAddr) string {
 			vendor := strings.TrimSpace(string(body))
 			if plausibleVendor(vendor) && vendor != "N/A" && vendor != "*NO COMPANY*" && !strings.Contains(vendor, "not found") {
 				db.apiMu.Lock()
-				db.apiCache[prefix] = vendor
+				db.setAPICacheLocked(prefix, vendor)
 				db.apiMu.Unlock()
 				db.saveAPICache()
 				return vendor
@@ -457,10 +503,103 @@ func (db *OUIDatabase) apiLookupMAC(mac net.HardwareAddr) string {
 	}
 
 	db.apiMu.Lock()
-	db.apiCache[prefix] = ""
+	db.setAPICacheLocked(prefix, "")
 	db.apiMu.Unlock()
 
 	return ""
+}
+
+func (db *OUIDatabase) setAPICacheLocked(prefix, vendor string) {
+	if db.apiCache == nil {
+		db.apiCache = make(map[string]string)
+	}
+	db.apiCache[prefix] = vendor
+}
+
+// finishAPIJob ends the lookup of prefix, which found the vendor v ("" for
+// none), and hands v to each one waiting for it on a goroutine of its own: a
+// caller may hold a lock while it looks a vendor up, and another one waiting
+// may need that lock to take the answer.
+func (db *OUIDatabase) finishAPIJob(prefix string, v string) {
+	db.apiMu.Lock()
+	j := db.apiJobs[prefix]
+	delete(db.apiJobs, prefix)
+	db.apiMu.Unlock()
+	if j == nil {
+		return
+	}
+	for _, done := range j.done {
+		go done(v)
+	}
+}
+
+// LookupOnline starts in the background the online lookup Lookup would make
+// for mac, and returns at once. done is called, on another goroutine, with
+// what Lookup returns once it is over. One lookup runs per prefix: a call
+// while one is queued or running for the prefix of mac waits for that one.
+// The lookups queued here run one at a time. It returns false, and done is
+// not called, when too many wait already; a later call asks again.
+func (db *OUIDatabase) LookupOnline(mac net.HardwareAddr, done func(vendor string)) bool {
+	if v, final := db.LookupCached(mac); final {
+		go done(v)
+		return true
+	}
+	answer := func(v string) {
+		if v == "" {
+			v = "Unknown"
+		}
+		done(v)
+	}
+	prefix := fmt.Sprintf("%02X:%02X:%02X", mac[0], mac[1], mac[2])
+	db.apiMu.Lock()
+	defer db.apiMu.Unlock()
+	if v, ok := db.apiCache[prefix]; ok {
+		go answer(v)
+		return true
+	}
+	if j := db.apiJobs[prefix]; j != nil {
+		j.done = append(j.done, answer)
+		return true
+	}
+	if len(db.apiQueue) >= maxAPIQueued {
+		return false
+	}
+	if db.apiJobs == nil {
+		db.apiJobs = make(map[string]*apiJob)
+	}
+	db.apiJobs[prefix] = &apiJob{oui: [3]byte{mac[0], mac[1], mac[2]}, done: []func(string){answer}}
+	db.apiQueue = append(db.apiQueue, prefix)
+	if !db.apiWorker {
+		db.apiWorker = true
+		go db.runAPIQueue()
+	}
+	return true
+}
+
+// runAPIQueue looks up the queued prefixes one at a time until none is
+// left. A prefix apiLookupMAC took over is skipped.
+func (db *OUIDatabase) runAPIQueue() {
+	for {
+		db.apiMu.Lock()
+		var prefix string
+		var j *apiJob
+		for len(db.apiQueue) > 0 && j == nil {
+			prefix = db.apiQueue[0]
+			db.apiQueue = db.apiQueue[1:]
+			if x := db.apiJobs[prefix]; x != nil && !x.started {
+				x.started = true
+				j = x
+			}
+		}
+		if j == nil {
+			db.apiQueue = nil
+			db.apiWorker = false
+			db.apiMu.Unlock()
+			return
+		}
+		db.apiMu.Unlock()
+		db.finishAPIJob(prefix, db.askAPIs(j.oui))
+	}
 }
 
 // maxVendorLen bounds an online lookup's answer; real names are well under it.
@@ -483,15 +622,29 @@ func isLocallyAdministered(mac net.HardwareAddr) bool {
 }
 
 func (db *OUIDatabase) Lookup(mac net.HardwareAddr) string {
+	if v, final := db.LookupCached(mac); final {
+		return v
+	}
+	if vendor := db.apiLookupMAC(mac); vendor != "" {
+		return vendor
+	}
+	return "Unknown"
+}
+
+// LookupCached returns the vendor of mac from what is known without asking
+// online: the tables and the answers of earlier online lookups. final is
+// false when only an online lookup could tell and none has answered yet;
+// vendor is then "Unknown". LookupOnline makes that lookup.
+func (db *OUIDatabase) LookupCached(mac net.HardwareAddr) (vendor string, final bool) {
 	if len(mac) < 3 {
-		return "Unknown"
+		return "Unknown", true
 	}
 
 	// 36-bit MA-S (most specific)
 	if len(mac) >= 5 {
 		key36 := fmt.Sprintf("%02X:%02X:%02X:%02X:%X", mac[0], mac[1], mac[2], mac[3], mac[4]>>4)
 		if vendor, ok := db.Vendors[key36]; ok {
-			return vendor
+			return vendor, true
 		}
 	}
 
@@ -499,7 +652,7 @@ func (db *OUIDatabase) Lookup(mac net.HardwareAddr) string {
 	if len(mac) >= 4 {
 		key28 := fmt.Sprintf("%02X:%02X:%02X:%X", mac[0], mac[1], mac[2], mac[3]>>4)
 		if vendor, ok := db.Vendors[key28]; ok {
-			return vendor
+			return vendor, true
 		}
 	}
 
@@ -507,14 +660,14 @@ func (db *OUIDatabase) Lookup(mac net.HardwareAddr) string {
 	prefix := fmt.Sprintf("%02X:%02X:%02X", mac[0], mac[1], mac[2])
 	if vendor, ok := db.Vendors[prefix]; ok {
 		if vendor != "IEEE Registration Authority" {
-			return vendor
+			return vendor, true
 		}
 	}
 
 	// 2-byte prefix (Docker etc.)
 	key2 := [2]byte{mac[0], mac[1]}
 	if vendor, ok := db.prefix2[key2]; ok {
-		return vendor
+		return vendor, true
 	}
 
 	// Check API cache
@@ -522,30 +675,22 @@ func (db *OUIDatabase) Lookup(mac net.HardwareAddr) string {
 	if vendor, ok := db.apiCache[prefix]; ok {
 		db.apiMu.Unlock()
 		if vendor != "" {
-			return vendor
+			return vendor, true
 		}
 		if isLocallyAdministered(mac) {
-			return "LAA(Virtual/Local)"
+			return "LAA(Virtual/Local)", true
 		}
-		return "Unknown"
+		return "Unknown", true
 	}
 	db.apiMu.Unlock()
 
-	// Online API lookup. A locally administered address is not registered
-	// with the IEEE, so no API knows it; asking only costs up to two 5s
-	// timeouts per random MAC (phones, VMs) and tells a third party the MAC.
+	// A locally administered address is not registered with the IEEE, so
+	// no API knows it; asking only costs up to two 5s timeouts per random
+	// MAC (phones, VMs) and tells a third party the MAC.
 	if isLocallyAdministered(mac) {
-		return "LAA(Virtual/Local)"
+		return "LAA(Virtual/Local)", true
 	}
-	if vendor := db.apiLookupMAC(mac); vendor != "" {
-		return vendor
-	}
-
-	if isLocallyAdministered(mac) {
-		return "LAA(Virtual/Local)"
-	}
-
-	return "Unknown"
+	return "Unknown", false
 }
 
 // OUIPrefixes returns all registered 24-bit OUI prefixes (globally-unique
