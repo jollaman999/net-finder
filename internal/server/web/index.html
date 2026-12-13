@@ -4289,7 +4289,7 @@ function authErrorText(res, wrongKey) {
 }
 
 function showLogin(setupPending) {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  stopPolling();
   csrfToken = '';
   loggedIn = false;
   settingsTabOpen = '';
@@ -4332,12 +4332,27 @@ function enterApp(sess) {
   document.getElementById('btnLogout').style.display = '';
   loggedIn = true;
   api('/api/version').then(r => r.json()).then(d => { document.getElementById('versionTag').textContent = d.version; }).catch(() => {});
-  if (!pollTimer) {
-    pollData();
-    pollTimer = setInterval(pollData, 2000);
-  }
+  startPolling();
   route();
 }
+
+// startPolling reads the results at once and every 2 seconds after, while
+// the page is shown. A hidden page sends nothing; it starts again when it
+// is shown (visibilitychange). A restart stops it until the server is back.
+function startPolling() {
+  if (pollTimer || !loggedIn || document.hidden || document.getElementById('restartOverlay').style.display !== 'none') return;
+  pollData();
+  pollTimer = setInterval(pollData, 2000);
+}
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopPolling();
+  else startPolling();
+});
 
 // loadedPage is the fingerprint of the page this tab runs, as the server
 // gave it when the tab opened. After an update or a restart the server may
@@ -4607,12 +4622,25 @@ async function openSSHSettings() {
   startSSHTimer();
 }
 
+// sshReadSent numbers the reads of the target list as they are sent, and
+// sshShown is the newest one the list shows. An answer can come after one
+// sent later, or after a host key request that ended after it was sent (and
+// set sshShown to sshReadSent); it holds an older list and is dropped.
+let sshReadSent = 0, sshShown = 0;
+
+function sshReadFresh(seq) {
+  return seq > sshShown;
+}
+
 async function loadSSHTargets() {
+  const seq = ++sshReadSent;
   try {
     const r = await api('/api/ssh-targets');
     let d = null;
     try { d = await r.json(); } catch (e) {}
+    if (!sshReadFresh(seq)) return;
     if (!r.ok) throw new Error((d && d.error) || String(r.status));
+    sshShown = seq;
     sshTargets = Array.isArray(d) ? d : [];
     pruneSSHTests();
     clearSSHError('sshListMsg');
@@ -4772,13 +4800,17 @@ async function testSSHTarget(id) {
 
 // refreshSSHTargets reads the targets again and redraws the list and, when
 // the host key of the target in the form changed, the form's host key box,
-// so the rest of an open form and its messages are left as they are.
+// so the rest of an open form and its messages are left as they are. An
+// answer older than what the list shows already is dropped (sshReadFresh).
 async function refreshSSHTargets() {
+  const seq = ++sshReadSent;
   try {
     const r = await api('/api/ssh-targets');
     if (r.ok) {
       const d = await r.json();
+      if (!sshReadFresh(seq)) return;
       if (Array.isArray(d)) {
+        sshShown = seq;
         sshTargets = d;
         pruneSSHTests();
         clearSSHError('sshListMsg');
@@ -5046,6 +5078,7 @@ async function sshHostKeyRequest(id, method, body, okKey) {
       if (pass && (res.data.code === 'reauth_required' || res.data.code === 'bad_credentials' || res.status === 429)) pass.focus();
       return;
     }
+    sshShown = sshReadSent;
     const i = sshTargets.findIndex(x => x.id === id);
     if (i >= 0) sshTargets[i] = res.data;
     if (sshTests[id] && !sshTests[id].busy) delete sshTests[id];
@@ -6328,7 +6361,7 @@ async function restartServer(msgId) {
   }
   if (!res.ok) { authMsg(msgId, false, t('auth_error').replace('{0}', res.status)); return; }
   restartInProgress = true;
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  stopPolling();
   const status = document.getElementById('restartStatus');
   status.textContent = t('set_restart_wait');
   document.getElementById('restartOverlay').style.display = '';

@@ -264,7 +264,7 @@ func StartWebServer(cfg Config) error {
 	// Every API call but login needs a session (requireAuth). Cross-origin
 	// protection also turns away state-changing requests a browser sends
 	// from another site, the login form included.
-	server := newHTTPServer(fmt.Sprintf(":%d", port), logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))))
+	server := newHTTPServer(fmt.Sprintf(":%d", port), webHandler(am, cfg.TLS, mux))
 
 	if !cfg.Running.HTTPS.Enabled {
 		return server.ListenAndServe()
@@ -277,6 +277,15 @@ func StartWebServer(cfg Config) error {
 		return err
 	}
 	return serveHTTPS(ln, server, port, cfg.TLS)
+}
+
+// webHandler puts mux behind what every answer goes through: the session
+// check, gzip, the body size limit, cross-origin protection, the security
+// headers and the debug log of the request.
+func webHandler(am *auth.Manager, certs *tlscert.Store, mux http.Handler) http.Handler {
+	h := gzipResponses(requireAuth(am, mux))
+	h = http.NewCrossOriginProtection().Handler(limitBody(h))
+	return logMiddleware(hsts(certs, h))
 }
 
 // registerAlertTest serves /api/alerts/test, which sends test mails for a
