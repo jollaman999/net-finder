@@ -20,10 +20,10 @@ const floodHeap = 4 * maxOutput
 // floodTimeout is the time Output is given in the flood tests.
 const floodTimeout = 10 * time.Second
 
-// watchHeap runs fn and reports its error, how long it took and how far
-// the heap grew meanwhile. A run that outgrows floodHeap is stopped by
+// watchHeap runs fn and reports how long it took, how far the heap grew
+// meanwhile and its error. A run that outgrows floodHeap is stopped by
 // closing c and fails the test.
-func watchHeap(t *testing.T, c *ssh.Client, fn func() error) (error, time.Duration, uint64) {
+func watchHeap(t *testing.T, c *ssh.Client, fn func() error) (time.Duration, uint64, error) {
 	t.Helper()
 	runtime.GC()
 	var ms runtime.MemStats
@@ -38,7 +38,7 @@ func watchHeap(t *testing.T, c *ssh.Client, fn func() error) (error, time.Durati
 	for {
 		select {
 		case err := <-done:
-			return err, time.Since(start), peak
+			return time.Since(start), peak, err
 		case <-tick.C:
 		}
 		runtime.ReadMemStats(&ms)
@@ -60,7 +60,7 @@ func TestOutputStopsAnEndlessOutput(t *testing.T) {
 	_, c := connect(t)
 
 	var out []byte
-	err, took, peak := watchHeap(t, c, func() error {
+	took, peak, err := watchHeap(t, c, func() error {
 		var err error
 		out, err = Output(c, "flood", floodTimeout)
 		return err
@@ -87,7 +87,7 @@ func TestOutputStopsAnEndlessOutput(t *testing.T) {
 func TestOutputDropsAnEndlessStderr(t *testing.T) {
 	_, c := connect(t)
 
-	err, took, peak := watchHeap(t, c, func() error {
+	took, peak, err := watchHeap(t, c, func() error {
 		_, err := Output(c, "flood-stderr", 2*time.Second)
 		return err
 	})
@@ -101,7 +101,7 @@ func TestOutputDropsAnEndlessStderr(t *testing.T) {
 func TestUploadDropsAnEndlessStderr(t *testing.T) {
 	_, c := connect(t)
 
-	err, took, peak := watchHeap(t, c, func() error {
+	took, peak, err := watchHeap(t, c, func() error {
 		return Upload(c, "/tmp/flood-stderr", 0o600, []byte("data"), 2*time.Second)
 	})
 	t.Logf("gave up after %s, heap peak %d MiB over start: %v", took.Round(time.Millisecond), peak>>20, err)

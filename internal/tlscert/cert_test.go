@@ -271,7 +271,8 @@ func TestEncryptedKeys(t *testing.T) {
 	const pass = "open sesame"
 
 	legacy := func(typ string, der []byte, alg x509.PEMCipher) string {
-		b, err := x509.EncryptPEMBlock(rand.Reader, typ, der, []byte(pass), alg) //nolint:staticcheck // the format under test
+		//lint:ignore SA1019 writes the old Proc-Type: 4,ENCRYPTED key the reader under test accepts
+		b, err := x509.EncryptPEMBlock(rand.Reader, typ, der, []byte(pass), alg)
 		if err != nil {
 			t.Fatal(err)
 		}

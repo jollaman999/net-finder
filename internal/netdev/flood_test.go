@@ -123,10 +123,10 @@ func (f *flooder) connect(t *testing.T) (io.ReadWriter, func()) {
 	}{outR, inW}, stop
 }
 
-// bounded runs fn, which should give up by itself, and reports its error,
-// how long it took and how far the heap grew meanwhile. A run that outgrows
+// bounded runs fn, which should give up by itself, and reports how long it
+// took, how far the heap grew meanwhile and its error. A run that outgrows
 // floodHeap or floodWall is stopped by stop and fails the test.
-func bounded(t *testing.T, stop func(), fn func() error) (error, time.Duration, uint64) {
+func bounded(t *testing.T, stop func(), fn func() error) (time.Duration, uint64, error) {
 	t.Helper()
 	runtime.GC()
 	var ms runtime.MemStats
@@ -141,7 +141,7 @@ func bounded(t *testing.T, stop func(), fn func() error) (error, time.Duration, 
 	for {
 		select {
 		case err := <-done:
-			return err, time.Since(start), peak
+			return time.Since(start), peak, err
 		case <-tick.C:
 		}
 		runtime.ReadMemStats(&ms)
@@ -185,7 +185,7 @@ func TestNewSessionFlood(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := &flooder{chunk: c.chunk}
 			rw, stop := f.connect(t)
-			err, took, peak := bounded(t, stop, func() error {
+			took, peak, err := bounded(t, stop, func() error {
 				_, err := NewSession(rw, floodTimeout)
 				return err
 			})
@@ -199,7 +199,7 @@ func TestNewSessionFlood(t *testing.T) {
 func TestNewSessionDrip(t *testing.T) {
 	f := &flooder{chunk: "x", pause: dripTimeout / 4}
 	rw, stop := f.connect(t)
-	err, took, peak := bounded(t, stop, func() error {
+	took, peak, err := bounded(t, stop, func() error {
 		_, err := NewSession(rw, dripTimeout)
 		return err
 	})
@@ -218,7 +218,7 @@ func TestRunFlood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err, took, peak := bounded(t, stop, func() error {
+	took, peak, err := bounded(t, stop, func() error {
 		_, err := s.Run("show ip arp")
 		return err
 	})
@@ -234,7 +234,7 @@ func TestRunDrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err, took, peak := bounded(t, stop, func() error {
+	took, peak, err := bounded(t, stop, func() error {
 		_, err := s.Run("show ip arp")
 		return err
 	})
@@ -254,7 +254,7 @@ func TestFloodBetweenCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(f.start)
-	err, took, peak := bounded(t, stop, func() error {
+	took, peak, err := bounded(t, stop, func() error {
 		// Give the device time to send many times maxOutput before the
 		// next command.
 		time.Sleep(2 * time.Second)

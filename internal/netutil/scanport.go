@@ -2,6 +2,7 @@ package netutil
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -39,16 +40,12 @@ const (
 	scanPortTries = 64
 )
 
-// scanPortHold keeps the chosen port bound. It is deliberately never closed:
-// the port has to stay reserved for as long as a scan can run.
-var scanPortHold net.Listener
-
 // PickScanSrcPort returns a TCP port for the SYN scan to send from - above the
 // local ephemeral range, free on this host, and held so nothing else can take
 // it. preferred is tried first if it is above the range.
 func PickScanSrcPort(preferred uint16) (uint16, error) {
 	high := ephemeralHigh()
-	if high >= 65535 {
+	if high == math.MaxUint16 {
 		return 0, fmt.Errorf("ip_local_port_range ends at %d, leaving no port above it", high)
 	}
 	low := high + 1
@@ -68,7 +65,6 @@ func PickScanSrcPort(preferred uint16) (uint16, error) {
 			continue
 		}
 
-		scanPortHold = ln
 		go drainHold(ln)
 
 		return port, nil
@@ -77,8 +73,10 @@ func PickScanSrcPort(preferred uint16) (uint16, error) {
 	return 0, fmt.Errorf("no free TCP port above %d after %d tries", high, len(candidates))
 }
 
-// drainHold closes anything that connects to the held port, so a peer knocking
-// on it cannot fill the accept queue.
+// drainHold keeps the listener that holds the chosen port: it is never closed,
+// as the port has to stay reserved for as long as a scan can run. It closes
+// anything that connects, so a peer knocking on the port cannot fill the
+// accept queue.
 func drainHold(ln net.Listener) {
 	for {
 		conn, err := ln.Accept()

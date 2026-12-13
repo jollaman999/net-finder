@@ -99,6 +99,7 @@ func unlockKey(b *pem.Block, pass string) ([]byte, error) {
 	switch {
 	case b.Type == "ENCRYPTED PRIVATE KEY":
 		der, err = decryptPBES2(b.Bytes, pass)
+	//lint:ignore SA1019 the README accepts the old Proc-Type: 4,ENCRYPTED keys, and this is the standard check for them
 	case x509.IsEncryptedPEMBlock(b):
 		der, err = decryptLegacy(b, pass)
 	default:
@@ -241,7 +242,8 @@ func decryptLegacy(b *pem.Block, pass string) ([]byte, error) {
 	if pass == "" {
 		return nil, ErrKeyPassRequired
 	}
-	der, err := x509.DecryptPEMBlock(b, []byte(pass)) //nolint:staticcheck // the only standard reader of this format
+	//lint:ignore SA1019 the only standard reader of the old Proc-Type: 4,ENCRYPTED keys the README accepts
+	der, err := x509.DecryptPEMBlock(b, []byte(pass))
 	if errors.Is(err, x509.IncorrectPasswordError) {
 		return nil, ErrKeyPassWrong
 	}

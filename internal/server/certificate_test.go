@@ -101,7 +101,8 @@ func TestCertificateInstallEncryptedKey(t *testing.T) {
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	sec1, _ := x509.MarshalECPrivateKey(key)
-	blk, err := x509.EncryptPEMBlock(rand.Reader, "EC PRIVATE KEY", sec1, []byte("key secret"), x509.PEMCipherAES256) //nolint:staticcheck // the format under test
+	//lint:ignore SA1019 writes the old Proc-Type: 4,ENCRYPTED key the server accepts
+	blk, err := x509.EncryptPEMBlock(rand.Reader, "EC PRIVATE KEY", sec1, []byte("key secret"), x509.PEMCipherAES256)
 	if err != nil {
 		t.Fatal(err)
 	}
