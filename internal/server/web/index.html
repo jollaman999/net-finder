@@ -4614,6 +4614,7 @@ async function loadSSHTargets() {
     try { d = await r.json(); } catch (e) {}
     if (!r.ok) throw new Error((d && d.error) || String(r.status));
     sshTargets = Array.isArray(d) ? d : [];
+    pruneSSHTests();
     clearSSHError('sshListMsg');
   } catch (e) {
     sshTargets = [];
@@ -4706,8 +4707,21 @@ function sshStatusHTML(tg) {
 
 // sshTests holds the last connection test of each target, by id:
 // { busy } while it runs, then { res } or { err } until the next test or
-// until its host key is approved or forgotten.
+// until the target's host key changes, here or in another tab. hk is the
+// host key, as sshHkKey gives it, that a finished test was shown with.
 let sshTests = {};
+
+// pruneSSHTests drops the finished tests of the targets whose host key is no
+// longer the one the test was shown with, as when another tab approved or
+// forgot it: what the test said about the key does not hold any more.
+function pruneSSHTests() {
+  for (const id of Object.keys(sshTests)) {
+    const x = sshTests[id];
+    if (x.busy || x.hk === undefined) continue;
+    const tg = sshTargets.find(tg => tg.id === Number(id));
+    if (!tg || sshHkKey(tg) !== x.hk) delete sshTests[id];
+  }
+}
 
 function sshTestHTML(id) {
   const x = sshTests[id];
@@ -4752,6 +4766,8 @@ async function testSSHTarget(id) {
     sshTests[id] = { err: e.message };
   }
   await refreshSSHTargets();
+  const x = sshTests[id];
+  if (x && !x.busy) x.hk = sshHkKey(sshTargets.find(tg => tg.id === id));
 }
 
 // refreshSSHTargets reads the targets again and redraws the list and, when
@@ -4764,6 +4780,7 @@ async function refreshSSHTargets() {
       const d = await r.json();
       if (Array.isArray(d)) {
         sshTargets = d;
+        pruneSSHTests();
         clearSSHError('sshListMsg');
       }
     }
@@ -4894,22 +4911,20 @@ function renderSSHHostKey() {
 
 // syncSSHHostKey draws the form's host key box again when the host key of
 // the target in it changed since it was drawn, keeping the account password
-// typed there, its focus and the box's message.
+// typed there and its focus. The box's message was about the key it showed
+// before, so it goes.
 function syncSSHHostKey() {
   const tg = sshEditing ? sshTargets.find(x => x.id === sshEditing) : null;
   if (!tg || sshHkKey(tg) === sshHkShown) return;
   const cur = document.getElementById('sshHkCur');
   const typed = cur ? cur.value : '';
   const focused = !!cur && document.activeElement === cur;
-  const msg = document.getElementById('sshHostKeyMsg');
-  const msgHTML = msg ? msg.innerHTML : '';
   renderSSHHostKey();
   const now = document.getElementById('sshHkCur');
   if (now) {
     now.value = typed;
     if (focused) now.focus();
   }
-  document.getElementById('sshHostKeyMsg').innerHTML = msgHTML;
 }
 
 function renderSSHJumps() {
@@ -6269,14 +6284,28 @@ async function installCertificate() {
   }
 }
 
+// pemFileError is the message readPemFile last showed for a file it turned
+// down, so that a good file read for the same form takes that message away
+// and leaves any other one there.
+let pemFileError = null;
+
 function readPemFile(targetId, msgId) {
   const input = document.getElementById('pemFile');
+  const msg = msgId || 'installMsg';
   input.value = '';
   input.onchange = async () => {
     const f = input.files && input.files[0];
     if (!f) return;
-    if (f.size > 64 * 1024) { authMsg(msgId || 'installMsg', false, t('https_file_too_big')); return; }
+    if (f.size > 64 * 1024) {
+      authMsg(msg, false, t('https_file_too_big'));
+      pemFileError = document.getElementById(msg).firstElementChild;
+      return;
+    }
     document.getElementById(targetId).value = await f.text();
+    if (pemFileError && pemFileError.isConnected && pemFileError.parentElement.id === msg) {
+      pemFileError.remove();
+      pemFileError = null;
+    }
   };
   input.click();
 }
