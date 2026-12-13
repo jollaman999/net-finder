@@ -28,11 +28,11 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
   - **ARP spoofing detection** - Continuously monitors ARP traffic against the MACs listed for each host, with critical alerts for gateway spoofing. When an address moves to another device (a new DHCP lease, a laptop going from Wi-Fi to cable), the change is reported once and opens a conflict; once the re-check sees only the new MAC answering, the conflict is resolved and the host is listed with the new MAC. A gateway keeps its MAC, so a spoofed gateway goes on being reported
   - **NDP spoofing detection** - Monitors IPv6 NDP traffic for suspicious neighbor advertisements. When an address moves to another device, the change is reported once; once the re-check sees only the new MAC answering, the alert is cleared and the host is listed with the new MAC. A gateway keeps its MAC, so a spoofed gateway goes on being reported
   - **DNS spoofing detection** - Compares responses from multiple DNS servers to detect mismatches and suspiciously fast responses
-- **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM)
-- **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese)
+- **Email alerts** - Configurable per-subnet email alerts with separate IPv4/IPv6 event selection, encrypted config storage (AES-256-GCM). A rule mails the same IP and MAC as a new host at most once in 24 hours; that is recorded in the database, so it holds across a restart, and a host whose mail could not be sent is mailed the next time it is new
+- **Web dashboard** - Single-page web UI with real-time scan progress, host lists, conflict alerts, protocol information, and multi-language support (English, Korean, Japanese, Chinese). The dashboard reads the results every 2 seconds while its browser tab is shown and stops while the tab is hidden
 - **Settings screen** - Settings in the header menu opens tabs for the General options (the command-line values below), logs, email alerts, SSH collection, HTTPS, your own account, the users, the settings backup, updates and a service tab that restarts Net Finder in place; values waiting for a restart are listed above the tabs. Each role sees only the tabs it may use
 - **HTTPS** - The web UI is served over HTTPS by default with a self-signed certificate made on first start; `http://` on the same port redirects to it. The certificate can be renewed or replaced with your own from the settings screen without a restart
-- **Login** - The web UI and API need a login. Several users, each an admin, operator or viewer (see [Users and roles](#users-and-roles)); on first start a random initial password is written to a file only root can read, and the first login with it sets up the first administrator. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited
+- **Login** - The web UI and API need a login. Several users, each an admin, operator or viewer (see [Users and roles](#users-and-roles)); on first start a random initial password is written to a file only root can read, and the first login with it sets up the first administrator. Sessions use an HttpOnly cookie plus a CSRF token, and failed logins are rate-limited per address (an IPv6 /64 counting as one) and capped from all addresses together at 10 password checks a second (see [First login](#first-login))
 - **One database** - Users, settings, email alert rules, SSH targets and the HTTPS certificate are kept in one SQLite file, the secrets in it encrypted with a key file of its own (see [Stored data](#stored-data)). The settings, the alert rules and the SSH targets can be exported to a password-protected file and imported on another machine
 - **Updates** - The Update tab checks GitHub for a newer release on a timer and shows its release notes; where Net Finder runs as the systemd service registered with `-install`, it installs a signed release and restarts the service (see [Update](#update))
 - **Export and compare** - Export / Compare in the header menu opens a page of its own, from the dashboard or the settings screen. Export JSON saves every list (hosts, conflicts, DHCP, HSRP/VRRP, LLDP/CDP, security alerts) to one file; for CSV you pick one list, whatever tab is open, and hosts and IP conflicts follow the dashboard's IPv4/IPv6 view, subnet checkboxes and search. Drag a JSON export onto the compare box (or click it to choose the file) and the page lists what changed since: new and vanished hosts, MAC changes on the same IP, hostname/vendor/service changes, and new and resolved IP conflicts. Nothing is stored on the server
@@ -171,7 +171,7 @@ The web dashboard opens automatically at `https://localhost:9090` (or your chose
 
 Change your own username or password in the Account tab of the settings screen. If you forget the password, an admin can set a new one in the Users tab. If no admin can log in, stop Net Finder, run `sudo ./net-finder -reset-password` (with docker: `docker compose run --rm net-finder -reset-password`) and start it again. The users are kept, and a new initial password is written as in step 1. Log in with it, leaving the username empty, and choose an administrator's username and password: a new name adds an admin, and an existing name gets the new password and the admin role.
 
-A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes. Past 20 failures in 15 minutes from all addresses together, each login attempt is slowed down by a second; a right password still gets in.
+A session ends after 12 hours without use and after 7 days at most; restarting Net Finder ends every session. After 5 failed logins an address is locked out for 1 minute, doubling with each further failure up to 15 minutes. An IPv6 address counts with its whole /64, since a host given a /64 can use any address in it. Past 20 failures in 15 minutes from all addresses together, each login attempt is slowed down by a second; a right password still gets in. Attempts from all addresses together reach the password check at most 10 times a second; any more are refused, a right password too, and count as no failure. A refused attempt is answered 429 with `Retry-After`, the seconds to wait. The account password asked again for a change counts the same way.
 
 ### Users and roles
 
@@ -228,11 +228,12 @@ The scan from this machine learns MACs only on its own links: ARP does not cross
 | Description | Free text, at most 500 characters |
 
 - The password, the private key and the key passphrase are stored encrypted (see [Stored data](#stored-data)) and are never shown again: the tab says only whether each is stored. Leaving one empty keeps it, and Remove the stored one deletes it.
+- Changing the address, port, account or jump route while a stored secret is kept asks for your own account password, since that secret would then go to another server. Typing every stored secret again, or removing it, needs none.
 - Changing the address, port, account, a secret, the kind or the jump route of a target, or the address, port, account, a secret or the host key of a target on its jump route, starts its connection over at once. Turning a target off or deleting it disconnects it and takes it out of the hosts it was seeing.
 - A target on the jump route of another one cannot be deleted.
 - A Linux target needs `cat` and `uname` on the account's shell.
 
-**Host keys.** A host key is never trusted on first use. A target with no approved key is not logged in to: the key its server presents on the first connection waits in the tab with its SHA256 fingerprint, and nothing is collected until an admin approves it. Compare the fingerprint with the one on the server itself (`ssh-keygen -lf` on its host key file) before approving. A server that later presents another key is refused, and the new key waits for approval the same way. The key is checked in the handshake before the login, so a server that fails the check is never sent the password or the private key. Forget the key drops the approved and the waiting key. Every jump host is checked the same way, against its own approved key.
+**Host keys.** A host key is never trusted on first use. A target with no approved key is not logged in to: the key its server presents on the first connection waits in the tab with its SHA256 fingerprint, and nothing is collected until an admin approves it. Compare the fingerprint with the one on the server itself (`ssh-keygen -lf` on its host key file) before approving. A server that later presents another key is refused, and the new key waits for approval the same way. The key is checked in the handshake before the login, so a server that fails the check is never sent the password or the private key. Forget the key drops the approved and the waiting key. Approving and forgetting ask for your own account password. Every jump host is checked the same way, against its own approved key.
 
 **Jump hosts.** A target can be reached through up to 8 other registered targets, in the order given: the first is connected to from here and each one after it from the one before.
 
@@ -254,6 +255,7 @@ The scan from this machine learns MACs only on its own links: ARP does not cross
 - Without root it only reads the neighbour tables, and the status says so.
 - Root or not, it leaves out the interfaces that only lead inside the target: a Linux bridge with no port, or none of whose ports leads out of the machine (veth, tap, dummy and vxlan devices, or a VLAN or bond over only those: docker `docker0` and `br-*`, libvirt NAT `virbr0`, Kubernetes `cni0`). They and their ports are not listed among the target's interfaces, their subnets are not swept, and a host in its neighbour tables or heard on one of them is not reported, so containers on two targets that use the same private range do not show up as an IP conflict. Pod addresses on such a bridge are left out even where other machines reach them through routing. A bridge with a port that leads to a NIC (the NIC itself, or a bond or VLAN over one) is collected, and so is an interface whose kind is not told (an Open vSwitch bridge, wireguard, a veth or tap outside a bridge), so pod addresses a target reaches over a veth with no bridge (Calico and the like) still come in. The neighbour-table reading below, without the collector, does not tell these interfaces apart.
 - On an architecture the collector is not built for, and with a Net Finder built without the collectors (see [Build](#build)), Net Finder reads `/proc/net/arp` and `ip -6 neigh show` every 30 seconds instead.
+- A command Net Finder runs on a Linux target over SSH (`uname`, `id -u`, the neighbour tables above and the like) fails when it writes more than 16 MiB. Of its standard error the first 64 KiB is kept and the rest dropped, and the error of a failed command shows the first 512 bytes of it.
 - Root in the status of a target is whether the collector runs as root. Test connection tells about the account instead: root, sudo without a password, or neither.
 
 **Network devices.** Net Finder opens an interactive shell, tells the family of the device from its prompt and its version output (`show version`, `display version`, `/system resource print`), turns the pager off once and reads the ARP and IPv6 neighbour tables every minute over the same shell:
@@ -269,6 +271,8 @@ The scan from this machine learns MACs only on its own links: ARP does not cross
 
 - Entries without a MAC or marked incomplete are left out, and so are IPv6 link-local (fe80::/10) neighbours: a device prints them without the interface, so the same fe80 address on two VLANs would look like one address with two MACs.
 - A device gives no host names.
+- A command whose output comes to more than 16 MiB, as received or once its terminal escapes (cursor moves and the like) are applied, fails.
+- Each command, and the wait for the first prompt, is given up on after 20 seconds without output, and after 3 minutes 20 seconds (10 times that) in all, even while output keeps coming.
 - A device of another family is shown as an unsupported device with the first line of its banner, and is tried again after 10 minutes.
 - The parsers follow the published output formats of these commands and have not been tried on every device and release; report a device whose tables are not read.
 
@@ -301,6 +305,8 @@ Log lines go to stderr as before, now with a level: `2026/12/06 11:52:16 [INFO] 
 | Days to keep old files | 30 | 0 keeps them however old they are |
 | Compress | on | Rotated files are gzipped |
 
+Line breaks and other control characters in a message (tabs aside) are written as `\n`, `\r`, `\x1b` and the like, so each message stays on one line.
+
 The log file is created with mode 0600 and its folder with mode 0700.
 
 ### HTTPS
@@ -315,6 +321,7 @@ The web UI is served over HTTPS by default, so the password and the session cook
 - The HTTPS tab of the settings screen shows the certificate (subject, issuer, names, validity, days left), makes a new self-signed one, or replaces it with your own certificate chain and private key in PEM (the server certificate first). An encrypted key is accepted with its passphrase in two forms: PKCS#8 `ENCRYPTED PRIVATE KEY` with PBES2 (PBKDF2 and AES-CBC, as `openssl genpkey ... -aes256` and `openssl pkcs8 -topk8 -v2 aes-256-cbc` write it), and the older `Proc-Type: 4,ENCRYPTED` form (`openssl ec -aes256`, `openssl rsa -aes256`). The passphrase only decrypts the key, which is then stored in the database as above; the passphrase is not stored or logged. Renewing and replacing apply to new connections at once, without a restart, and need the current password. A certificate saved while HTTPS is off is used once HTTPS is on.
 - A stored certificate that is missing, unreadable, expired, does not match its key or whose key cannot be decrypted is replaced with a new self-signed one at start, and the log says why. If no certificate can be prepared, Net Finder stops instead of falling back to plain HTTP; start it with `-https=false` to serve plain HTTP.
 - `Strict-Transport-Security` (30 days) is sent only with a certificate issued by a CA, never with the self-signed one.
+- Every answer, over HTTPS or plain HTTP, carries a `Content-Security-Policy` (`default-src 'self'`, `frame-ancestors 'none'` and the like): the page loads nothing from and sends nothing to anywhere but Net Finder, and another site cannot put it in a frame.
 - To turn HTTPS off, untick it in the HTTPS tab (this needs the current password) and restart, or start Net Finder with `-https=false`, which also locks the setting in the HTTPS tab. The restart button opens the page again on the new scheme.
 
 ### Stored data
@@ -394,11 +401,11 @@ The SYN scan sends from a raw socket, so the kernel would otherwise create a con
 
 ## API Endpoints
 
-Every endpoint except `/api/login` and `/api/session` needs a logged-in session (the `nf_session` cookie) whose role may use it (see [Users and roles](#users-and-roles)); otherwise the answer is 403. A session opened with the initial password may only use `/api/setup` and `/api/logout`. Requests other than GET must also send the session's CSRF token, returned by `/api/login`, in an `X-CSRF-Token` header.
+Every endpoint except `/api/login` and `/api/session` needs a logged-in session (the `nf_session` cookie) whose role may use it (see [Users and roles](#users-and-roles)); otherwise the answer is 403. A session opened with the initial password may only use `/api/setup` and `/api/logout`. Requests other than GET must also send the session's CSRF token, returned by `/api/login`, in an `X-CSRF-Token` header. A JSON or HTML answer of 1 KiB or more, the page included, is sent gzipped when the request's `Accept-Encoding` takes gzip.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/login` | POST | Log in with `username` and `password`; sets the session cookie and returns the CSRF token |
+| `/api/login` | POST | Log in with `username` and `password`; sets the session cookie and returns the CSRF token. Answers 429 with `Retry-After` while logins are refused (see [First login](#first-login)) |
 | `/api/session` | GET | Whether this browser is logged in, as whom and with which `role`, and whether the first setup is still pending |
 | `/api/setup` | POST | Set up an administrator with `username` and `password` (setup session only): a new user, or a new password and the admin role for an existing name |
 | `/api/account` | PUT | Change your own username and password with `{current, username, password}` |
@@ -429,15 +436,15 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/certificate` | PUT | Replace the certificate with `{certPem, keyPem, keyPassphrase, currentPassword}`; returns `{certificate, previousFingerprintSha256, warning, httpsRunning}` |
 | `/api/certificate/renew` | POST | Make a new self-signed certificate with `{currentPassword}`; returns `{certificate, previousFingerprintSha256, httpsRunning}` |
 | `/api/alerts` | GET/POST/PUT/DELETE | Manage email alert configurations |
-| `/api/alerts/test` | POST | Send a test alert email |
+| `/api/alerts/test` | POST | Send a test alert email. A failure is `{status: "error", message}`: an admin gets the error as it is, any other role only the step that failed (`connection failed`, `STARTTLS failed`, `authentication failed`, `sending failed`); the full error goes to the log |
 | `/api/users` | GET | The users: `[{username, role, self}]`, `self` marking your own |
 | `/api/users` | POST | Add a user with `{current, username, password, role}` |
 | `/api/users` | PUT | Change a user's role, set a new password, or both, with `{current, username, role, password}`; leave out what stays |
 | `/api/users` | DELETE | Delete a user with `{current, username}` |
 | `/api/ssh-targets` | GET | The SSH targets: `[{id, name, address, port, user, kind, enabled, description, passwordSet, keySet, passphraseSet, hostKeyFingerprint, pendingHostKeyFingerprint, jumps, status, createdAt, updatedAt}]`, `jumps` being target IDs in order and `status` where the connection stands |
 | `/api/ssh-targets` | POST | Add a target with `{name, address, port, user, kind, enabled, description, password, privateKey, keyPassphrase, jumps}` |
-| `/api/ssh-targets/{id}` | GET/PUT/DELETE | One target. PUT takes the same fields as POST; an empty secret keeps the stored one, and `clearPassword`, `clearPrivateKey`, `clearKeyPassphrase` remove it |
-| `/api/ssh-targets/{id}/host-key` | POST/DELETE | POST `{fingerprint}` approves the host key waiting for approval, when the fingerprint is its own; DELETE forgets the approved and the waiting key |
+| `/api/ssh-targets/{id}` | GET/PUT/DELETE | One target. PUT takes the same fields as POST; an empty secret keeps the stored one, and `clearPassword`, `clearPrivateKey`, `clearKeyPassphrase` remove it. Keeping a stored secret while the address, port, account or jump route changes also needs `currentPassword` |
+| `/api/ssh-targets/{id}/host-key` | POST/DELETE | POST `{fingerprint, currentPassword}` approves the host key waiting for approval, when the fingerprint is its own; DELETE `{currentPassword}` forgets the approved and the waiting key |
 | `/api/ssh-targets/{id}/test` | POST | Test connection: `{state, message, kind, os, vendor, version, root, sudo, arch, collector, fingerprint, hop}` |
 | `/api/export/settings` | POST | Export the settings, the email alert rules and the SSH targets with `{password, accountPassword}`; returns `{kind, file, exportedAt, alerts, sshTargets}`, `file` being the encrypted text |
 | `/api/import/settings` | POST | Import a file with `{password, file, accountPassword}`; returns `{status, changes, skipped, alerts, sshTargets, restartRequired, exportedAt, exportedBy}`, `sshTargets` only when the file holds them |
@@ -445,7 +452,7 @@ Every endpoint except `/api/login` and `/api/session` needs a logged-in session 
 | `/api/update/check` | POST | Check now; returns the same as `GET /api/update`, or 502 with `code: "check_failed"` and the reason |
 | `/api/update/install` | POST | Install the newer release with `{accountPassword}`; returns the same as `GET /api/update` once the install has started (it ends by restarting the service) |
 
-`/api/users` is for admins only; `current` is the admin's own password. It answers 400 for a bad value, 403 with `code: "bad_credentials"` for a wrong current password, 404 for a user that does not exist, and 409 for a name already taken or a change that would leave no admin. `/api/ssh-targets` is for admins only and never returns a password, private key or key passphrase. It answers 400 with `field` for a bad value, 404 for a target that does not exist, and 409 for deleting a target on another one's jump route and for approving when no key waits or with another key's fingerprint. In the export and import, `password` is the file's password and `accountPassword` is your own account password.
+`/api/users` is for admins only; `current` is the admin's own password. It answers 400 for a bad value, 403 with `code: "bad_credentials"` for a wrong current password, 404 for a user that does not exist, and 409 for a name already taken or a change that would leave no admin. `/api/ssh-targets` is for admins only and never returns a password, private key or key passphrase. It answers 400 with `field` for a bad value, 404 for a target that does not exist, and 409 for deleting a target on another one's jump route, for approving when no key waits or with another key's fingerprint, and for a PUT when the target was changed elsewhere while it was being saved. Where `currentPassword` is needed, it answers 400 with `code: "reauth_required"` without it, 403 with `code: "bad_credentials"` for a wrong one and 429 while it is refused. In the export and import, `password` is the file's password and `accountPassword` is your own account password.
 
 `/api/update/install` answers 409 with `code` `not_installable` (not the registered service), `nothing_newer` (the last check found no newer release) or `install_running`, 400 with `code: "reauth_required"` without `accountPassword`, 403 with `code: "bad_credentials"` for a wrong one, 429 after too many wrong ones, and 500 with `code: "install_failed"` when the install could not be started.
 
