@@ -1808,9 +1808,7 @@ func (s *Scanner) checkDNSSpoofing(gen uint64) {
 	s.state.Mu.RLock()
 	var dnsServers []string
 	for _, srv := range s.state.DHCPServers {
-		for _, dns := range srv.DNS {
-			dnsServers = append(dnsServers, dns)
-		}
+		dnsServers = append(dnsServers, srv.DNS...)
 	}
 	s.state.Mu.RUnlock()
 
