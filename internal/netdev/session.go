@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // defaultTimeout is used when NewSession is given no timeout.
@@ -54,6 +55,11 @@ const pagerOverlap = 256
 
 // errTooMuch ends a wait that received more than maxOutput bytes.
 var errTooMuch = fmt.Errorf("netdev: more than %d MiB of output without a prompt", maxOutput>>20)
+
+// errCleanTooMuch ends a wait whose output comes to more than maxOutput
+// bytes once clean has applied cursor moves and the like to it. A few bytes
+// that move the cursor far to the right become thousands of spaces.
+var errCleanTooMuch = fmt.Errorf("netdev: more than %d MiB of output once terminal escapes are applied", maxOutput>>20)
 
 // pagerRe matches the "more" prompts devices print when output fills a
 // screen: Cisco and Arista "--More--", Huawei and H3C "---- More ----",
@@ -192,7 +198,11 @@ func (s *Session) waitPrompt() error {
 		case <-settle:
 			s.prompt = tailLine(raw)
 			if nl := bytes.LastIndexByte(raw, '\n'); nl >= 0 {
-				s.banner = strings.TrimSpace(clean(raw[:nl]))
+				banner, err := clean(raw[:nl])
+				if err != nil {
+					return err
+				}
+				s.banner = strings.TrimSpace(banner)
 			}
 			return nil
 		case <-nudge.C:
@@ -247,7 +257,11 @@ func (s *Session) Run(cmd string) (string, error) {
 				continue
 			}
 			if s.atPrompt(raw) {
-				return output(raw, cmd), nil
+				out, err := output(raw, cmd)
+				if err != nil {
+					return "", fmt.Errorf("netdev: running %q: %w", cmd, err)
+				}
+				return out, nil
 			}
 		}
 		if errors.Is(rerr, errTooMuch) {
@@ -289,13 +303,17 @@ func (s *Session) atPrompt(raw []byte) bool {
 
 // tailLine is the cleaned text after the last line break, the line the
 // device is still writing or waiting on. It is empty when that line is
-// longer than promptWindow.
+// longer than promptWindow or cleans to more than maxOutput bytes.
 func tailLine(raw []byte) string {
 	start := lastLine(raw)
 	if start < 0 {
 		return ""
 	}
-	return strings.TrimSpace(clean(raw[start:]))
+	line, err := clean(raw[start:])
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(line)
 }
 
 // lastLine returns where the last line of raw starts, just after its last
@@ -361,9 +379,12 @@ var braceLineRe = regexp.MustCompile(`^\{[^{}]*\}$`)
 
 // output turns the raw bytes of one command into its output lines. When no
 // pager is removed from a line the result is a slice of the cleaned text,
-// so the output is copied once, by clean.
-func output(raw []byte, cmd string) string {
-	text := clean(raw)
+// so the output is copied once, by clean. It fails as clean does.
+func output(raw []byte, cmd string) (string, error) {
+	text, err := clean(raw)
+	if err != nil {
+		return "", err
+	}
 	lines := strings.Split(text, "\n")
 	lines = lines[:len(lines)-1] // the prompt
 	first := 0                   // where lines[0] starts in text
@@ -389,13 +410,13 @@ func output(raw []byte, cmd string) string {
 		lines = lines[:len(lines)-1]
 	}
 	if paged || len(lines) == 0 {
-		return strings.Join(lines, "\n")
+		return strings.Join(lines, "\n"), nil
 	}
 	n := len(lines) - 1
 	for _, l := range lines {
 		n += len(l)
 	}
-	return text[first : first+n]
+	return text[first : first+n], nil
 }
 
 // clean renders terminal output as plain text. It keeps a one-line model of
@@ -404,59 +425,248 @@ func output(raw []byte, cmd string) string {
 // ("--More--" then backspaces and spaces, "---- More ----" then ESC[42D and
 // spaces). Other escape sequences and control characters are dropped and
 // trailing blanks are trimmed from every line. Bytes that are not UTF-8
-// become U+FFFD, one for each byte.
-func clean[T ~string | ~[]byte](raw T) string {
-	var out strings.Builder
-	out.Grow(len(raw))
-	var line []rune
-	col := 0
-	put := func(r rune) {
-		for len(line) < col {
-			line = append(line, ' ')
-		}
-		if col < len(line) {
-			line[col] = r
-		} else {
-			line = append(line, r)
-		}
-		col++
-	}
-	flush := func() {
-		end := len(line)
-		for end > 0 && (line[end-1] == ' ' || line[end-1] == '\t') {
-			end--
-		}
-		for _, r := range line[:end] {
-			out.WriteRune(r)
-		}
-	}
+// become U+FFFD, one for each byte. It fails with errCleanTooMuch when the
+// text would come to more than maxOutput bytes, and then holds no more than
+// that and one line's lineSlack.
+func clean[T ~string | ~[]byte](raw T) (string, error) {
+	sc := screen{out: make([]byte, 0, min(len(raw), maxOutput)), ascii: true, limit: maxOutput}
 	for i := 0; i < len(raw); {
 		r, size := decodeRune(raw, i)
 		switch {
 		case r == '\n':
-			flush()
-			out.WriteByte('\n')
-			line = line[:0]
-			col = 0
+			if err := sc.newline(); err != nil {
+				return "", err
+			}
 		case r == '\r':
-			col = 0
+			sc.col = 0
 		case r == '\b':
-			if col > 0 {
-				col--
+			if sc.col > 0 {
+				sc.col--
 			}
 		case r == 0x1b:
-			i = escape(raw, i, &line, &col)
+			i = escape(raw, i, &sc)
 			continue
 		case r == '\t':
-			put(r)
+			if err := sc.put(r); err != nil {
+				return "", err
+			}
 		case r < 0x20 || r == 0x7f:
 		default:
-			put(r)
+			if err := sc.put(r); err != nil {
+				return "", err
+			}
 		}
 		i += size
 	}
-	flush()
-	return out.String()
+	if err := sc.flush(); err != nil {
+		return "", err
+	}
+	return unsafe.String(unsafe.SliceData(sc.out), len(sc.out)), nil
+}
+
+// lineSlack is how far past its limit clean lets the line the cursor is on
+// reach before that line is done and its trailing blanks are trimmed: a
+// cursor move to maxColumn and one character there. Spaces written past the
+// end of a line are not kept, since they come out the same as the padding
+// a later character gets or are trimmed, so only cursor moves and tabs put
+// blanks at the end of a line. A line that reaches further than this past
+// the limit is refused, even when trailing tabs or text cut back later
+// would have brought it within the limit once done.
+const lineSlack = maxColumn + utf8.UTFMax
+
+// screen is clean's model of the terminal: the text of the lines done and
+// the line the cursor is on. That line is kept at the end of out, as UTF-8,
+// while it is only written to at its end or is all ASCII, so that output
+// such as a long line or a table is written once and never copied. A line
+// with other characters in it that the cursor goes back into is moved to
+// wide, a rune a column, and written to out when it is done.
+type screen struct {
+	out    []byte
+	start  int  // where the cursor's line starts in out
+	cols   int  // columns on the cursor's line while it is in out
+	ascii  bool // the cursor's line in out is all ASCII, a byte a column
+	wide   []rune
+	isWide bool // the cursor's line is in wide
+	col    int
+	limit  int // most bytes the lines done may take
+}
+
+// lineLen is the number of columns on the cursor's line.
+func (sc *screen) lineLen() int {
+	if sc.isWide {
+		return len(sc.wide)
+	}
+	return sc.cols
+}
+
+// reserve makes room in out for n more bytes, so that appending them does
+// not move out, or fails when out would hold more than limit and lineSlack
+// bytes. out grows no further than that.
+func (sc *screen) reserve(n int) error {
+	need := len(sc.out) + n
+	if need > sc.limit+lineSlack {
+		return errCleanTooMuch
+	}
+	if need > cap(sc.out) {
+		b := make([]byte, len(sc.out), min(max(2*cap(sc.out), need), sc.limit+lineSlack))
+		copy(b, sc.out)
+		sc.out = b
+	}
+	return nil
+}
+
+// toWide moves the cursor's line from out to wide.
+func (sc *screen) toWide() {
+	line := sc.out[sc.start:]
+	if cap(sc.wide) < sc.cols {
+		sc.wide = make([]rune, 0, sc.cols)
+	}
+	sc.wide = sc.wide[:0]
+	for len(line) > 0 {
+		r, size := utf8.DecodeRune(line)
+		sc.wide = append(sc.wide, r)
+		line = line[size:]
+	}
+	sc.out = sc.out[:sc.start]
+	sc.isWide = true
+}
+
+// put writes r at the cursor and moves the cursor right, padding the line
+// with spaces up to the cursor first. A space past the end of the line only
+// moves the cursor.
+func (sc *screen) put(r rune) error {
+	if r == ' ' && sc.col >= sc.lineLen() {
+		sc.col++
+		return nil
+	}
+	if !sc.isWide && sc.col < sc.cols && !(sc.ascii && r < utf8.RuneSelf) {
+		sc.toWide()
+	}
+	if sc.isWide {
+		// Every rune takes at least a byte of out once the line is done.
+		if sc.col >= len(sc.wide) && sc.start+sc.col+1 > sc.limit+lineSlack {
+			return errCleanTooMuch
+		}
+		for len(sc.wide) < sc.col {
+			sc.wide = append(sc.wide, ' ')
+		}
+		if sc.col < len(sc.wide) {
+			sc.wide[sc.col] = r
+		} else {
+			sc.wide = append(sc.wide, r)
+		}
+		sc.col++
+		return nil
+	}
+	if sc.col < sc.cols {
+		sc.out[sc.start+sc.col] = byte(r)
+		sc.col++
+		return nil
+	}
+	if err := sc.reserve(sc.col - sc.cols + utf8.RuneLen(r)); err != nil {
+		return err
+	}
+	for ; sc.cols < sc.col; sc.cols++ {
+		sc.out = append(sc.out, ' ')
+	}
+	sc.out = utf8.AppendRune(sc.out, r)
+	if r >= utf8.RuneSelf {
+		sc.ascii = false
+	}
+	sc.cols++
+	sc.col++
+	return nil
+}
+
+// flush finishes the cursor's line: it trims the blanks at its end and
+// leaves it in out, or fails when the lines done come to more than limit
+// bytes.
+func (sc *screen) flush() error {
+	if !sc.isWide {
+		end := len(sc.out)
+		for end > sc.start && (sc.out[end-1] == ' ' || sc.out[end-1] == '\t') {
+			end--
+		}
+		sc.out = sc.out[:end]
+		if end > sc.limit {
+			return errCleanTooMuch
+		}
+		return nil
+	}
+	end := len(sc.wide)
+	for end > 0 && (sc.wide[end-1] == ' ' || sc.wide[end-1] == '\t') {
+		end--
+	}
+	n := 0
+	for _, r := range sc.wide[:end] {
+		n += utf8.RuneLen(r)
+	}
+	if len(sc.out)+n > sc.limit {
+		return errCleanTooMuch
+	}
+	if err := sc.reserve(n); err != nil {
+		return err
+	}
+	for _, r := range sc.wide[:end] {
+		sc.out = utf8.AppendRune(sc.out, r)
+	}
+	sc.wide = sc.wide[:0]
+	sc.isWide = false
+	return nil
+}
+
+// newline finishes the cursor's line and starts the next one.
+func (sc *screen) newline() error {
+	if err := sc.flush(); err != nil {
+		return err
+	}
+	if len(sc.out)+1 > sc.limit {
+		return errCleanTooMuch
+	}
+	if err := sc.reserve(1); err != nil {
+		return err
+	}
+	sc.out = append(sc.out, '\n')
+	sc.start = len(sc.out)
+	sc.cols = 0
+	sc.ascii = true
+	sc.col = 0
+	return nil
+}
+
+// erase blanks the columns of the cursor's line from from up to to, as far
+// as the line goes.
+func (sc *screen) erase(from, to int) {
+	to = min(to, sc.lineLen())
+	if from >= to {
+		return
+	}
+	if !sc.isWide && !sc.ascii {
+		sc.toWide()
+	}
+	for k := from; k < to; k++ {
+		if sc.isWide {
+			sc.wide[k] = ' '
+		} else {
+			sc.out[sc.start+k] = ' '
+		}
+	}
+}
+
+// truncate drops the columns of the cursor's line from the cursor on.
+func (sc *screen) truncate() {
+	if sc.col >= sc.lineLen() {
+		return
+	}
+	if !sc.isWide && !sc.ascii {
+		sc.toWide()
+	}
+	if sc.isWide {
+		sc.wide = sc.wide[:sc.col]
+	} else {
+		sc.out = sc.out[:sc.start+sc.col]
+		sc.cols = sc.col
+	}
 }
 
 // decodeRune decodes the rune at s[i] and reports its length in bytes, 1
@@ -489,7 +699,7 @@ const maxColumn = 4096
 // and returns the index just after it. Only cursor moves along the line
 // (a cursor position sets the column and keeps the line) and line erases
 // matter; everything else is skipped.
-func escape[T ~string | ~[]byte](s T, i int, line *[]rune, col *int) int {
+func escape[T ~string | ~[]byte](s T, i int, sc *screen) int {
 	if i+1 >= len(s) {
 		return len(s)
 	}
@@ -509,28 +719,22 @@ func escape[T ~string | ~[]byte](s T, i int, line *[]rune, col *int) int {
 		n, set := param(params, 0)
 		switch s[j] {
 		case 'D':
-			*col = max(*col-max(n, 1), 0)
+			sc.col = max(sc.col-max(n, 1), 0)
 		case 'C':
-			*col = max(*col, min(*col+max(n, 1), maxColumn))
+			sc.col = max(sc.col, min(sc.col+max(n, 1), maxColumn))
 		case 'G':
-			*col = min(max(n-1, 0), maxColumn)
+			sc.col = min(max(n-1, 0), maxColumn)
 		case 'H', 'f':
 			c, _ := param(params, 1)
-			*col = min(max(c-1, 0), maxColumn)
+			sc.col = min(max(c-1, 0), maxColumn)
 		case 'K':
 			switch {
 			case !set || n == 0:
-				if *col < len(*line) {
-					*line = (*line)[:*col]
-				}
+				sc.truncate()
 			case n == 1:
-				for k := 0; k < *col && k < len(*line); k++ {
-					(*line)[k] = ' '
-				}
+				sc.erase(0, sc.col)
 			case n == 2:
-				for k := range *line {
-					(*line)[k] = ' '
-				}
+				sc.erase(0, sc.lineLen())
 			}
 		}
 		return runeEnd(s, j)

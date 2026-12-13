@@ -3,6 +3,7 @@ package netdev
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -315,14 +316,14 @@ func TestOutputAllocation(t *testing.T) {
 	runtime.ReadMemStats(&ms)
 	before, mallocs := ms.TotalAlloc, ms.Mallocs
 	start := time.Now()
-	out := output(raw, "show ipv6 neighbors")
+	out, err := output(raw, "show ipv6 neighbors")
 	took := time.Since(start)
 	runtime.ReadMemStats(&ms)
 	alloc, n := ms.TotalAlloc-before, ms.Mallocs-mallocs
 	t.Logf("output of %d bytes from %d: %d bytes (%.2f times) in %d allocations, %s",
 		len(out), len(raw), alloc, float64(alloc)/float64(len(out)), n, took.Round(time.Millisecond))
-	if out != reply {
-		t.Fatalf("output differs from what the device sent")
+	if err != nil || out != reply {
+		t.Fatalf("output differs from what the device sent: %v", err)
 	}
 	if alloc > 3*uint64(len(out)) {
 		t.Errorf("output allocated %d bytes for %d bytes of output, want at most 3 times", alloc, len(out))
@@ -341,14 +342,14 @@ func TestCleanBoundsCursorMoves(t *testing.T) {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		before := ms.TotalAlloc
-		out := clean(in)
+		out, err := clean(in)
 		runtime.ReadMemStats(&ms)
 		alloc := ms.TotalAlloc - before
 		if len(out) > maxColumn+1 || alloc > 1<<20 {
 			t.Errorf("clean(%q) gave %d bytes after allocating %d KiB, want at most %d bytes",
 				in, len(out), alloc>>10, maxColumn+1)
 		}
-		if !strings.HasSuffix(out, "x") {
+		if err != nil || !strings.HasSuffix(out, "x") {
 			t.Errorf("clean(%q) lost the text after the move", in)
 		}
 	}
@@ -359,8 +360,8 @@ func TestCleanBoundsCursorMoves(t *testing.T) {
 		"abcdef\x1b[2Gz": "azcdef",
 		"abc\x1b[9999Dz": "zbc",
 	} {
-		if got := clean(in); got != want {
-			t.Errorf("clean(%q) = %q, want %q", in, got, want)
+		if got, err := clean(in); err != nil || got != want {
+			t.Errorf("clean(%q) = %q, %v, want %q", in, got, err, want)
 		}
 	}
 }
@@ -369,7 +370,11 @@ func TestCleanBoundsCursorMoves(t *testing.T) {
 // last line break of all of raw.
 func fullTailLine(raw []byte) string {
 	nl := bytes.LastIndexByte(raw, '\n')
-	return strings.TrimSpace(clean(string(raw[nl+1:])))
+	line, err := clean(string(raw[nl+1:]))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(line)
 }
 
 // Only the end of the output is cleaned to find the prompt. Where the window
@@ -532,5 +537,159 @@ func TestPagerScanSplitReads(t *testing.T) {
 	scan = pagerScan{}
 	if !scan.next(long) || scan.answered != len(long) {
 		t.Errorf("pager at the end of a long line: answered at %d, want %d", scan.answered, len(long))
+	}
+}
+
+// cursorFlood is n lines that each move the cursor to clean's right edge
+// before one character: 11 bytes a line that clean would pad out to over
+// 4 KiB.
+func cursorFlood(n int) string {
+	return strings.Repeat("\x1b[4096Cx\n", n)
+}
+
+// allocated reports the bytes allocated while fn runs.
+func allocated(fn func()) uint64 {
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	before := ms.TotalAlloc
+	fn()
+	runtime.ReadMemStats(&ms)
+	return ms.TotalAlloc - before
+}
+
+// Output that cursor moves would blow up past maxOutput fails the command
+// instead, without allocating much more than maxOutput on the way.
+func TestRunCursorFlood(t *testing.T) {
+	reply := cursorFlood(10000)
+	d := &fakeDevice{prompt: "sw1#", replies: map[string]string{"show ip arp": reply}}
+	s, err := NewSession(connect(t, d), floodTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out string
+	start := time.Now()
+	alloc := allocated(func() { out, err = s.Run("show ip arp") })
+	t.Logf("%d bytes sent, %d bytes returned, %d MiB allocated in %s: %v",
+		len(reply), len(out), alloc>>20, time.Since(start).Round(time.Millisecond), err)
+	if !errors.Is(err, errCleanTooMuch) {
+		t.Errorf("Run returned %d bytes and error %v, want %v", len(out), err, errCleanTooMuch)
+	}
+	if alloc > 4*maxOutput {
+		t.Errorf("Run allocated %d MiB, want at most %d", alloc>>20, 4*maxOutput>>20)
+	}
+}
+
+// The same for the text before the first prompt.
+func TestNewSessionCursorFlood(t *testing.T) {
+	d := &fakeDevice{banner: cursorFlood(10000), prompt: "sw1#"}
+	rw := connect(t, d)
+	var err error
+	start := time.Now()
+	alloc := allocated(func() { _, err = NewSession(rw, floodTimeout) })
+	t.Logf("%d MiB allocated in %s: %v", alloc>>20, time.Since(start).Round(time.Millisecond), err)
+	if !errors.Is(err, errCleanTooMuch) {
+		t.Errorf("NewSession error = %v, want %v", err, errCleanTooMuch)
+	}
+	if alloc > 4*maxOutput {
+		t.Errorf("NewSession allocated %d MiB, want at most %d", alloc>>20, 4*maxOutput>>20)
+	}
+}
+
+// clean takes output of exactly maxOutput bytes and fails at one byte more,
+// whether the last line is ASCII or not.
+func TestCleanBound(t *testing.T) {
+	// A line of 4096 columns and its line break, from 9 bytes.
+	const line, lineOut = "\x1b[4095Cx\n", 4097
+	full := strings.Repeat(line, maxOutput/lineOut)
+	rest := maxOutput % lineOut
+	for name, last := range map[string]string{
+		"ascii": strings.Repeat("y", rest),
+		"wide":  strings.Repeat("€", rest/3) + strings.Repeat("y", rest%3),
+	} {
+		out, err := clean(full + last)
+		if err != nil || len(out) != maxOutput || !strings.HasSuffix(out, "x\n"+last) {
+			t.Errorf("%s: clean gave %d bytes, %v, want %d bytes ending in the last line", name, len(out), err, maxOutput)
+		}
+		if out, err := clean(full + last + "y"); !errors.Is(err, errCleanTooMuch) || out != "" {
+			t.Errorf("%s: one byte over: clean gave %d bytes, %v, want %v", name, len(out), err, errCleanTooMuch)
+		}
+	}
+}
+
+// A line with no line break in it, all of maxOutput, allocates little more
+// than itself: the line is kept in the output as it is written, and an
+// ASCII line is overwritten there too.
+func TestCleanOneLongLine(t *testing.T) {
+	euros := strings.Repeat("€", maxOutput/3-3)
+	for name, c := range map[string]struct{ in, want string }{
+		"ascii": {
+			strings.Repeat("x", maxOutput-1) + "\r\x1b[2Cy",
+			"xxy" + strings.Repeat("x", maxOutput-4),
+		},
+		"not ascii": {
+			"\x1b[1C" + euros + "\xff  z \t ",
+			" " + euros + "\ufffd  z",
+		},
+	} {
+		var out string
+		var err error
+		alloc := allocated(func() { out, err = clean(c.in) })
+		t.Logf("%s: one line of %d bytes: %d bytes allocated (%.2f times)",
+			name, len(c.in), alloc, float64(alloc)/float64(len(out)))
+		if err != nil || out != c.want {
+			t.Errorf("%s: clean gave %d bytes, %v, want %d bytes", name, len(out), err, len(c.want))
+			continue
+		}
+		if alloc > 3*uint64(len(out)) {
+			t.Errorf("%s: clean allocated %d bytes for %d bytes of output, want at most 3 times", name, alloc, len(out))
+		}
+	}
+}
+
+// Output that fits in maxOutput once the blanks at the ends of its lines
+// are trimmed is not refused for what those blanks would have taken, even
+// when cursor moves put them out past maxOutput.
+func TestCleanBoundTrailingBlanks(t *testing.T) {
+	line := strings.Repeat("x", 9999)
+	n := maxOutput / (len(line) + 1)
+	head := strings.Repeat(line+"\n", n)
+	head += strings.Repeat("y", maxOutput-8-len(head))
+	for _, tail := range []string{
+		"\n\x1b[300C \n",
+		"\nab\x1b[300C\t\n",
+		"\n€\x1b[300C \n",
+		"\nab\x1b[4096C\t\t\x1b[1D\x1b[K",
+		"\n€" + strings.Repeat(" ", 3*maxColumn) + "\n",
+		"\nabc\x1b[4096Cz\x1b[1D\x1b[K\r\x1b[1C\x1b[K",
+	} {
+		name := fmt.Sprintf("%.40q", tail)
+		want, err := clean(tail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = head + want
+		if len(want) > maxOutput {
+			t.Fatalf("tail %s: want %d bytes, over maxOutput", name, len(want))
+		}
+		got, err := clean(head + tail)
+		if err != nil || got != want {
+			t.Errorf("tail %s: clean gave %d bytes, %v, want %d bytes", name, len(got), err, len(want))
+		}
+	}
+}
+
+// A command whose output fits in maxOutput once a last line of blanks is
+// trimmed comes back whole.
+func TestRunNearBoundTrailingBlanks(t *testing.T) {
+	want := strings.Repeat(strings.Repeat("x", 9999)+"\n", 1677) + strings.Repeat("y", 5000)
+	d := &fakeDevice{prompt: "sw1#", replies: map[string]string{"show ip arp": want + "\n\x1b[4096C "}}
+	s, err := NewSession(connect(t, d), floodTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.Run("show ip arp")
+	if err != nil || out != want {
+		t.Errorf("Run gave %d bytes, %v, want %d bytes", len(out), err, len(want))
 	}
 }

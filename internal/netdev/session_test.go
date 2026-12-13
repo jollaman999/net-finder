@@ -490,9 +490,20 @@ func TestClean(t *testing.T) {
 		"\x1b[24;1Hsw#":               "sw#",
 		"keep\x1b[2Kgone":             "    gone",
 		"bell\x07 and nul\x00":        "bell and nul",
+		// Lines with characters other than ASCII, and ASCII lines that
+		// get one part way through.
+		"€abc\rX":                   "Xabc",
+		"abc\r€":                    "€bc",
+		"ab\x1b[1D€d":               "a€d",
+		"x\x1b[3C€  \t\na  \x1b[1D": "x   €\na",
+		"€€€\x1b[2D\x1b[K":          "€",
+		"€€€\x1b[2D\x1b[1K":         " €€",
+		"€€€\x1b[2D\x1b[2Kz":        " z",
+		"a\xffb\n\xc3":              "a\ufffdb\n\ufffd",
+		"€\nabc\x1b[1D\x1b[1K":      "€\n  c",
 	} {
-		if got := clean(in); got != want {
-			t.Errorf("clean(%q) = %q, want %q", in, got, want)
+		if got, err := clean(in); err != nil || got != want {
+			t.Errorf("clean(%q) = %q, %v, want %q", in, got, err, want)
 		}
 	}
 }
