@@ -4805,21 +4805,26 @@ async function testSSHTarget(id) {
 // the host key of the target in the form changed, the form's host key box,
 // so the rest of an open form and its messages are left as they are. An
 // answer older than what the list shows already is dropped (sshReadFresh).
+// A read that fails keeps the list and says so above it, and the answers of
+// reads sent before it are dropped: they would take the message away.
 async function refreshSSHTargets() {
   const seq = ++sshReadSent;
   try {
     const r = await api('/api/ssh-targets');
-    if (r.ok) {
-      const d = await r.json();
-      if (!sshReadFresh(seq)) return;
-      if (Array.isArray(d)) {
-        sshShown = seq;
-        sshTargets = d;
-        pruneSSHTests();
-        clearSSHError('sshListMsg');
-      }
-    }
-  } catch (e) {}
+    let d = null;
+    try { d = await r.json(); } catch (e) {}
+    if (!sshReadFresh(seq)) return;
+    if (!r.ok) throw new Error((d && d.error) || String(r.status));
+    if (!Array.isArray(d)) throw new Error(String(r.status));
+    sshShown = seq;
+    sshTargets = d;
+    pruneSSHTests();
+    clearSSHError('sshListMsg');
+  } catch (e) {
+    if (!sshReadFresh(seq)) return;
+    sshShown = seq;
+    authMsg('sshListMsg', false, t('ssh_load_fail').replace('{0}', e.message));
+  }
   renderSSHList();
   syncSSHHostKey();
 }
