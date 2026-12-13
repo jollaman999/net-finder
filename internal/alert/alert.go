@@ -704,9 +704,52 @@ func vendorsToHTML(vendors []string) []string {
 	return out
 }
 
+// errIncomplete is the error for a rule without an SMTP server, sender or
+// recipient.
+var errIncomplete = errors.New("SMTP host, sender and recipient required")
+
+// The steps of sending a mail a SendError can fail at.
+const (
+	StageConnect  = "connection failed"
+	StageStartTLS = "STARTTLS failed"
+	StageAuth     = "authentication failed"
+	StageSend     = "sending failed"
+)
+
+// SendError is a mail that could not be sent: the step that failed, and the
+// error with what the connection or the mail server said. Error gives the
+// error as it is; Stage alone says nothing about the server.
+type SendError struct {
+	Stage string
+	Err   error
+}
+
+func (e *SendError) Error() string { return e.Err.Error() }
+
+func (e *SendError) Unwrap() error { return e.Err }
+
+func sendFailed(stage string, err error) error {
+	return &SendError{Stage: stage, Err: err}
+}
+
+// Summary says what failed in err without what the connection or the mail
+// server said, which would tell whether a port is open and what answers
+// there: the step of a SendError, the message of a rule that lacks a
+// server, sender or recipient, and StageSend for any other error.
+func Summary(err error) string {
+	var se *SendError
+	switch {
+	case errors.As(err, &se):
+		return se.Stage
+	case errors.Is(err, errIncomplete):
+		return errIncomplete.Error()
+	}
+	return StageSend
+}
+
 func sendEmailHTML(cfg models.AlertConfig, subject, htmlBody string) error {
 	if cfg.SmtpHost == "" || cfg.SmtpTo == "" || cfg.SmtpFrom == "" {
-		return fmt.Errorf("SMTP host, sender and recipient required")
+		return errIncomplete
 	}
 	addr := fmt.Sprintf("%s:%d", cfg.SmtpHost, smtpPort(cfg))
 
@@ -748,41 +791,44 @@ func sendEmailSSL(cfg models.AlertConfig, addr, from, msg string) error {
 	tlsCfg := &tls.Config{ServerName: cfg.SmtpHost}
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: smtpDialTimeout}, "tcp", addr, tlsCfg)
 	if err != nil {
-		return fmt.Errorf("TLS dial failed: %v", err)
+		return sendFailed(StageConnect, fmt.Errorf("TLS dial failed: %v", err))
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(smtpSessionTimeout))
 
 	client, err := smtp.NewClient(conn, cfg.SmtpHost)
 	if err != nil {
-		return fmt.Errorf("SMTP client failed: %v", err)
+		return sendFailed(StageConnect, fmt.Errorf("SMTP client failed: %v", err))
 	}
 	defer client.Close()
 
 	if cfg.SmtpAuth && cfg.SmtpUser != "" && cfg.SmtpPass != "" {
 		auth := smtp.PlainAuth("", cfg.SmtpUser, cfg.SmtpPass, cfg.SmtpHost)
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP auth failed: %v", err)
+			return sendFailed(StageAuth, fmt.Errorf("SMTP auth failed: %v", err))
 		}
 	}
 
 	if err := client.Mail(from); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	if err := client.Rcpt(cfg.SmtpTo); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	w, err := client.Data()
 	if err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	if _, err := w.Write([]byte(msg)); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	if err := w.Close(); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
-	return client.Quit()
+	if err := client.Quit(); err != nil {
+		return sendFailed(StageSend, err)
+	}
+	return nil
 }
 
 // SendSecurityAlerts sends a security alert email for ARP/DNS spoofing events
@@ -1445,7 +1491,7 @@ func buildDiscoveryHTMLReport(lldp []models.LLDPNeighbor, cdp []models.CDPNeighb
 func sendEmailStartTLS(cfg models.AlertConfig, addr, from, msg string) error {
 	conn, err := net.DialTimeout("tcp", addr, smtpDialTimeout)
 	if err != nil {
-		return fmt.Errorf("dial failed: %v", err)
+		return sendFailed(StageConnect, fmt.Errorf("dial failed: %v", err))
 	}
 	defer conn.Close()
 	// The deadline also covers the TLS connection StartTLS wraps around conn.
@@ -1453,7 +1499,7 @@ func sendEmailStartTLS(cfg models.AlertConfig, addr, from, msg string) error {
 
 	client, err := smtp.NewClient(conn, cfg.SmtpHost)
 	if err != nil {
-		return fmt.Errorf("SMTP client failed: %v", err)
+		return sendFailed(StageConnect, fmt.Errorf("SMTP client failed: %v", err))
 	}
 	defer client.Close()
 
@@ -1463,34 +1509,37 @@ func sendEmailStartTLS(cfg models.AlertConfig, addr, from, msg string) error {
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		tlsCfg := &tls.Config{ServerName: cfg.SmtpHost}
 		if err := client.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("STARTTLS failed: %v", err)
+			return sendFailed(StageStartTLS, fmt.Errorf("STARTTLS failed: %v", err))
 		}
 	} else if cfg.SmtpAuth {
-		return fmt.Errorf("%s does not offer STARTTLS; not sending over plaintext with authentication on", addr)
+		return sendFailed(StageStartTLS, fmt.Errorf("%s does not offer STARTTLS; not sending over plaintext with authentication on", addr))
 	}
 
 	if cfg.SmtpAuth && cfg.SmtpUser != "" && cfg.SmtpPass != "" {
 		auth := smtp.PlainAuth("", cfg.SmtpUser, cfg.SmtpPass, cfg.SmtpHost)
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP auth failed: %v", err)
+			return sendFailed(StageAuth, fmt.Errorf("SMTP auth failed: %v", err))
 		}
 	}
 
 	if err := client.Mail(from); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	if err := client.Rcpt(cfg.SmtpTo); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	w, err := client.Data()
 	if err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	if _, err := w.Write([]byte(msg)); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
 	if err := w.Close(); err != nil {
-		return err
+		return sendFailed(StageSend, err)
 	}
-	return client.Quit()
+	if err := client.Quit(); err != nil {
+		return sendFailed(StageSend, err)
+	}
+	return nil
 }

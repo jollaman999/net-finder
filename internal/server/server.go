@@ -259,6 +259,30 @@ func StartWebServer(cfg Config) error {
 
 	registerAlertRules(mux, alertMgr, writeMu)
 
+	registerAlertTest(mux, alertMgr)
+
+	// Every API call but login needs a session (requireAuth). Cross-origin
+	// protection also turns away state-changing requests a browser sends
+	// from another site, the login form included.
+	server := newHTTPServer(fmt.Sprintf(":%d", port), logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))))
+
+	if !cfg.Running.HTTPS.Enabled {
+		return server.ListenAndServe()
+	}
+	if cfg.TLS == nil || cfg.TLS.Current() == nil {
+		return fmt.Errorf("HTTPS is on but no certificate is loaded")
+	}
+	ln, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	return serveHTTPS(ln, server, port, cfg.TLS)
+}
+
+// registerAlertTest serves /api/alerts/test, which sends test mails for a
+// rule. A failure is logged as it is; the answer has it as it is for an
+// admin and only the failed step (alert.Summary) for anyone else.
+func registerAlertTest(mux *http.ServeMux, alertMgr *alert.AlertManager) {
 	mux.HandleFunc("/api/alerts/test", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -277,28 +301,21 @@ func StartWebServer(cfg Config) error {
 			return
 		}
 		if err := alertMgr.TestAlert(cfg); err != nil {
-			writeJSON(w, map[string]interface{}{"status": "error", "message": err.Error()})
+			s := sessionFrom(r)
+			user := ""
+			if s != nil {
+				user = s.Username
+			}
+			logx.Warnf("Alert test by %q failed: %v", user, err)
+			msg := alert.Summary(err)
+			if s != nil && s.Role == auth.RoleAdmin {
+				msg = err.Error()
+			}
+			writeJSON(w, map[string]interface{}{"status": "error", "message": msg})
 			return
 		}
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
-
-	// Every API call but login needs a session (requireAuth). Cross-origin
-	// protection also turns away state-changing requests a browser sends
-	// from another site, the login form included.
-	server := newHTTPServer(fmt.Sprintf(":%d", port), logMiddleware(hsts(cfg.TLS, http.NewCrossOriginProtection().Handler(limitBody(requireAuth(am, mux))))))
-
-	if !cfg.Running.HTTPS.Enabled {
-		return server.ListenAndServe()
-	}
-	if cfg.TLS == nil || cfg.TLS.Current() == nil {
-		return fmt.Errorf("HTTPS is on but no certificate is loaded")
-	}
-	ln, err := net.Listen("tcp", server.Addr)
-	if err != nil {
-		return err
-	}
-	return serveHTTPS(ln, server, port, cfg.TLS)
 }
 
 // registerAlertRules serves /api/alerts, which lists, adds, changes and
