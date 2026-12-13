@@ -4158,7 +4158,7 @@ let conflictMap = {};
 // Previous render HTML per element for skip-render optimization
 const prevHTML = {};
 function setHTML(el, html) {
-  const key = el.id || el.tagName;
+  const key = el.id || el.closest('table')?.id;
   if (prevHTML[key] === html) return;
   // Defer update if user has active text selection inside this element
   const sel = window.getSelection();
