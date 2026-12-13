@@ -2,7 +2,7 @@ module net-finder
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 // The config folder docker-compose.yaml mounts holds root-only folders
 // (tls, logs) once the container has run; ./... would stop on them.
