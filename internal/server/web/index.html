@@ -4623,9 +4623,10 @@ async function openSSHSettings() {
 }
 
 // sshReadSent numbers the reads of the target list as they are sent, and
-// sshShown is the newest one the list shows. An answer can come after one
-// sent later, or after a host key request that ended after it was sent (and
-// set sshShown to sshReadSent); it holds an older list and is dropped.
+// sshShown is the newest one the list shows, its targets or its failure. An
+// answer or a failure can come after one sent later, or after a host key
+// request that ended after it was sent (and set sshShown to sshReadSent); it
+// is older than what the list shows and is dropped.
 let sshReadSent = 0, sshShown = 0;
 
 function sshReadFresh(seq) {
@@ -4645,6 +4646,8 @@ async function loadSSHTargets() {
     pruneSSHTests();
     clearSSHError('sshListMsg');
   } catch (e) {
+    if (!sshReadFresh(seq)) return;
+    sshShown = seq;
     sshTargets = [];
     authMsg('sshListMsg', false, t('ssh_load_fail').replace('{0}', e.message));
   }
