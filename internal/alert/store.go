@@ -47,6 +47,85 @@ type ruleImport struct {
 
 func (ruleImport) TableName() string { return "alert_rule_imports" }
 
+// hostMailEvery is how often a rule mails the same IP and MAC as a new host.
+// A device that goes quiet and comes back is a new host to the scan each
+// time; it is mailed again only after this long.
+const hostMailEvery = 24 * time.Hour
+
+// hostMail records that rule RuleID mailed IP with MAC as a new host at
+// SentAt. Rows older than hostMailEvery are removed.
+type hostMail struct {
+	RuleID string    `gorm:"primaryKey"`
+	IP     string    `gorm:"primaryKey"`
+	MAC    string    `gorm:"primaryKey"`
+	SentAt time.Time `gorm:"not null;index"`
+}
+
+func (hostMail) TableName() string { return "alert_host_mails" }
+
+// claimHosts returns the hosts of entries rule ruleID has not mailed within
+// hostMailEvery and records them as mailed now, all under hostMu so two
+// sends at once do not both take a host. Rows past hostMailEvery are
+// removed first. On a database error every entry is returned, as mailing a
+// host twice is better than not at all.
+func (am *AlertManager) claimHosts(ruleID string, entries []models.HostEntry) []models.HostEntry {
+	am.hostMu.Lock()
+	defer am.hostMu.Unlock()
+	now := am.now().UTC()
+	var fresh []models.HostEntry
+	err := am.store.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("sent_at <= ?", now.Add(-hostMailEvery)).Delete(&hostMail{}).Error; err != nil {
+			return err
+		}
+		var rows []hostMail
+		if err := tx.Where("rule_id = ?", ruleID).Find(&rows).Error; err != nil {
+			return err
+		}
+		sent := make(map[[2]string]bool, len(rows))
+		for _, r := range rows {
+			sent[[2]string{r.IP, r.MAC}] = true
+		}
+		var claim []hostMail
+		for _, h := range entries {
+			key := [2]string{h.IP, strings.ToLower(h.MAC)}
+			if sent[key] {
+				continue
+			}
+			sent[key] = true
+			fresh = append(fresh, h)
+			claim = append(claim, hostMail{RuleID: ruleID, IP: key[0], MAC: key[1], SentAt: now})
+		}
+		if len(claim) == 0 {
+			return nil
+		}
+		return tx.CreateInBatches(&claim, 500).Error
+	})
+	if err != nil {
+		logx.Errorf("could not check which new hosts alert rule %s mailed in the last %v, so all %d are mailed: %v", ruleID, hostMailEvery, len(entries), err)
+		return entries
+	}
+	return fresh
+}
+
+// unclaimHosts removes the records claimHosts made for entries, after the
+// mail about them could not be sent, so the next time they are new they are
+// mailed again.
+func (am *AlertManager) unclaimHosts(ruleID string, entries []models.HostEntry) {
+	am.hostMu.Lock()
+	defer am.hostMu.Unlock()
+	err := am.store.DB.Transaction(func(tx *gorm.DB) error {
+		for _, h := range entries {
+			if err := tx.Where("rule_id = ? AND ip = ? AND mac = ?", ruleID, h.IP, strings.ToLower(h.MAC)).Delete(&hostMail{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		logx.Errorf("could not forget the new host mail of alert rule %s that was not sent: %v", ruleID, err)
+	}
+}
+
 // sealRow returns the row cfg is stored as.
 func (am *AlertManager) sealRow(cfg models.AlertConfig) (ruleRow, error) {
 	pass := cfg.SmtpPass

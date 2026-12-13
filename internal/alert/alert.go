@@ -27,16 +27,21 @@ type AlertManager struct {
 	// with the encryption key in use. Such a rule needs the password typed
 	// again before it is saved with SMTP authentication.
 	lostPass map[string]bool
+	// hostMu makes checking and recording which hosts a rule mailed one
+	// step (claimHosts).
+	hostMu sync.Mutex
+	// now is the clock the new host mails are spaced by.
+	now func() time.Time
 }
 
 // NewAlertManager loads the alert rules from store. When the table is empty
 // and no import was done before, the rules in the old alerts.dat in dir are
 // copied in once; that file is never changed or removed.
 func NewAlertManager(store *db.Store, dir string) (*AlertManager, error) {
-	if err := store.DB.AutoMigrate(&ruleRow{}, &ruleImport{}); err != nil {
+	if err := store.DB.AutoMigrate(&ruleRow{}, &ruleImport{}, &hostMail{}); err != nil {
 		return nil, fmt.Errorf("failed to prepare the alert rule tables: %w", err)
 	}
-	am := &AlertManager{store: store, lostPass: map[string]bool{}}
+	am := &AlertManager{store: store, lostPass: map[string]bool{}, now: time.Now}
 	if err := am.importLegacy(dir); err != nil {
 		return nil, err
 	}
@@ -856,14 +861,18 @@ func (am *AlertManager) SendHostAlerts(hosts []models.HostEntry) {
 
 	for _, cfg := range configs {
 		for _, subnet := range subnetOrder {
-			entries := bySubnet[subnet]
 			if !matchesSubnetStr(cfg, subnet) || !hasEventForSubnet(cfg, "hosts", subnet) {
+				continue
+			}
+			entries := am.claimHosts(cfg.ID, bySubnet[subnet])
+			if len(entries) == 0 {
 				continue
 			}
 			subject := fmt.Sprintf("[Net Finder] Host Discovery - %s (%d hosts)", subnet, len(entries))
 			body := buildHostHTMLReport(subnet, entries)
 			if err := sendEmailHTML(cfg, subject, body); err != nil {
 				logx.Errorf("host alert send failed [%s] %s: %v", cfg.ID, subnet, err)
+				am.unclaimHosts(cfg.ID, entries)
 			}
 		}
 	}
