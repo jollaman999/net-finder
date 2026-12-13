@@ -271,12 +271,7 @@ func TestRunLargeOutput(t *testing.T) {
 	if testing.Short() {
 		entries = 1000
 	}
-	lines := make([]string, entries)
-	for i := range lines {
-		l := fmt.Sprintf("2001:DB8::%X  0 0200.%04x.%04x  REACH Vl10", i, i>>16, i&0xffff)
-		lines[i] = l + strings.Repeat(" ", 127-len(l)) + "x"
-	}
-	reply := strings.Join(lines, "\n")
+	reply := neighborTable(entries)
 	if sent := len(reply) + entries; !testing.Short() && (sent <= maxOutput*9/10 || sent >= maxOutput) {
 		t.Fatalf("the device would send %d bytes, want just under maxOutput %d", sent, maxOutput)
 	}
@@ -294,6 +289,43 @@ func TestRunLargeOutput(t *testing.T) {
 	}
 	if out != reply {
 		t.Errorf("Run output differs from what the device sent")
+	}
+}
+
+// neighborTable is a neighbor table of entries lines of 128 bytes.
+func neighborTable(entries int) string {
+	lines := make([]string, entries)
+	for i := range lines {
+		l := fmt.Sprintf("2001:DB8::%X  0 0200.%04x.%04x  REACH Vl10", i, i>>16, i&0xffff)
+		lines[i] = l + strings.Repeat(" ", 127-len(l)) + "x"
+	}
+	return strings.Join(lines, "\n")
+}
+
+// output allocates a small multiple of the output it returns, so that a
+// command's output just under maxOutput does not take ten times that.
+func TestOutputAllocation(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector drops sync.Pool items, so regexp allocates for each line")
+	}
+	reply := neighborTable(120000)
+	raw := []byte("show ipv6 neighbors\r\n" + strings.ReplaceAll(reply, "\n", "\r\n") + "\r\nsw1#")
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	before, mallocs := ms.TotalAlloc, ms.Mallocs
+	start := time.Now()
+	out := output(raw, "show ipv6 neighbors")
+	took := time.Since(start)
+	runtime.ReadMemStats(&ms)
+	alloc, n := ms.TotalAlloc-before, ms.Mallocs-mallocs
+	t.Logf("output of %d bytes from %d: %d bytes (%.2f times) in %d allocations, %s",
+		len(out), len(raw), alloc, float64(alloc)/float64(len(out)), n, took.Round(time.Millisecond))
+	if out != reply {
+		t.Fatalf("output differs from what the device sent")
+	}
+	if alloc > 3*uint64(len(out)) {
+		t.Errorf("output allocated %d bytes for %d bytes of output, want at most 3 times", alloc, len(out))
 	}
 }
 

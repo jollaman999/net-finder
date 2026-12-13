@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // defaultTimeout is used when NewSession is given no timeout.
@@ -191,7 +192,7 @@ func (s *Session) waitPrompt() error {
 		case <-settle:
 			s.prompt = tailLine(raw)
 			if nl := bytes.LastIndexByte(raw, '\n'); nl >= 0 {
-				s.banner = strings.TrimSpace(clean(string(raw[:nl])))
+				s.banner = strings.TrimSpace(clean(raw[:nl]))
 			}
 			return nil
 		case <-nudge.C:
@@ -294,7 +295,7 @@ func tailLine(raw []byte) string {
 	if start < 0 {
 		return ""
 	}
-	return strings.TrimSpace(clean(string(raw[start:])))
+	return strings.TrimSpace(clean(raw[start:]))
 }
 
 // lastLine returns where the last line of raw starts, just after its last
@@ -358,28 +359,43 @@ func looksLikePrompt(line string) bool {
 // prompt on chassis clusters and virtual chassis.
 var braceLineRe = regexp.MustCompile(`^\{[^{}]*\}$`)
 
-// output turns the raw bytes of one command into its output lines.
+// output turns the raw bytes of one command into its output lines. When no
+// pager is removed from a line the result is a slice of the cleaned text,
+// so the output is copied once, by clean.
 func output(raw []byte, cmd string) string {
-	lines := strings.Split(clean(string(raw)), "\n")
+	text := clean(raw)
+	lines := strings.Split(text, "\n")
 	lines = lines[:len(lines)-1] // the prompt
+	first := 0                   // where lines[0] starts in text
 	if len(lines) > 0 && strings.Contains(lines[0], strings.TrimSpace(cmd)) {
+		first += len(lines[0]) + 1
 		lines = lines[1:] // the echo
 	}
 	for len(lines) > 0 && braceLineRe.MatchString(strings.TrimSpace(lines[len(lines)-1])) {
 		lines = lines[:len(lines)-1]
 	}
+	paged := false
 	for i, l := range lines {
 		if pagerRe.MatchString(l) {
 			lines[i] = strings.TrimRight(pagerRe.ReplaceAllString(l, ""), " \t")
+			paged = true
 		}
 	}
 	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		first += len(lines[0]) + 1
 		lines = lines[1:]
 	}
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 		lines = lines[:len(lines)-1]
 	}
-	return strings.Join(lines, "\n")
+	if paged || len(lines) == 0 {
+		return strings.Join(lines, "\n")
+	}
+	n := len(lines) - 1
+	for _, l := range lines {
+		n += len(l)
+	}
+	return text[first : first+n]
 }
 
 // clean renders terminal output as plain text. It keeps a one-line model of
@@ -387,9 +403,11 @@ func output(raw []byte, cmd string) string {
 // text the way they do on a terminal; this is how pagers wipe themselves
 // ("--More--" then backspaces and spaces, "---- More ----" then ESC[42D and
 // spaces). Other escape sequences and control characters are dropped and
-// trailing blanks are trimmed from every line.
-func clean(raw string) string {
+// trailing blanks are trimmed from every line. Bytes that are not UTF-8
+// become U+FFFD, one for each byte.
+func clean[T ~string | ~[]byte](raw T) string {
 	var out strings.Builder
+	out.Grow(len(raw))
 	var line []rune
 	col := 0
 	put := func(r rune) {
@@ -403,11 +421,20 @@ func clean(raw string) string {
 		}
 		col++
 	}
-	rs := []rune(raw)
-	for i := 0; i < len(rs); i++ {
-		switch r := rs[i]; {
+	flush := func() {
+		end := len(line)
+		for end > 0 && (line[end-1] == ' ' || line[end-1] == '\t') {
+			end--
+		}
+		for _, r := range line[:end] {
+			out.WriteRune(r)
+		}
+	}
+	for i := 0; i < len(raw); {
+		r, size := decodeRune(raw, i)
+		switch {
 		case r == '\n':
-			out.WriteString(strings.TrimRight(string(line), " \t"))
+			flush()
 			out.WriteByte('\n')
 			line = line[:0]
 			col = 0
@@ -418,16 +445,39 @@ func clean(raw string) string {
 				col--
 			}
 		case r == 0x1b:
-			i = escape(rs, i, &line, &col)
+			i = escape(raw, i, &line, &col)
+			continue
 		case r == '\t':
 			put(r)
 		case r < 0x20 || r == 0x7f:
 		default:
 			put(r)
 		}
+		i += size
 	}
-	out.WriteString(strings.TrimRight(string(line), " \t"))
+	flush()
 	return out.String()
+}
+
+// decodeRune decodes the rune at s[i] and reports its length in bytes, 1
+// for a byte that does not start a UTF-8 sequence.
+func decodeRune[T ~string | ~[]byte](s T, i int) (rune, int) {
+	if s[i] < utf8.RuneSelf {
+		return rune(s[i]), 1
+	}
+	var b [utf8.UTFMax]byte
+	n := copy(b[:], s[i:])
+	return utf8.DecodeRune(b[:n])
+}
+
+// runeEnd is the index just after the rune that starts at s[i], or len(s)
+// when i is past the end.
+func runeEnd[T ~string | ~[]byte](s T, i int) int {
+	if i >= len(s) {
+		return len(s)
+	}
+	_, size := decodeRune(s, i)
+	return i + size
 }
 
 // maxColumn is as far right as an escape sequence can move the cursor in
@@ -435,29 +485,29 @@ func clean(raw string) string {
 // a few bytes such as ESC[2000000000C would pad a line out to that column.
 const maxColumn = 4096
 
-// escape applies the escape sequence starting at rs[i] to the line model
-// and returns the index of its last rune. Only cursor moves along the line
+// escape applies the escape sequence starting at s[i] to the line model
+// and returns the index just after it. Only cursor moves along the line
 // (a cursor position sets the column and keeps the line) and line erases
 // matter; everything else is skipped.
-func escape(rs []rune, i int, line *[]rune, col *int) int {
-	if i+1 >= len(rs) {
-		return i
+func escape[T ~string | ~[]byte](s T, i int, line *[]rune, col *int) int {
+	if i+1 >= len(s) {
+		return len(s)
 	}
-	switch rs[i+1] {
+	switch s[i+1] {
 	case '[':
 		j := i + 2
-		for j < len(rs) && rs[j] >= 0x30 && rs[j] <= 0x3f {
+		for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
 			j++
 		}
-		params := string(rs[i+2 : j])
-		for j < len(rs) && rs[j] >= 0x20 && rs[j] <= 0x2f {
+		params := s[i+2 : j]
+		for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
 			j++
 		}
-		if j >= len(rs) {
-			return len(rs) - 1
+		if j >= len(s) {
+			return len(s)
 		}
 		n, set := param(params, 0)
-		switch rs[j] {
+		switch s[j] {
 		case 'D':
 			*col = max(*col-max(n, 1), 0)
 		case 'C':
@@ -483,36 +533,42 @@ func escape(rs []rune, i int, line *[]rune, col *int) int {
 				}
 			}
 		}
-		return j
+		return runeEnd(s, j)
 	case ']':
-		for j := i + 2; j < len(rs); j++ {
-			if rs[j] == 0x07 {
-				return j
-			}
-			if rs[j] == 0x1b && j+1 < len(rs) && rs[j+1] == '\\' {
+		for j := i + 2; j < len(s); j++ {
+			if s[j] == 0x07 {
 				return j + 1
 			}
+			if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+				return j + 2
+			}
 		}
-		return len(rs) - 1
+		return len(s)
 	case '(', ')', '#', '%':
-		return min(i+2, len(rs)-1)
+		return runeEnd(s, i+2)
 	}
-	return i + 1
+	return runeEnd(s, i+1)
 }
 
 // param reads the i-th number of a CSI parameter string such as "24;1".
 // It reports false when that number is not given.
-func param(p string, i int) (int, bool) {
-	parts := strings.Split(p, ";")
-	if i >= len(parts) {
-		return 0, false
-	}
-	n, set := 0, false
-	for _, r := range parts[i] {
-		if r < '0' || r > '9' {
+func param[T ~string | ~[]byte](p T, i int) (int, bool) {
+	k := 0
+	for ; i > 0; i-- {
+		for k < len(p) && p[k] != ';' {
+			k++
+		}
+		if k == len(p) {
 			return 0, false
 		}
-		n = min(n*10+int(r-'0'), math.MaxInt32)
+		k++
+	}
+	n, set := 0, false
+	for ; k < len(p) && p[k] != ';'; k++ {
+		if p[k] < '0' || p[k] > '9' {
+			return 0, false
+		}
+		n = min(n*10+int(p[k]-'0'), math.MaxInt32)
 		set = true
 	}
 	return n, set
