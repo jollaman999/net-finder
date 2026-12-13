@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Level is how serious a line is.
@@ -126,8 +127,53 @@ func (l *Logger) logf(lv Level, format string, args ...any) {
 	l.write(lv, fmt.Sprintf(format, args...))
 }
 
+// escapeControl writes the control characters in msg (other than tab) as
+// Go escapes, \n, \r, \x1b, \u2028 and so on, so a message holding text
+// from the network or a remote host stays on one line and cannot pass
+// itself off as a line of its own or drive the terminal.
+func escapeControl(msg string) string {
+	clean := true
+	for _, r := range msg {
+		if isControl(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return msg
+	}
+	var b strings.Builder
+	b.Grow(len(msg) + 16)
+	for i := 0; i < len(msg); {
+		r, n := utf8.DecodeRuneInString(msg[i:])
+		raw := msg[i : i+n]
+		i += n
+		if !isControl(r) {
+			b.WriteString(raw)
+			continue
+		}
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x80 {
+				fmt.Fprintf(&b, `\x%02x`, r)
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+		}
+	}
+	return b.String()
+}
+
+func isControl(r rune) bool {
+	return (r < 0x20 && r != '\t') || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029'
+}
+
 func (l *Logger) write(lv Level, msg string) {
-	msg = strings.TrimSuffix(msg, "\n")
+	msg = escapeControl(strings.TrimSuffix(msg, "\n"))
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e := Entry{Time: l.now().Format(TimeLayout), Level: lv.String(), Message: msg}

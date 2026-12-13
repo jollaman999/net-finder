@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -143,5 +144,60 @@ func TestStdlibCaptured(t *testing.T) {
 	Warnf("kept")
 	if buf.String() != "2026/12/06 11:52:16 [WARN] kept\n" {
 		t.Fatalf("at warn %q", buf.String())
+	}
+}
+
+// A message carrying text from the network or a remote host (a host name, a
+// banner, an error) must not be able to start a line of its own on any
+// destination.
+func TestMessageCannotForgeLines(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "net-finder.log")
+	w, err := openFile(FileConfig{Path: p}, newClock().now, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var buf bytes.Buffer
+	l := New(&buf)
+	l.now = fixedClock()
+	l.SetFile(w)
+
+	l.Infof("banner: %s", "a\n2026/01/01 00:00:00 [ERROR] fake")
+	l.Warnf("host %s|", "x\r2026/01/01 00:00:00 [ERROR] fake\r\n")
+	l.Infof("ctl %s|", "\x00\x1b[31m\x7f\u0085\u2028\u2029\tend\xff")
+
+	want := "2026/12/06 11:52:16 [INFO] banner: a\\n2026/01/01 00:00:00 [ERROR] fake\n" +
+		"2026/12/06 11:52:16 [WARN] host x\\r2026/01/01 00:00:00 [ERROR] fake\\r\\n|\n" +
+		"2026/12/06 11:52:16 [INFO] ctl \\x00\\x1b[31m\\x7f\\u0085\\u2028\\u2029\tend\xff|\n"
+	if buf.String() != want {
+		t.Fatalf("stderr\n%q\nwant\n%q", buf.String(), want)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != want {
+		t.Fatalf("file\n%q\nwant\n%q", b, want)
+	}
+	got := l.Lines(10)
+	if len(got) != 3 {
+		t.Fatalf("%d ring entries, want 3", len(got))
+	}
+	for i, e := range got {
+		if e.Line() != strings.SplitAfter(want, "\n")[i] {
+			t.Fatalf("ring %d: %q", i, e.Line())
+		}
+	}
+}
+
+// The standard log package path drops only the one trailing newline it adds.
+func TestStdlibMessageCannotForgeLines(t *testing.T) {
+	var buf bytes.Buffer
+	l := New(&buf)
+	l.now = fixedClock()
+	stdlibWriter{l}.Write([]byte("http: error from a\n2026/01/01 00:00:00 [ERROR] fake\n"))
+	want := "2026/12/06 11:52:16 [INFO] http: error from a\\n2026/01/01 00:00:00 [ERROR] fake\n"
+	if buf.String() != want {
+		t.Fatalf("captured %q, want %q", buf.String(), want)
 	}
 }
