@@ -714,6 +714,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		}
 	}
 	s.ouiPtr.Store(ouiDB)
+	s.fillUnknownVendors(gen)
 	// Seed synthetic-identity MACs with real vendor OUIs so cross-subnet probes
 	// look like genuine devices rather than software-generated addresses.
 	if s.subnetIDs != nil {

@@ -1,0 +1,88 @@
+package scanner
+
+import (
+	"net"
+	"testing"
+
+	"net-finder/internal/models"
+	"net-finder/internal/oui"
+)
+
+// openStackDB holds the prefix the default custom OUI table gives OpenStack.
+func openStackDB() *oui.OUIDatabase {
+	return &oui.OUIDatabase{Vendors: map[string]string{"FA:16:3E": "OpenStack/KVM (Neutron)"}}
+}
+
+func vendorBeforeOUIScanner() *Scanner {
+	_, v4, _ := net.ParseCIDR("192.0.2.0/24")
+	own := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x05}
+	return NewScanner(nil, net.ParseIP("192.0.2.5").To4(), nil, nil, own, []*net.IPNet{v4}, nil, models.IPModeIPv4, nil)
+}
+
+func hostVendor(t *testing.T, s *Scanner, ip string) string {
+	t.Helper()
+	s.state.Mu.RLock()
+	defer s.state.Mu.RUnlock()
+	for _, h := range s.state.Hosts {
+		if h.IP == ip {
+			return h.Vendor
+		}
+	}
+	t.Fatalf("%s is not listed", ip)
+	return ""
+}
+
+// An SSH sighting that comes while the scan is still loading the OUI
+// database lists the host Unknown. Loading it fills the vendor in, so two
+// hosts of one prefix do not show different vendors.
+func TestVendorFilledOnceOUILoads(t *testing.T) {
+	s := vendorBeforeOUIScanner()
+	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
+	if v := hostVendor(t, s, "192.0.2.41"); v != "Unknown" {
+		t.Fatalf("before the database is loaded the vendor is %q, want Unknown", v)
+	}
+
+	s.ouiPtr.Store(openStackDB())
+	s.fillUnknownVendors(s.dataGen)
+	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.42", MAC: "fa:16:3e:78:43:a1"}})
+
+	for _, ip := range []string{"192.0.2.41", "192.0.2.42"} {
+		if v := hostVendor(t, s, ip); v != "OpenStack/KVM (Neutron)" {
+			t.Errorf("%s vendor %q, want OpenStack/KVM (Neutron)", ip, v)
+		}
+	}
+	s.state.Mu.RLock()
+	for _, sg := range s.ssh.seen["t1"] {
+		for mac, x := range sg.macs {
+			if x.vendor != "OpenStack/KVM (Neutron)" {
+				t.Errorf("sighting of %s keeps vendor %q", mac, x.vendor)
+			}
+		}
+	}
+	s.state.Mu.RUnlock()
+}
+
+// A host listed Unknown gets the vendor when a target reports its MAC again
+// and the vendor is known by then, as when the sighting was taken in after
+// the database was loaded but looked up before.
+func TestVendorFilledWhenSeenAgain(t *testing.T) {
+	s := vendorBeforeOUIScanner()
+	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
+	s.ouiPtr.Store(openStackDB())
+	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
+	if v := hostVendor(t, s, "192.0.2.41"); v != "OpenStack/KVM (Neutron)" {
+		t.Errorf("vendor %q after the second sighting, want OpenStack/KVM (Neutron)", v)
+	}
+}
+
+// A scan that replaced the one that loaded the database leaves the lists of
+// the new one alone.
+func TestFillUnknownVendorsOldGeneration(t *testing.T) {
+	s := vendorBeforeOUIScanner()
+	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
+	s.ouiPtr.Store(openStackDB())
+	s.fillUnknownVendors(s.dataGen + 1)
+	if v := hostVendor(t, s, "192.0.2.41"); v != "Unknown" {
+		t.Errorf("vendor %q after a fill of another generation, want Unknown", v)
+	}
+}

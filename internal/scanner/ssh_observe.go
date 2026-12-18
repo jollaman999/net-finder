@@ -506,6 +506,60 @@ func (s *Scanner) sshVendorFound(macs []string, vendor string) {
 	}
 }
 
+// fillUnknownVendors gives what scan generation gen lists with vendor
+// Unknown the vendor the OUI database now knows for its MAC, and starts the
+// online lookup of those only one could tell. It runs once the scan has
+// loaded the database: what came before, such as the hosts an SSH target
+// reported meanwhile, was listed Unknown with no lookup started, and an SSH
+// host is carried into each new scan as it is.
+func (s *Scanner) fillUnknownVendors(gen uint64) {
+	var macs []string
+	s.state.Mu.RLock()
+	if gen != s.dataGen {
+		s.state.Mu.RUnlock()
+		return
+	}
+	for _, h := range s.state.Hosts {
+		if h.MAC != "" && h.Vendor == "Unknown" {
+			macs = append(macs, h.MAC)
+		}
+		for k, m := range h.BondMACs {
+			if k < len(h.BondVendors) && h.BondVendors[k] == "Unknown" {
+				macs = append(macs, m)
+			}
+		}
+	}
+	for _, m := range s.ssh.seen {
+		for _, sg := range m {
+			for mac, x := range sg.macs {
+				if x.vendor == "Unknown" {
+					macs = append(macs, mac)
+				}
+			}
+		}
+	}
+	s.state.Mu.RUnlock()
+	if len(macs) == 0 {
+		return
+	}
+
+	vendors, unknown := s.sshVendors(macs)
+	found := func(macs []string, vendor string) {
+		s.monitorVendorFound(gen, macs, vendor)
+		s.sshVendorFound(macs, vendor)
+	}
+	byVendor := make(map[string][]string)
+	for m, v := range vendors {
+		if v != "" && v != "Unknown" {
+			byVendor[v] = append(byVendor[v], m)
+		}
+	}
+	for v, ms := range byVendor {
+		found(ms, v)
+	}
+	s.lookupVendorsLater(unknown, nil, found)
+}
+
 func (s *Scanner) observeSSHLocked(target string, list []sshObs, vendors map[string]string) sshChanges {
 	st := &s.ssh
 	st.init()
@@ -573,6 +627,12 @@ func (s *Scanner) observeSSHLocked(target string, list []sshObs, vendors map[str
 			st.macs[o.ip] = o.mac
 			if _, isNew := freshAt[o.ip]; !isNew {
 				noteMAC(o.ip, o.mac)
+			}
+		} else if o.mac != "" && h.Vendor == "Unknown" && strings.EqualFold(h.MAC, o.mac) {
+			// Listed before the vendor was known, as when the sighting came
+			// while the scan was still loading the OUI database.
+			if v := vendors[o.mac]; v != "" && v != "Unknown" {
+				h.Vendor = v
 			}
 		}
 		if o.name != "" && h.Hostname == "" && !named[o.ip] && (o.mac == "" || strings.EqualFold(o.mac, h.MAC)) {
