@@ -14,6 +14,7 @@ import (
 	"net-finder/internal/db"
 	"net-finder/internal/logx"
 	"net-finder/internal/models"
+	"net-finder/internal/protocol"
 )
 
 // AlertManager manages alert configurations and dispatches alerts. The rules
@@ -661,6 +662,33 @@ func buildHTMLReport(subnet string, conflicts []models.ConflictEntry) string {
 	return b.String()
 }
 
+// overflowLabel and overflowNote stand for the address and the known MACs
+// of an overflow alert, which counts the alerts past the limit of the list.
+const (
+	overflowLabel = "Alerts past the limit"
+	overflowNote  = "Further new alerts of this type are counted on this row (Packets), not listed one by one."
+)
+
+// spoofIPCell returns the Target IP cell of an ARP or NDP spoofing alert,
+// with the subnet of an overflow alert, if it has one.
+func spoofIPCell(ip, subnet string) string {
+	if ip != protocol.OverflowIP {
+		return htmlEsc(ip)
+	}
+	if subnet == "" {
+		return overflowLabel
+	}
+	return overflowLabel + "<br>" + htmlEsc(subnet)
+}
+
+// knownMACsCell returns the Known MAC cell of an ARP or NDP spoofing alert.
+func knownMACsCell(ip string, macs []string) string {
+	if ip == protocol.OverflowIP {
+		return `<span style="font-family:inherit;white-space:normal">` + overflowNote + `</span>`
+	}
+	return strings.Join(mapSlice(macs, htmlEsc), "<br>")
+}
+
 func alertTypeLabel(t string) string {
 	switch t {
 	case "mac_mismatch":
@@ -1102,9 +1130,9 @@ func buildNDPSecurityHTMLReport(alerts []models.NDPSpoofAlert) string {
 		b.WriteString(`<tr style="border-bottom:1px solid #eee">`)
 		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;color:%s;white-space:nowrap">%s</td>`, sevColor, htmlEsc(strings.ToUpper(a.Severity))))
 		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(alertTypeLabel(a.AlertType))))
-		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;white-space:nowrap">%s</td>`, htmlEsc(a.IP)))
+		b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;white-space:nowrap">%s</td>`, spoofIPCell(a.IP, "")))
 		b.WriteString(`<td style="padding:14px 16px;font-family:'Courier New',monospace;font-size:13px;white-space:nowrap">`)
-		b.WriteString(strings.Join(mapSlice(a.OldMACs, htmlEsc), "<br>"))
+		b.WriteString(knownMACsCell(a.IP, a.OldMACs))
 		b.WriteString(`</td>`)
 		b.WriteString(`<td style="padding:14px 16px">`)
 		b.WriteString(strings.Join(mapSlice(a.OldVendors, htmlEsc), "<br>"))
@@ -1216,9 +1244,9 @@ func buildSecurityHTMLReport(arpAlerts []models.ARPSpoofAlert, dnsAlerts []model
 			b.WriteString(`<tr style="border-bottom:1px solid #eee">`)
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;color:%s;white-space:nowrap">%s</td>`, sevColor, htmlEsc(strings.ToUpper(a.Severity))))
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(alertTypeLabel(a.AlertType))))
-			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;white-space:nowrap">%s</td>`, htmlEsc(a.IP)))
+			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;white-space:nowrap">%s</td>`, spoofIPCell(a.IP, a.Subnet)))
 			b.WriteString(`<td style="padding:14px 16px;font-family:'Courier New',monospace;font-size:13px;white-space:nowrap">`)
-			b.WriteString(strings.Join(mapSlice(a.OldMACs, htmlEsc), "<br>"))
+			b.WriteString(knownMACsCell(a.IP, a.OldMACs))
 			b.WriteString(`</td>`)
 			b.WriteString(`<td style="padding:14px 16px">`)
 			b.WriteString(strings.Join(mapSlice(a.OldVendors, htmlEsc), "<br>"))

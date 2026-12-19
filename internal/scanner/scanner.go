@@ -3963,7 +3963,7 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 		}
 
 		baseline := s.hostBaseline(4)
-		alerts, observed, err := monitorARPFn(s.iface.Name, baseline, gatewayIP, 5*time.Second, bg)
+		alerts, observed, err := monitorARPFn(s.iface.Name, baseline, gatewayIP, s.subnetOf, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "ARP monitor", err) {
 				return
@@ -3987,22 +3987,42 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 				s.state.Mu.Unlock()
 				return
 			}
-			for _, a := range alerts {
-				// The type is part of the key: a MAC flap (critical) after a
-				// spoof (warning) by the same MAC is an alert of its own.
-				key := a.AlertType + ":" + a.IP + ":" + a.NewMAC
-				merged := false
-				for i := range s.state.ARPAlerts {
-					e := s.state.ARPAlerts[i]
-					eKey := e.AlertType + ":" + e.IP + ":" + e.NewMAC
-					if eKey == key {
-						s.state.ARPAlerts[i].Count += a.Count
-						s.state.ARPAlerts[i].Timestamp = a.Timestamp
-						merged = true
-						break
-					}
+			index := make(map[string]int, len(s.state.ARPAlerts))
+			listed := make(map[string]int)
+			for i, e := range s.state.ARPAlerts {
+				index[arpAlertKey(e)] = i
+				if e.IP != protocol.OverflowIP {
+					listed[e.AlertType+":"+e.Severity]++
 				}
-				if !merged {
+			}
+			added := make(map[string]int)
+			for _, a := range alerts {
+				key := arpAlertKey(a)
+				i, merged := index[key]
+				kind := a.AlertType + ":" + a.Severity
+				if !merged && a.IP != protocol.OverflowIP && (added[kind] >= protocol.MaxWindowAlerts || listed[kind] >= spoofAlertBound(a.Severity)) {
+					a = protocol.ARPOverflowAlert(a, s.findSubnet(net.ParseIP(a.IP)))
+					key = arpAlertKey(a)
+					i, merged = index[key]
+				}
+				if merged {
+					e := &s.state.ARPAlerts[i]
+					e.Count += a.Count
+					e.Timestamp = a.Timestamp
+					if e.IP == protocol.OverflowIP && mailDue(s.emailedARPKeys, key, time.Now()) {
+						newARPAlerts = append(newARPAlerts, *e)
+					}
+					continue
+				}
+				index[key] = len(s.state.ARPAlerts)
+				if a.IP == protocol.OverflowIP {
+					s.state.ARPAlerts = append(s.state.ARPAlerts, a)
+					if mailDue(s.emailedARPKeys, key, time.Now()) {
+						newARPAlerts = append(newARPAlerts, a)
+					}
+				} else {
+					added[kind]++
+					listed[kind]++
 					a.Subnet = s.findSubnet(net.ParseIP(a.IP))
 					for _, m := range a.OldMACs {
 						a.OldVendors = append(a.OldVendors, vendors[m])
@@ -4233,30 +4253,45 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 				s.state.Mu.Unlock()
 				return
 			}
-			for _, a := range alerts {
-				// The type is part of the key: a MAC flap (critical) after a
-				// spoof (warning) by the same MAC is an alert of its own.
-				key := a.AlertType + ":" + a.IP + ":" + a.NewMAC
-				merged := false
-				for i := range s.state.NDPAlerts {
-					e := s.state.NDPAlerts[i]
-					eKey := e.AlertType + ":" + e.IP + ":" + e.NewMAC
-					if eKey == key {
-						s.state.NDPAlerts[i].Count += a.Count
-						s.state.NDPAlerts[i].Timestamp = a.Timestamp
-						merged = true
-						break
-					}
+			index := make(map[string]int, len(s.state.NDPAlerts))
+			listed := make(map[string]int)
+			for i, e := range s.state.NDPAlerts {
+				index[ndpAlertKey(e)] = i
+				if e.IP != protocol.OverflowIP {
+					listed[e.AlertType+":"+e.Severity]++
 				}
-				if !merged {
+			}
+			added := make(map[string]int)
+			for _, a := range alerts {
+				key := ndpAlertKey(a)
+				i, merged := index[key]
+				kind := a.AlertType + ":" + a.Severity
+				if !merged && a.IP != protocol.OverflowIP && (added[kind] >= protocol.MaxWindowAlerts || listed[kind] >= spoofAlertBound(a.Severity)) {
+					a = protocol.NDPOverflowAlert(a)
+					key = ndpAlertKey(a)
+					i, merged = index[key]
+				}
+				if merged {
+					e := &s.state.NDPAlerts[i]
+					e.Count += a.Count
+					e.Timestamp = a.Timestamp
+					if e.IP == protocol.OverflowIP && mailDue(s.emailedNDPKeys, key, time.Now()) {
+						newNDPAlerts = append(newNDPAlerts, *e)
+					}
+					continue
+				}
+				index[key] = len(s.state.NDPAlerts)
+				if a.IP != protocol.OverflowIP {
+					added[kind]++
+					listed[kind]++
 					for _, m := range a.OldMACs {
 						a.OldVendors = append(a.OldVendors, vendors[m])
 					}
 					a.NewVendor = vendors[a.NewMAC]
-					s.state.NDPAlerts = append(s.state.NDPAlerts, a)
-					if mailDue(s.emailedNDPKeys, key, time.Now()) {
-						newNDPAlerts = append(newNDPAlerts, a)
-					}
+				}
+				s.state.NDPAlerts = append(s.state.NDPAlerts, a)
+				if mailDue(s.emailedNDPKeys, key, time.Now()) {
+					newNDPAlerts = append(newNDPAlerts, a)
 				}
 			}
 			m := s.queueSSHMailLocked(sshChanges{ndp: newNDPAlerts})
@@ -4264,6 +4299,50 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 			s.lookupMonitorVendors(gen, unknown, m)
 		}
 	}
+}
+
+// arpAlertKey is the key the ARP watch merges alerts by. The type is part of
+// it: a MAC flap (critical) after a spoof (warning) by the same MAC is an
+// alert of its own. An overflow alert is one for each type, severity and
+// subnet.
+func arpAlertKey(a models.ARPSpoofAlert) string {
+	if a.IP == protocol.OverflowIP {
+		return a.AlertType + ":" + a.IP + ":" + a.Severity + ":" + a.Subnet
+	}
+	return a.AlertType + ":" + a.IP + ":" + a.NewMAC
+}
+
+// ndpAlertKey is arpAlertKey for NDP alerts, which have no subnet.
+func ndpAlertKey(a models.NDPSpoofAlert) string {
+	if a.IP == protocol.OverflowIP {
+		return a.AlertType + ":" + a.IP + ":" + a.Severity
+	}
+	return a.AlertType + ":" + a.IP + ":" + a.NewMAC
+}
+
+// maxSpoofAlerts and maxCriticalSpoofAlerts bound the alerts of each type
+// and severity the ARP and NDP alert lists hold. Past the bound, and past
+// protocol.MaxWindowAlerts new alerts of a type and severity in one watch
+// window, the alerts already listed are still counted and new ones are
+// counted in an overflow alert (protocol.OverflowIP as the IP). Each type
+// and severity has a bound of its own, so a flood of MAC mismatches does not
+// keep a spoof of the gateway from being listed.
+const (
+	maxSpoofAlerts         = 1024
+	maxCriticalSpoofAlerts = 256
+)
+
+// spoofAlertBound returns the bound of the alerts of a type with severity.
+func spoofAlertBound(severity string) int {
+	if severity == "critical" {
+		return maxCriticalSpoofAlerts
+	}
+	return maxSpoofAlerts
+}
+
+// subnetOf returns the subnet of ip, or "" when it is in none.
+func (s *Scanner) subnetOf(ip string) string {
+	return s.findSubnet(net.ParseIP(ip))
 }
 
 // maxProtoEntries bounds each of the HSRP, VRRP, LLDP and CDP lists. Their

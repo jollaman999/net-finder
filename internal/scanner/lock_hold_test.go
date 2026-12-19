@@ -56,7 +56,7 @@ func fakeARPWatch(t *testing.T, windows ...arpWindow) {
 	var mu sync.Mutex
 	n := 0
 	old := monitorARPFn
-	monitorARPFn = func(_ string, _ map[string][]string, _ string, _ time.Duration, stop <-chan struct{}) ([]models.ARPSpoofAlert, map[string]string, error) {
+	monitorARPFn = func(_ string, _ map[string][]string, _ string, _ func(string) string, _ time.Duration, stop <-chan struct{}) ([]models.ARPSpoofAlert, map[string]string, error) {
 		mu.Lock()
 		i := n
 		n++

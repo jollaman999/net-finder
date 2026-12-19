@@ -15,6 +15,127 @@ import (
 	"github.com/google/gopacket/layers"
 )
 
+// MaxWindowAlerts bounds the alerts of each type and severity one window of
+// MonitorARP or MonitorNDP lists. Their keys come from the frames, so a host
+// sending frames whose Ethernet source differs from the sender address, with
+// a new sender address each time, made one alert per frame. Past the bound,
+// the alerts already listed are still counted and the frames of new ones are
+// counted in one overflow alert of their type and severity (and, for ARP,
+// subnet), with OverflowIP as the IP. A type and severity has a bound of its
+// own, so a flood of one kind does not push out the critical alerts of
+// another, such as a spoof of the gateway.
+const MaxWindowAlerts = 256
+
+// MaxWindowObserved bounds the addresses one window of MonitorARP or
+// MonitorNDP returns as observed. Past it, the addresses already there are
+// still updated and new ones are dropped.
+const MaxWindowObserved = 4096
+
+// OverflowIP is the IP of an overflow alert, the alert that counts the
+// alerts of its kind past a bound.
+const OverflowIP = "*"
+
+// OverflowMessage is the message of an overflow alert.
+const OverflowMessage = "Alerts past the limit of the list: the packets of further new alerts of this type are counted here, not listed one by one"
+
+// ARPOverflowAlert returns the overflow alert that counts a, and the alerts
+// of its type and severity in subnet after it.
+func ARPOverflowAlert(a models.ARPSpoofAlert, subnet string) models.ARPSpoofAlert {
+	return models.ARPSpoofAlert{IP: OverflowIP, AlertType: a.AlertType, Severity: a.Severity, Message: OverflowMessage, Count: a.Count, FirstSeen: a.FirstSeen, Timestamp: a.Timestamp, Subnet: subnet}
+}
+
+// NDPOverflowAlert is ARPOverflowAlert for NDP alerts, which have no subnet.
+func NDPOverflowAlert(a models.NDPSpoofAlert) models.NDPSpoofAlert {
+	return models.NDPSpoofAlert{IP: OverflowIP, AlertType: a.AlertType, Severity: a.Severity, Message: OverflowMessage, Count: a.Count, FirstSeen: a.FirstSeen, Timestamp: a.Timestamp}
+}
+
+// observe records ip at mac in observed, unless observed is full and ip is
+// not in it yet.
+func observe(observed map[string]string, ip, mac string) {
+	if _, ok := observed[ip]; ok || len(observed) < MaxWindowObserved {
+		observed[ip] = mac
+	}
+}
+
+// arpAlertList holds the alerts of one MonitorARP window by key.
+type arpAlertList struct {
+	index  map[string]int
+	alerts []models.ARPSpoofAlert
+	listed map[string]int // type and severity -> alerts listed
+	// subnetOf returns the subnet of an address, for the overflow alerts.
+	subnetOf func(ip string) string
+}
+
+func newARPAlertList(subnetOf func(ip string) string) *arpAlertList {
+	return &arpAlertList{index: make(map[string]int), listed: make(map[string]int), subnetOf: subnetOf}
+}
+
+// add counts a frame for the alert under key. A new alert is made by mk and
+// listed, or past MaxWindowAlerts of its type and severity counted in their
+// overflow alert for its subnet.
+func (l *arpAlertList) add(key, now string, mk func() models.ARPSpoofAlert) {
+	if i, ok := l.index[key]; ok {
+		l.alerts[i].Count++
+		l.alerts[i].Timestamp = now
+		return
+	}
+	a := mk()
+	kind := a.AlertType + ":" + a.Severity
+	if l.listed[kind] >= MaxWindowAlerts {
+		subnet := ""
+		if l.subnetOf != nil {
+			subnet = l.subnetOf(a.IP)
+		}
+		key = "overflow:" + kind + ":" + subnet
+		if i, ok := l.index[key]; ok {
+			l.alerts[i].Count += a.Count
+			l.alerts[i].Timestamp = now
+			return
+		}
+		a = ARPOverflowAlert(a, subnet)
+	} else {
+		l.listed[kind]++
+	}
+	l.index[key] = len(l.alerts)
+	l.alerts = append(l.alerts, a)
+}
+
+// ndpAlertList is arpAlertList for MonitorNDP.
+type ndpAlertList struct {
+	index  map[string]int
+	alerts []models.NDPSpoofAlert
+	listed map[string]int
+}
+
+func newNDPAlertList() *ndpAlertList {
+	return &ndpAlertList{index: make(map[string]int), listed: make(map[string]int)}
+}
+
+// add is arpAlertList.add for NDP alerts, with one overflow alert for each
+// type and severity.
+func (l *ndpAlertList) add(key, now string, mk func() models.NDPSpoofAlert) {
+	if i, ok := l.index[key]; ok {
+		l.alerts[i].Count++
+		l.alerts[i].Timestamp = now
+		return
+	}
+	a := mk()
+	kind := a.AlertType + ":" + a.Severity
+	if l.listed[kind] >= MaxWindowAlerts {
+		key = "overflow:" + kind
+		if i, ok := l.index[key]; ok {
+			l.alerts[i].Count += a.Count
+			l.alerts[i].Timestamp = now
+			return
+		}
+		a = NDPOverflowAlert(a)
+	} else {
+		l.listed[kind]++
+	}
+	l.index[key] = len(l.alerts)
+	l.alerts = append(l.alerts, a)
+}
+
 // macEvent records a MAC change for flapping detection
 type macEvent struct {
 	mac  string
@@ -22,9 +143,11 @@ type macEvent struct {
 }
 
 // MonitorARP watches ARP traffic for spoofing indicators. It also returns
-// `observed`, an IP->MAC map of every ARP sender seen during the window, so the
-// caller can passively learn newly-appeared hosts and subnets.
-func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string, duration time.Duration, stopCh <-chan struct{}) ([]models.ARPSpoofAlert, map[string]string, error) {
+// `observed`, an IP->MAC map of the ARP senders seen during the window (at
+// most MaxWindowObserved), so the caller can passively learn newly-appeared
+// hosts and subnets. subnetOf, if not nil, gives the subnet of an address
+// for the overflow alerts.
+func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string, subnetOf func(ip string) string, duration time.Duration, stopCh <-chan struct{}) ([]models.ARPSpoofAlert, map[string]string, error) {
 	sock, err := netutil.NewRawSocket(ifaceName)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open ARP monitor socket: %v", err)
@@ -36,8 +159,7 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 	}
 
 	// key -> alert index + packet count
-	alertIndex := make(map[string]int)
-	var alerts []models.ARPSpoofAlert
+	alerts := newARPAlertList(subnetOf)
 	observed := make(map[string]string) // IP -> sender MAC (last seen)
 	var mu sync.Mutex
 
@@ -51,7 +173,7 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 	for time.Now().Before(deadline) {
 		select {
 		case <-stopCh:
-			return alerts, observed, nil
+			return alerts.alerts, observed, nil
 		default:
 		}
 
@@ -95,19 +217,15 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 		nowStr := now.Format("2006-01-02 15:04:05")
 
 		// Record the sender as an observed host (IP claims to be at this MAC).
-		observed[ipStr] = macStr
+		observe(observed, ipStr, macStr)
 
 		mu.Lock()
 
 		// 1) MAC mismatch detection: Ethernet src MAC != ARP sender MAC
 		if ethMAC != macStr {
 			key := "mismatch:" + ipStr + ":" + ethMAC + ":" + macStr
-			if idx, exists := alertIndex[key]; exists {
-				alerts[idx].Count++
-				alerts[idx].Timestamp = nowStr
-			} else {
-				alertIndex[key] = len(alerts)
-				alerts = append(alerts, models.ARPSpoofAlert{
+			alerts.add(key, nowStr, func() models.ARPSpoofAlert {
+				return models.ARPSpoofAlert{
 					IP:        ipStr,
 					OldMAC:    ethMAC,
 					NewMAC:    macStr,
@@ -117,8 +235,8 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 					Count:     1,
 					FirstSeen: nowStr,
 					Timestamp: nowStr,
-				})
-			}
+				}
+			})
 		}
 
 		// 2) Baseline MAC change detection (existing "spoof" logic)
@@ -132,18 +250,14 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 			}
 			if !found {
 				key := "spoof:" + ipStr + ":" + macStr
-				if idx, exists := alertIndex[key]; exists {
-					alerts[idx].Count++
-					alerts[idx].Timestamp = nowStr
-				} else {
+				alerts.add(key, nowStr, func() models.ARPSpoofAlert {
 					severity := "warning"
 					if ipStr == gatewayIP {
 						severity = "critical"
 					}
-					alertIndex[key] = len(alerts)
 					macsCopy := make([]string, len(knownMACs))
 					copy(macsCopy, knownMACs)
-					alerts = append(alerts, models.ARPSpoofAlert{
+					return models.ARPSpoofAlert{
 						IP:        ipStr,
 						OldMACs:   macsCopy,
 						NewMAC:    macStr,
@@ -152,8 +266,8 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 						Count:     1,
 						FirstSeen: nowStr,
 						Timestamp: nowStr,
-					})
-				}
+					}
+				})
 			}
 
 			// 3) MAC flapping detection (only for baseline IPs)
@@ -171,19 +285,20 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 				if len(macHistory[ipStr]) >= 3 && !flapAlerted[ipStr] {
 					flapAlerted[ipStr] = true
 					key := "flap:" + ipStr
-					alertIndex[key] = len(alerts)
-					flapMACs := make([]string, len(knownMACs))
-					copy(flapMACs, knownMACs)
-					alerts = append(alerts, models.ARPSpoofAlert{
-						IP:        ipStr,
-						OldMACs:   flapMACs,
-						NewMAC:    macStr,
-						AlertType: "mac_flap",
-						Severity:  "critical",
-						Message:   fmt.Sprintf("MAC changed %d times in 30s for %s", len(macHistory[ipStr]), ipStr),
-						Count:     len(macHistory[ipStr]),
-						FirstSeen: nowStr,
-						Timestamp: nowStr,
+					alerts.add(key, nowStr, func() models.ARPSpoofAlert {
+						flapMACs := make([]string, len(knownMACs))
+						copy(flapMACs, knownMACs)
+						return models.ARPSpoofAlert{
+							IP:        ipStr,
+							OldMACs:   flapMACs,
+							NewMAC:    macStr,
+							AlertType: "mac_flap",
+							Severity:  "critical",
+							Message:   fmt.Sprintf("MAC changed %d times in 30s for %s", len(macHistory[ipStr]), ipStr),
+							Count:     len(macHistory[ipStr]),
+							FirstSeen: nowStr,
+							Timestamp: nowStr,
+						}
 					})
 				}
 			}
@@ -193,12 +308,13 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 		mu.Unlock()
 	}
 
-	return alerts, observed, nil
+	return alerts.alerts, observed, nil
 }
 
 // MonitorNDP monitors NDP traffic for IPv6 spoofing indicators. It also returns
-// `observed`, an IP->MAC map of every advertised address seen during the window,
-// so the caller can passively learn newly-appeared IPv6 hosts and subnets.
+// `observed`, an IP->MAC map of the advertised addresses seen during the window
+// (at most MaxWindowObserved), so the caller can passively learn
+// newly-appeared IPv6 hosts and subnets.
 func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 string, duration time.Duration, stopCh <-chan struct{}) ([]models.NDPSpoofAlert, map[string]string, error) {
 	sock, err := netutil.NewRawSocket(ifaceName)
 	if err != nil {
@@ -210,8 +326,7 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 		return nil, nil, fmt.Errorf("failed to set NDP monitor BPF filter: %v", err)
 	}
 
-	alertIndex := make(map[string]int)
-	var alerts []models.NDPSpoofAlert
+	alerts := newNDPAlertList()
 	observed := make(map[string]string) // IP -> advertised MAC (last seen)
 	var mu sync.Mutex
 
@@ -225,7 +340,7 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 	for time.Now().Before(deadline) {
 		select {
 		case <-stopCh:
-			return alerts, observed, nil
+			return alerts.alerts, observed, nil
 		default:
 		}
 
@@ -262,7 +377,7 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 		ethMAC := eth.SrcMAC.String()
 
 		// Record the advertised address as an observed host.
-		observed[ipStr] = ethMAC
+		observe(observed, ipStr, ethMAC)
 		now := time.Now()
 		nowStr := now.Format("2006-01-02 15:04:05")
 
@@ -280,12 +395,8 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 		// 1) MAC mismatch detection: Ethernet src MAC != NA option MAC
 		if optionMAC != "" && ethMAC != optionMAC {
 			key := "mismatch:" + ipStr + ":" + ethMAC + ":" + optionMAC
-			if idx, exists := alertIndex[key]; exists {
-				alerts[idx].Count++
-				alerts[idx].Timestamp = nowStr
-			} else {
-				alertIndex[key] = len(alerts)
-				alerts = append(alerts, models.NDPSpoofAlert{
+			alerts.add(key, nowStr, func() models.NDPSpoofAlert {
+				return models.NDPSpoofAlert{
 					IP:        ipStr,
 					OldMAC:    ethMAC,
 					NewMAC:    optionMAC,
@@ -295,8 +406,8 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 					Count:     1,
 					FirstSeen: nowStr,
 					Timestamp: nowStr,
-				})
-			}
+				}
+			})
 		}
 
 		// Use Ethernet MAC as the advertised MAC for baseline/flapping checks
@@ -313,18 +424,14 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 			}
 			if !found {
 				key := "spoof:" + ipStr + ":" + macStr
-				if idx, exists := alertIndex[key]; exists {
-					alerts[idx].Count++
-					alerts[idx].Timestamp = nowStr
-				} else {
+				alerts.add(key, nowStr, func() models.NDPSpoofAlert {
 					severity := "warning"
 					if ipStr == gatewayIPv6 {
 						severity = "critical"
 					}
-					alertIndex[key] = len(alerts)
 					ndpMACsCopy := make([]string, len(knownMACs))
 					copy(ndpMACsCopy, knownMACs)
-					alerts = append(alerts, models.NDPSpoofAlert{
+					return models.NDPSpoofAlert{
 						IP:        ipStr,
 						OldMACs:   ndpMACsCopy,
 						NewMAC:    macStr,
@@ -333,8 +440,8 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 						Count:     1,
 						FirstSeen: nowStr,
 						Timestamp: nowStr,
-					})
-				}
+					}
+				})
 			}
 
 			// 3) MAC flapping detection (only for baseline IPs)
@@ -351,19 +458,20 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 				if len(macHistory[ipStr]) >= 3 && !flapAlerted[ipStr] {
 					flapAlerted[ipStr] = true
 					key := "flap:" + ipStr
-					ndpFlapMACs := make([]string, len(knownMACs))
-					copy(ndpFlapMACs, knownMACs)
-					alertIndex[key] = len(alerts)
-					alerts = append(alerts, models.NDPSpoofAlert{
-						IP:        ipStr,
-						OldMACs:   ndpFlapMACs,
-						NewMAC:    macStr,
-						AlertType: "mac_flap",
-						Severity:  "critical",
-						Message:   fmt.Sprintf("MAC changed %d times in 30s for %s", len(macHistory[ipStr]), ipStr),
-						Count:     len(macHistory[ipStr]),
-						FirstSeen: nowStr,
-						Timestamp: nowStr,
+					alerts.add(key, nowStr, func() models.NDPSpoofAlert {
+						ndpFlapMACs := make([]string, len(knownMACs))
+						copy(ndpFlapMACs, knownMACs)
+						return models.NDPSpoofAlert{
+							IP:        ipStr,
+							OldMACs:   ndpFlapMACs,
+							NewMAC:    macStr,
+							AlertType: "mac_flap",
+							Severity:  "critical",
+							Message:   fmt.Sprintf("MAC changed %d times in 30s for %s", len(macHistory[ipStr]), ipStr),
+							Count:     len(macHistory[ipStr]),
+							FirstSeen: nowStr,
+							Timestamp: nowStr,
+						}
 					})
 				}
 			}
@@ -373,7 +481,7 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 		mu.Unlock()
 	}
 
-	return alerts, observed, nil
+	return alerts.alerts, observed, nil
 }
 
 // CheckDNSSpoofing queries multiple DNS servers and compares results

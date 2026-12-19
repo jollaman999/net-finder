@@ -755,6 +755,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
 .mac-cell { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .mv-pair { display: flex; gap: 8px; line-height: 20px; }
 .mv-pair .mv-mac { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+.overflow-note { font-size: 12px; color: var(--text-muted); }
 .alert-badge {
   display: inline-block;
   padding: 1px 8px;
@@ -2022,6 +2023,8 @@ const i18n = {
     alert_mac_change: 'MAC Change',
     alert_mac_mismatch: 'MAC Mismatch',
     alert_mac_flap: 'MAC Flap',
+    alert_overflow: 'Alerts past the limit',
+    alert_overflow_note: 'Further new alerts of this type are counted on this row (Packets), not listed one by one.',
     h_lldp: 'LLDP Neighbors',
     h_cdp: 'CDP Neighbors',
     h_arp_alerts: 'ARP Spoofing Alerts',
@@ -2570,6 +2573,8 @@ const i18n = {
     alert_mac_change: 'MAC 변경',
     alert_mac_mismatch: 'MAC 불일치',
     alert_mac_flap: 'MAC 플래핑',
+    alert_overflow: '상한을 넘은 경보',
+    alert_overflow_note: '목록 상한을 넘어 새로 온 이 종류의 경보는 하나씩 싣지 않고 이 줄의 패킷 수에 모아 셉니다.',
     h_lldp: 'LLDP 이웃',
     h_cdp: 'CDP 이웃',
     h_arp_alerts: 'ARP 스푸핑 알림',
@@ -3118,6 +3123,8 @@ const i18n = {
     alert_mac_change: 'MAC変更',
     alert_mac_mismatch: 'MAC不一致',
     alert_mac_flap: 'MACフラッピング',
+    alert_overflow: '上限を超えた警告',
+    alert_overflow_note: 'リストの上限を超えて新たに来たこの種類の警告は、1件ずつ載せずにこの行のパケット数にまとめて数えます。',
     h_lldp: 'LLDPネイバー',
     h_cdp: 'CDPネイバー',
     h_arp_alerts: 'ARPスプーフィング警告',
@@ -3666,6 +3673,8 @@ const i18n = {
     alert_mac_change: 'MAC变更',
     alert_mac_mismatch: 'MAC不匹配',
     alert_mac_flap: 'MAC抖动',
+    alert_overflow: '超出上限的警报',
+    alert_overflow_note: '超出列表上限后新到的此类警报不逐条列出，而是合并计入本行的数据包数。',
     h_lldp: 'LLDP邻居',
     h_cdp: 'CDP邻居',
     h_arp_alerts: 'ARP欺骗告警',
@@ -7118,12 +7127,23 @@ function alertTypeLabel(type_) {
     default: return t('alert_mac_change');
   }
 }
+// OVERFLOW_IP is the address of an overflow alert, which counts the alerts
+// of its type past the limit of the list (protocol.OverflowIP).
+const OVERFLOW_IP = '*';
+// spoofIPCell and spoofKnownCell return the address and known MAC cells of
+// an ARP or NDP alert; an overflow alert shows what it is instead.
+function spoofIPCell(a) {
+  if (a.ip !== OVERFLOW_IP) return esc(a.ip);
+  return esc(t('alert_overflow')) + (a.subnet ? `<br><span class="overflow-note">${esc(a.subnet)}</span>` : '');
+}
+function spoofKnownCell(a) {
+  if (a.ip === OVERFLOW_IP) return `<span class="overflow-note">${esc(t('alert_overflow_note'))}</span>`;
+  return mvPairs(a.oldMACs||[], a.oldVendors||[]);
+}
 function renderARPAlertRow(a) {
   const sevClass = a.severity==='critical'?'danger':'warning';
   const typeClass = (a.alertType==='mac_mismatch'||a.alertType==='mac_flap')?'danger':'warning';
-  const macs = a.oldMACs||[];
-  const vendors = a.oldVendors||[];
-  return `<tr class="severity-${a.severity}"><td><span class="alert-badge badge-${sevClass}">${a.severity.toUpperCase()}</span></td><td><span class="alert-badge badge-${typeClass}">${esc(alertTypeLabel(a.alertType))}</span></td><td>${esc(a.ip)}</td><td colspan="2">${mvPairs(macs, vendors)}</td><td colspan="2"><div class="mv-pair"><span class="mv-mac">${esc(a.newMAC)}</span><span>${esc(a.newVendor||'')}</span></div></td><td><strong>${a.count||1}</strong></td><td class="datetime-cell">${esc(a.firstSeen||a.timestamp)}</td><td class="datetime-cell">${esc(a.timestamp)}</td></tr>`;
+  return `<tr class="severity-${a.severity}"><td><span class="alert-badge badge-${sevClass}">${a.severity.toUpperCase()}</span></td><td><span class="alert-badge badge-${typeClass}">${esc(alertTypeLabel(a.alertType))}</span></td><td>${spoofIPCell(a)}</td><td colspan="2">${spoofKnownCell(a)}</td><td colspan="2"><div class="mv-pair"><span class="mv-mac">${esc(a.newMAC)}</span><span>${esc(a.newVendor||'')}</span></div></td><td><strong>${a.count||1}</strong></td><td class="datetime-cell">${esc(a.firstSeen||a.timestamp)}</td><td class="datetime-cell">${esc(a.timestamp)}</td></tr>`;
 }
 function renderDNSAlertRow(a) {
   const sevClass = a.severity==='critical'?'danger':'warning';
@@ -7135,9 +7155,7 @@ function renderDHCPv6Row(s) {
 function renderNDPAlertRow(a) {
   const sevClass = a.severity==='critical'?'danger':'warning';
   const typeClass = (a.alertType==='mac_mismatch'||a.alertType==='mac_flap')?'danger':'warning';
-  const macs = a.oldMACs||[];
-  const vendors = a.oldVendors||[];
-  return `<tr class="severity-${a.severity}"><td><span class="alert-badge badge-${sevClass}">${a.severity.toUpperCase()}</span></td><td><span class="alert-badge badge-${typeClass}">${esc(alertTypeLabel(a.alertType))}</span></td><td>${esc(a.ip)}</td><td colspan="2">${mvPairs(macs, vendors)}</td><td colspan="2"><div class="mv-pair"><span class="mv-mac">${esc(a.newMAC)}</span><span>${esc(a.newVendor||'')}</span></div></td><td><strong>${a.count||1}</strong></td><td class="datetime-cell">${esc(a.firstSeen||a.timestamp)}</td><td class="datetime-cell">${esc(a.timestamp)}</td></tr>`;
+  return `<tr class="severity-${a.severity}"><td><span class="alert-badge badge-${sevClass}">${a.severity.toUpperCase()}</span></td><td><span class="alert-badge badge-${typeClass}">${esc(alertTypeLabel(a.alertType))}</span></td><td>${spoofIPCell(a)}</td><td colspan="2">${spoofKnownCell(a)}</td><td colspan="2"><div class="mv-pair"><span class="mv-mac">${esc(a.newMAC)}</span><span>${esc(a.newVendor||'')}</span></div></td><td><strong>${a.count||1}</strong></td><td class="datetime-cell">${esc(a.firstSeen||a.timestamp)}</td><td class="datetime-cell">${esc(a.timestamp)}</td></tr>`;
 }
 
 // -- Display mode filter --
@@ -7805,7 +7823,9 @@ function cdpAddrs(e) {
 }
 
 const spoofHead = ['Severity', 'Type', 'Target IP', 'Known MACs', 'Known Vendors', 'Attacker MAC', 'Attacker Vendor', 'Packets', 'First Seen', 'Last Seen'];
-const spoofRow = a => [a.severity, a.alertType, a.ip, joinList(a.oldMACs), joinList(a.oldVendors, ' / '), a.newMAC, a.newVendor, a.count || 1, a.firstSeen || a.timestamp, a.timestamp];
+const spoofRow = a => a.ip === OVERFLOW_IP
+  ? [a.severity, a.alertType, `${t('alert_overflow')}${a.subnet ? ' ' + a.subnet : ''}`, t('alert_overflow_note'), '', '', '', a.count || 1, a.firstSeen || a.timestamp, a.timestamp]
+  : [a.severity, a.alertType, a.ip, joinList(a.oldMACs), joinList(a.oldVendors, ' / '), a.newMAC, a.newVendor, a.count || 1, a.firstSeen || a.timestamp, a.timestamp];
 
 // csvLists is one entry per list the CSV export offers. Lists with a url are
 // fetched when exported, whatever the dashboard is showing; rows() reads the
