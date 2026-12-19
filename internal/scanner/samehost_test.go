@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"net-finder/internal/alert"
 	"net-finder/internal/db"
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
 	"net-finder/internal/protocol"
@@ -486,4 +488,86 @@ func TestSameHostCheckedBySSHTarget(t *testing.T) {
 
 	// An answer no check waits for is dropped.
 	s.SameHostResult("t2", "203.0.113.99", protocol.SameHostSame, "late")
+}
+
+// A check that gives the same verdict for the same MACs as the last one is
+// logged at debug, so the recheck every sameHostRetry does not repeat the
+// same info line. The first verdict, a changed verdict and a changed MAC set
+// are logged at info.
+func TestSameHostLogsVerdictChangesAtInfo(t *testing.T) {
+	var buf lockedBuf
+	logx.SetOutput(&buf)
+	defer logx.SetOutput(os.Stderr)
+	lv := logx.GetLevel()
+	logx.SetLevel(logx.LevelDebug)
+	defer logx.SetLevel(lv)
+
+	s, _ := sshScanner(t, nil, nil)
+	const ip = "192.0.2.60"
+	fake := &fakeSameHost{verdicts: map[string]string{ip: protocol.SameHostUnknown}, calls: make(map[string]int)}
+	s.sameHost.check = fake.check
+	s.addConflicts(0, []models.ConflictEntry{{IP: ip, MACs: []string{"02:00:00:00:60:01", "06:00:00:00:60:02"}, Subnet: "192.0.2.0/24"}})
+	bg := make(chan struct{})
+	defer close(bg)
+
+	setVerdict := func(v string) {
+		fake.mu.Lock()
+		fake.verdicts[ip] = v
+		fake.mu.Unlock()
+	}
+	setMACs := func(macs ...string) {
+		s.state.Mu.Lock()
+		defer s.state.Mu.Unlock()
+		k := slices.IndexFunc(s.state.Conflicts, func(c models.ConflictEntry) bool { return c.IP == ip })
+		if k < 0 {
+			t.Fatalf("no conflict for %s", ip)
+		}
+		s.state.Conflicts[k].MACs = macs
+	}
+	levels := func() []string {
+		buf.mu.Lock()
+		defer buf.mu.Unlock()
+		var out []string
+		for _, l := range strings.Split(buf.b.String(), "\n") {
+			if !strings.Contains(l, "same-host check of "+ip+" ") {
+				continue
+			}
+			switch {
+			case strings.Contains(l, "[INFO]"):
+				out = append(out, "info")
+			case strings.Contains(l, "[DEBUG]"):
+				out = append(out, "debug")
+			default:
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+
+	steps := []struct {
+		what    string
+		verdict string
+		macs    []string
+	}{
+		{"first check", protocol.SameHostUnknown, nil},
+		{"same verdict again", protocol.SameHostUnknown, nil},
+		{"verdict changed", protocol.SameHostSame, nil},
+		{"changed verdict again", protocol.SameHostSame, nil},
+		{"MAC set changed", protocol.SameHostSame, []string{"02:00:00:00:60:01", "06:00:00:00:60:03"}},
+		{"changed MAC set again", protocol.SameHostSame, nil},
+	}
+	want := []string{"info", "debug", "info", "debug", "info", "debug"}
+	for i, st := range steps {
+		setVerdict(st.verdict)
+		if st.macs != nil {
+			setMACs(st.macs...)
+		}
+		s.sameHostRun(0, ip, bg)
+		if got := levels(); !slices.Equal(got, want[:i+1]) {
+			t.Fatalf("after %s: log levels %v, want %v", st.what, got, want[:i+1])
+		}
+	}
+	if n := fake.count(ip); n != len(steps) {
+		t.Fatalf("%d checks, want %d", n, len(steps))
+	}
 }

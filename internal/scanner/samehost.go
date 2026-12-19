@@ -302,11 +302,16 @@ func (s *Scanner) sameHostRun(gen uint64, ip string, bg <-chan struct{}) {
 		unqueue()
 		return
 	}
-	logx.Infof("same-host check of %s (%s): %s, %s", ip, strings.Join(macs, " "), verdict, note)
 	key := macSetKey(macs)
 	sh.mu.Lock()
+	prev, seen := sh.found[ip]
 	sh.found[ip] = sameHostFound{key: key, verdict: verdict, note: note, at: time.Now()}
 	sh.mu.Unlock()
+	logf := logx.Infof
+	if seen && prev.key == key && prev.verdict == verdict {
+		logf = logx.Debugf
+	}
+	logf("same-host check of %s (%s): %s, %s", ip, strings.Join(macs, " "), verdict, note)
 	unqueue()
 
 	s.state.Mu.Lock()
