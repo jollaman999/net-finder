@@ -62,3 +62,95 @@ func TestOUIPrefixesFilter(t *testing.T) {
 		}
 	}
 }
+
+func ipList(ss ...string) []net.IP {
+	out := make([]net.IP, len(ss))
+	for i, s := range ss {
+		out[i] = net.ParseIP(s).To4()
+	}
+	return out
+}
+
+func ipStrings(ips []net.IP) []string {
+	out := make([]string, len(ips))
+	for i, ip := range ips {
+		out[i] = ip.String()
+	}
+	return out
+}
+
+// The retry sweep is sent only when at least one target of the subnet, other
+// than our own synthetic source, answered the first sweep. Answers from other
+// subnets and our own synthetic self-records do not count.
+func TestHarvestRetryTargets(t *testing.T) {
+	targets := ipList("192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5", "192.0.2.6")
+	srcIP := net.ParseIP("192.0.2.6").To4()
+	synth := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01}
+	otherSynth := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02}
+	peer := net.HardwareAddr{0x00, 0x1a, 0x2b, 0, 0, 0x03}
+
+	noise := func(r *ARPResult) {
+		r.Add(net.ParseIP("198.51.100.2"), peer)       // another subnet's host
+		r.Add(net.ParseIP("198.51.100.6"), otherSynth) // another subnet's self-record
+	}
+
+	cases := []struct {
+		name string
+		fill func(r *ARPResult)
+		want []string
+	}{
+		{"empty result", func(r *ARPResult) {}, nil},
+		{"only other subnets answered", noise, nil},
+		{"only our own self-record", func(r *ARPResult) {
+			noise(r)
+			r.Add(srcIP, synth)
+		}, nil},
+		{"one target answered", func(r *ARPResult) {
+			noise(r)
+			r.Add(srcIP, synth)
+			r.Add(net.ParseIP("192.0.2.3"), peer)
+		}, []string{"192.0.2.1", "192.0.2.2", "192.0.2.4", "192.0.2.5"}},
+		{"every target answered", func(r *ARPResult) {
+			for _, ip := range targets {
+				r.Add(ip, peer)
+			}
+		}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := NewARPResult()
+			c.fill(r)
+			got := ipStrings(harvestRetryTargets(r, targets, srcIP))
+			if len(got) != len(c.want) {
+				t.Fatalf("retry targets = %v, want %v", got, c.want)
+			}
+			for i := range got {
+				if got[i] != c.want[i] {
+					t.Fatalf("retry targets = %v, want %v", got, c.want)
+				}
+			}
+		})
+	}
+}
+
+// The reader goroutine keeps adding entries while the decision is taken, so
+// the decision must hold result.Mu (checked under -race).
+func TestHarvestRetryTargetsConcurrent(t *testing.T) {
+	targets := ipList("192.0.2.1", "192.0.2.2")
+	r := NewARPResult()
+	r.Add(net.ParseIP("192.0.2.1"), net.HardwareAddr{0x00, 0x1a, 0x2b, 0, 0, 0x01})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			r.Add(net.IPv4(198, 51, 100, byte(i)), net.HardwareAddr{0x00, 0x1a, 0x2b, 0, 1, byte(i)})
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		got := ipStrings(harvestRetryTargets(r, targets, nil))
+		if len(got) != 1 || got[0] != "192.0.2.2" {
+			t.Fatalf("retry targets = %v, want [192.0.2.2]", got)
+		}
+	}
+	<-done
+}

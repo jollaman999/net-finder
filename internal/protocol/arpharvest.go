@@ -215,18 +215,7 @@ func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net
 		}
 
 		// One retry for hosts that didn't answer the first sweep.
-		var missing []net.IP
-		result.Mu.Lock()
-		for _, t := range targets {
-			if t.Equal(srcIP) {
-				continue
-			}
-			if _, ok := result.Entries[t.String()]; !ok {
-				missing = append(missing, t)
-			}
-		}
-		result.Mu.Unlock()
-		if len(missing) > 0 {
+		if missing := harvestRetryTargets(result, targets, srcIP); len(missing) > 0 {
 			send(missing)
 			sleepContext(ctx, timeout)
 		}
@@ -259,6 +248,32 @@ func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net
 	result.Mu.Unlock()
 
 	return result
+}
+
+// harvestRetryTargets returns the targets of one subnet, other than srcIP,
+// that have no entry in result after the first sweep. When none of them has
+// an entry it returns nil: a subnet where nothing answered is likely not on our link,
+// and a second sweep would only wait out another timeout. Entries for other
+// subnets and our own self-record at srcIP do not count as answers.
+func harvestRetryTargets(result *ARPResult, targets []net.IP, srcIP net.IP) []net.IP {
+	var missing []net.IP
+	answered := false
+	result.Mu.Lock()
+	defer result.Mu.Unlock()
+	for _, t := range targets {
+		if t.Equal(srcIP) {
+			continue
+		}
+		if _, ok := result.Entries[t.String()]; ok {
+			answered = true
+		} else {
+			missing = append(missing, t)
+		}
+	}
+	if !answered {
+		return nil
+	}
+	return missing
 }
 
 // stillFree re-probes ip, the synthetic source picked on an earlier sweep,
