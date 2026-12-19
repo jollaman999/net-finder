@@ -769,10 +769,13 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 					s.probeRemoteSubnets(ctx, gen, behindRouter)
 				}()
 			}
+			arpBegin := time.Now()
 			result, err := protocol.ARPScan(ctx, s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
 			if err != nil {
 				logx.Errorf("ARP scan failed: %v", err)
 			} else {
+				logx.Infof("ARP scan complete in %v: %d addresses answered",
+					time.Since(arpBegin).Round(time.Millisecond), arpAnswered(result))
 				s.applyARPScan(ctx, gen, result)
 			}
 			// Remote subnets: discover via L3 probes, never ARP spoofing.
@@ -909,7 +912,9 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.state.Mu.Lock()
 	s.state.Status = "done"
 	s.finishedAt = time.Now()
+	took, hostCount := s.finishedAt.Sub(s.startedAt), len(s.state.Hosts)
 	s.state.Mu.Unlock()
+	logx.Infof("scan complete in %v: %d hosts", took.Round(time.Millisecond), hostCount)
 
 	// Start background listeners
 	go s.backgroundProtocolListeners(gen, bg)
@@ -976,6 +981,13 @@ func (s *Scanner) selfHost(v int) (models.HostEntry, bool) {
 		Subnet:    subnet,
 		IPVersion: v,
 	}, true
+}
+
+// arpAnswered is how many addresses answered an ARP scan.
+func arpAnswered(result *protocol.ARPResult) int {
+	result.Mu.Lock()
+	defer result.Mu.Unlock()
+	return len(result.Entries)
 }
 
 // processARPResults converts ARPResult into Hosts and Conflicts
@@ -1697,6 +1709,15 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		}
 	}
 
+	begin := time.Now()
+	var pass noteScanLog
+	if s.localIP != nil {
+		pass.batches += noteBatches(len(v4ips))
+	}
+	if s.localIPv6 != nil || s.linkLocalIPv6 != nil {
+		pass.batches += noteBatches(len(v6ips))
+	}
+
 	// Phase 1: IPv4 hosts. A fast SYN scan finds open ports across all hosts at
 	// once (no per-port connect timeout), then each host's open ports are probed
 	// for HTTP/HTTPS/DB services. Falls back to connect scanning when the
@@ -1705,7 +1726,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		ports := allTCPPorts()
 		// Scan in batches so notes and progress appear periodically rather than
 		// only after the whole host set finishes.
-		const batchSize = 128
+		const batchSize = noteBatchSize
 		for start := 0; start < len(v4ips) && !bgStopped(); start += batchSize {
 			end := min(start+batchSize, len(v4ips))
 			batch := v4ips[start:end]
@@ -1715,17 +1736,23 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 					targets = append(targets, ip)
 				}
 			}
+			synBegin := time.Now()
 			openMap := synScanIPv4Fn(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
+			synTook := time.Since(synBegin)
 			// Under hostnameMu, so that no forget falls between the check
 			// and the write.
 			s.hostnameMu.RLock()
 			kept := slices.DeleteFunc(slices.Clone(batch), func(ip string) bool { return s.forgotSinceLocked(ip, since) })
 			s.noteOpenPorts(kept, openMap)
 			s.hostnameMu.RUnlock()
+			probeBegin := time.Now()
 			probeHosts(batch, openMap, bg, bgStopped, setNote, incDone)
+			pass.batchDone(4, batch, openMap, synTook, time.Since(probeBegin))
 		}
 	} else if len(v4ips) > 0 {
+		connectBegin := time.Now()
 		resolveNotesStreamFn(v4ips, bg, setNote, incDone)
+		pass.connect += time.Since(connectBegin)
 	}
 
 	// Phase 2: IPv6 hosts, same two steps as IPv4. Link-local targets are probed
@@ -1734,7 +1761,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	// when it has neither.
 	if len(v6ips) > 0 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
 		ports := allTCPPorts()
-		const batchSize = 128
+		const batchSize = noteBatchSize
 		for start := 0; start < len(v6ips) && !bgStopped(); start += batchSize {
 			end := min(start+batchSize, len(v6ips))
 			batch := v6ips[start:end]
@@ -1744,18 +1771,81 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 					targets = append(targets, ip)
 				}
 			}
+			synBegin := time.Now()
 			openMap := protocol.SYNScanIPv6(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
+			synTook := time.Since(synBegin)
+			probeBegin := time.Now()
 			probeHosts(batch, openMap, bg, bgStopped, setNote, incDone)
+			pass.batchDone(6, batch, openMap, synTook, time.Since(probeBegin))
 		}
 	} else if len(v6ips) > 0 {
+		connectBegin := time.Now()
 		resolveNotesStreamFn(v6ips, bg, setNote, incDone)
+		pass.connect += time.Since(connectBegin)
 	}
+	pass.complete(len(v4ips), len(v6ips), time.Since(begin), bgStopped())
 
 	s.noteScanMu.Lock()
 	if s.noteScanGen == gen {
 		s.noteScanRunning = false
 	}
 	s.noteScanMu.Unlock()
+}
+
+// noteBatchSize is how many hosts resolveNotes SYN-scans at once.
+const noteBatchSize = 128
+
+// noteBatchInfoMax is the most batches a service scan pass logs one line
+// each for at info. A pass with more logs its batches at debug, and only
+// its total at info. Replaced in tests.
+var noteBatchInfoMax = 8
+
+func noteBatches(hosts int) int {
+	return (hosts + noteBatchSize - 1) / noteBatchSize
+}
+
+// noteScanLog adds up what the batches of one service scan pass found and
+// the time they spent in SYN scans, in service probes and in connect scans,
+// and logs it.
+type noteScanLog struct {
+	batches   int
+	done      int
+	openPorts int
+	syn       time.Duration
+	probe     time.Duration
+	connect   time.Duration
+}
+
+// batchDone logs a batch of the hosts in batch, whose open ports are in
+// openMap, and adds it to the pass.
+func (l *noteScanLog) batchDone(version int, batch []string, openMap map[string][]int, syn, probe time.Duration) {
+	l.done++
+	open := 0
+	for _, ip := range batch {
+		open += len(openMap[ip])
+	}
+	l.openPorts += open
+	l.syn += syn
+	l.probe += probe
+	logf := logx.Infof
+	if l.batches > noteBatchInfoMax {
+		logf = logx.Debugf
+	}
+	logf("service scan batch %d/%d (IPv%d) complete: %d hosts, %d open ports, SYN scan %v, probes %v",
+		l.done, l.batches, version, len(batch), open, syn.Round(time.Millisecond), probe.Round(time.Millisecond))
+}
+
+// complete logs the pass's total.
+func (l *noteScanLog) complete(v4, v6 int, took time.Duration, stopped bool) {
+	var extra string
+	if l.connect > 0 {
+		extra += fmt.Sprintf(", connect scan %v", l.connect.Round(time.Millisecond))
+	}
+	if stopped {
+		extra += " (stopped)"
+	}
+	logx.Infof("service scan of %d IPv4 and %d IPv6 hosts complete in %v: %d batches, %d open ports, SYN scan %v, probes %v%s",
+		v4, v6, took.Round(time.Millisecond), l.done, l.openPorts, l.syn.Round(time.Millisecond), l.probe.Round(time.Millisecond), extra)
 }
 
 // probeWorkers is how many hosts probeHosts service-probes at once.
@@ -2324,7 +2414,10 @@ func (s *Scanner) sweepSubnets(gen uint64, bg <-chan struct{}, subnets []*net.IP
 		}
 	}
 	if len(attached) > 0 {
+		arpBegin := time.Now()
 		if result, err := protocol.ARPScan(ctx, s.iface, s.localIP, s.localMAC, attached, 3*time.Second); err == nil {
+			logx.Infof("new-subnet ARP sweep of %d subnets complete in %v: %d addresses answered",
+				len(attached), time.Since(arpBegin).Round(time.Millisecond), arpAnswered(result))
 			s.mergeARPResult(gen, result)
 		} else {
 			logx.Errorf("new-subnet ARP sweep failed: %v", err)
@@ -2383,9 +2476,12 @@ var (
 // Once ctx is done neither sends anything more; what has answered by then is
 // still listed.
 func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.IPNet) {
+	begin := time.Now()
 	if harvest := harvestTargets(remote, routedSubnets(s.iface.Name)); len(harvest) > 0 {
 		s.harvestRemoteMACs(ctx, gen, harvest)
 	}
+	harvestTook := time.Since(begin)
+	answered := 0
 
 	var mu sync.Mutex
 	var pending []string
@@ -2421,11 +2517,17 @@ func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.
 	l3ProbeStream(ctx, remote, s.localIP, 3*time.Second, func(ip string) {
 		mu.Lock()
 		pending = append(pending, ip)
+		answered++
 		mu.Unlock()
 	})
 	close(stop)
 	<-flusherDone
 	flush()
+	mu.Lock()
+	answeredCount := answered
+	mu.Unlock()
+	logx.Infof("L3 probe of %d routed subnets complete in %v (MAC harvest %v): %d hosts answered, %d new",
+		len(remote), time.Since(begin).Round(time.Millisecond), harvestTook.Round(time.Millisecond), answeredCount, len(added))
 	if len(added) > 0 && s.alertMgr != nil {
 		go s.alertMgr.SendHostAlerts(added)
 	}
