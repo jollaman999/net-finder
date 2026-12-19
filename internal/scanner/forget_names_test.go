@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -41,7 +42,7 @@ func TestCertNameForgottenOnMACChange(t *testing.T) {
 	t.Cleanup(s.nameJobs.Wait)
 	s.state.Hosts = []models.HostEntry{{IP: "192.0.2.50", MAC: "00:11:22:33:44:55", IPVersion: 4}}
 	s.setNoteLocked("192.0.2.50", "HTTPS 443 old", "old-printer.example")
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 	if got := s.GetHosts()[0].Hostname; got != "old-printer.example" {
 		t.Fatalf("before the change the host is named %q, want the certificate name", got)
 	}
@@ -49,7 +50,7 @@ func TestCertNameForgottenOnMACChange(t *testing.T) {
 	s.state.Mu.Lock()
 	s.adoptReprobedMACs(4, map[string]map[string]bool{"192.0.2.50": {"66:77:88:99:aa:bb": true}}, map[string]string{})
 	s.state.Mu.Unlock()
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 
 	got := s.GetHosts()[0]
 	if got.MAC != "66:77:88:99:aa:bb" {
@@ -90,7 +91,7 @@ func TestCertNameForgottenOnAgeOut(t *testing.T) {
 
 	s.dataGen = 1
 	s.addHosts(1, []models.HostEntry{{IP: "192.0.2.60", MAC: "66:77:88:99:aa:cc", IPVersion: 4}})
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 	if got := s.GetHosts()[0].Hostname; got != "" {
 		t.Fatalf("new device is named %q, want no name", got)
 	}
@@ -125,7 +126,7 @@ func TestLookupBeforeForgetDropped(t *testing.T) {
 	s.state.Hosts = []models.HostEntry{{IP: ip, MAC: "00:1b:21:00:00:01", IPVersion: 4}}
 
 	done := make(chan struct{})
-	go func() { s.resolveHostnames(); close(done) }()
+	go func() { s.resolveHostnames(context.Background()); close(done) }()
 	waitSignal(t, entered, "the first lookup")
 
 	s.state.Mu.Lock()
@@ -182,7 +183,7 @@ func TestServiceProbeBeforeForgetDropped(t *testing.T) {
 
 	close(release)
 	waitSignal(t, done, "resolveNotes")
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 
 	s.hostnameMu.RLock()
 	cert := s.certNames[ip]

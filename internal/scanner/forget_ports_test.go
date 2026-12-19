@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"slices"
@@ -127,7 +128,7 @@ func TestLookupBeforeClearNamesDropped(t *testing.T) {
 	s.state.Hosts = []models.HostEntry{{IP: ip, MAC: "00:1b:21:00:00:04", IPVersion: 4}}
 
 	done := make(chan struct{})
-	go func() { s.resolveHostnames(); close(done) }()
+	go func() { s.resolveHostnames(context.Background()); close(done) }()
 	waitSignal(t, entered, "the lookup")
 	s.clearNames()
 	close(release)
@@ -151,7 +152,7 @@ func TestMissBeforeClearNamesDropped(t *testing.T) {
 	s.state.Hosts = []models.HostEntry{{IP: ip, MAC: "00:1b:21:00:00:05", IPVersion: 4}}
 
 	done := make(chan struct{})
-	go func() { s.resolveHostnames(); close(done) }()
+	go func() { s.resolveHostnames(context.Background()); close(done) }()
 	waitSignal(t, entered, "the lookup")
 	s.clearNames()
 	close(release)
@@ -187,7 +188,7 @@ func TestNameGenBounded(t *testing.T) {
 		s.state.Mu.Unlock()
 
 		done := make(chan struct{})
-		go func() { s.resolveHostnames(); close(done) }()
+		go func() { s.resolveHostnames(context.Background()); close(done) }()
 		waitSignal(t, entered, "the lookup")
 		s.state.Mu.Lock()
 		s.state.Hosts = nil
@@ -221,7 +222,7 @@ func TestForgetKeptForLongLookup(t *testing.T) {
 	s.state.Hosts = []models.HostEntry{{IP: ip, MAC: "00:1b:21:00:00:07", IPVersion: 4}}
 
 	done := make(chan struct{})
-	go func() { s.resolveHostnames(); close(done) }()
+	go func() { s.resolveHostnames(context.Background()); close(done) }()
 	waitSignal(t, entered, "the long lookup")
 
 	for range 3 {
@@ -229,7 +230,7 @@ func TestForgetKeptForLongLookup(t *testing.T) {
 		s.forgetHosts([]string{ip})
 		s.state.Mu.Unlock()
 		// A lookup that starts and ends while the long one is out.
-		s.resolveHostnames()
+		s.resolveHostnames(context.Background())
 	}
 
 	close(release)

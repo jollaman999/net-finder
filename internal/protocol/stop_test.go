@@ -2,8 +2,10 @@ package protocol
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,6 +116,36 @@ func TestARPAcquireDoneTakesNoToken(t *testing.T) {
 	}
 }
 
+// A send waiting for a token of the global ARP limit used to wait for it
+// after Stop, and take it from the next scan. It leaves the wait once its
+// context is done.
+func TestARPAcquireLeavesTheWaitOnCancel(t *testing.T) {
+	netutil.SetARPRate(2)
+	t.Cleanup(func() { netutil.SetARPRate(0) })
+	if err := arpAcquire(context.Background()); err != nil {
+		t.Fatalf("arpAcquire = %v, want nil", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- arpAcquire(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	cancelledAt := time.Now()
+	select {
+	case err := <-done:
+		took := time.Since(cancelledAt)
+		t.Logf("arpAcquire returned %v, %v after the cancel", err, took)
+		if err == nil {
+			t.Fatal("arpAcquire returned nil after the cancel")
+		}
+		if took > 300*time.Millisecond {
+			t.Fatalf("arpAcquire returned %v after the cancel, want at once", took)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("arpAcquire still waiting 3s after the cancel")
+	}
+}
+
 // sleepContext ends with its context.
 func TestSleepContextEndsWithTheContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -218,5 +250,117 @@ func TestHarvestRemoteMACsStopsOnceCancelled(t *testing.T) {
 				t.Errorf("source kept = %v, want %v", got, tc.keepSrc)
 			}
 		})
+	}
+}
+
+// The ARP re-check of the listed hosts used to go on through every address
+// and both retry rounds after Stop. Once its context is done it sends nothing
+// more.
+func TestProbeIPsStopsOnceCancelled(t *testing.T) {
+	lo := loopbackForRawSocket(t)
+	tokens := countARPTokens(t)
+	_, own, _ := net.ParseCIDR("127.0.0.0/24")
+	var ips []net.IP
+	for i := 2; i < 255; i++ {
+		ips = append(ips, net.IPv4(127, 0, 0, byte(i)))
+	}
+	ctx, at := stopAfter(500*time.Millisecond, tokens)
+	res, err := ProbeIPs(ctx, lo, net.IPv4(127, 0, 0, 1), net.HardwareAddr{2, 0, 0, 0, 0, 1}, []*net.IPNet{own}, ips, 200*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atCancel, cancelledAt := at()
+	took, after := time.Since(cancelledAt), tokens.Load()
+	t.Logf("tokens at cancel %d, after %d; returned %v after cancel; %d entries", atCancel, after, took, len(res.Entries))
+	if atCancel == 0 {
+		t.Fatal("no request was sent before the cancel; the test proves nothing")
+	}
+	if after-atCancel > 1 {
+		t.Errorf("%d requests sent after the cancel, want at most 1", after-atCancel)
+	}
+	if took > 1500*time.Millisecond {
+		t.Errorf("returned %v after the cancel, want about the 500ms read timeout at most", took)
+	}
+}
+
+// captureEchoes counts the all-nodes echo requests from mac seen on ifi, with
+// the time each was seen, until the test ends.
+func captureEchoes(t *testing.T, ifi *net.Interface, mac net.HardwareAddr) func(since time.Time) (before, after int) {
+	t.Helper()
+	sock, err := netutil.NewRawSocket(ifi.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sock.SetBPFFilter(netutil.BPFFilterICMPv6()); err != nil {
+		sock.Close()
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var seen []time.Time
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !closedChan(done) {
+			b, _ := sock.ReadPacket()
+			// Ethernet + IPv6 header, then ICMPv6 type 128 (echo request)
+			// with the scan's identifier.
+			if len(b) >= 60 && string(b[6:12]) == string(mac) && b[54] == 128 && binary.BigEndian.Uint16(b[58:]) == 0xBEEF {
+				mu.Lock()
+				seen = append(seen, time.Now())
+				mu.Unlock()
+			}
+		}
+	}()
+	t.Cleanup(func() { close(done); wg.Wait(); sock.Close() })
+	return func(since time.Time) (before, after int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, at := range seen {
+			if at.After(since) {
+				after++
+			} else {
+				before++
+			}
+		}
+		return before, after
+	}
+}
+
+func closedChan(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// The NDP scan of a stopped scan used to send its retry and wait out both
+// rounds. Once its context is done it sends nothing more.
+func TestNDPScanStopsOnceCancelled(t *testing.T) {
+	lo := loopbackForRawSocket(t)
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	echoes := captureEchoes(t, lo, mac)
+	var none atomic.Int64
+	ctx, at := stopAfter(400*time.Millisecond, &none)
+	start := time.Now()
+	if _, err := NDPScanFrom(ctx, lo, []net.IP{net.ParseIP("2001:db8::1")}, mac, nil, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	_, cancelledAt := at()
+	took := time.Since(cancelledAt)
+	time.Sleep(100 * time.Millisecond)
+	before, after := echoes(cancelledAt)
+	t.Logf("echoes before the cancel %d, after %d; returned %v after cancel, %v in all", before, after, took, time.Since(start))
+	if before == 0 {
+		t.Fatal("no echo was seen before the cancel; the test proves nothing")
+	}
+	if after != 0 {
+		t.Errorf("%d echoes sent after the cancel, want none", after)
+	}
+	if took > 1500*time.Millisecond {
+		t.Errorf("returned %v after the cancel, want about the 500ms read timeout at most", took)
 	}
 }

@@ -85,6 +85,51 @@ func TestAcquireContextNilAndStopped(t *testing.T) {
 	}
 }
 
+// The global ARP limit gives up a wait once ctx ends, and takes no token
+// from a done ctx, so a stopped scan neither waits for nor uses up the next
+// scan's tokens.
+func TestARPAcquireContextLeavesOnCancel(t *testing.T) {
+	SetARPRate(2)
+	t.Cleanup(func() { SetARPRate(0) })
+	if err := ARPAcquireContext(context.Background()); err != nil {
+		t.Fatalf("ARPAcquireContext = %v, want nil", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ARPAcquireContext(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	cancelledAt := time.Now()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ARPAcquireContext = %v, want context.Canceled", err)
+		}
+		if took := time.Since(cancelledAt); took > 300*time.Millisecond {
+			t.Fatalf("ARPAcquireContext returned %v after the cancel, want at once", took)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ARPAcquireContext still waiting 3s after the cancel")
+	}
+
+	limiterMu.RLock()
+	l := arpLimiter
+	limiterMu.RUnlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for len(l.tokens) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(l.tokens) != 1 {
+		t.Fatal("the limiter refilled no token")
+	}
+	if err := ARPAcquireContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ARPAcquireContext on a done ctx = %v, want context.Canceled", err)
+	}
+	if got := len(l.tokens); got != 1 {
+		t.Fatalf("tokens left = %d, want the token kept for a live caller", got)
+	}
+}
+
 // measureRate takes rate tokens (one second's worth) from a fresh limiter
 // created at created a second and set to rate, and returns the rate it
 // delivered them at.

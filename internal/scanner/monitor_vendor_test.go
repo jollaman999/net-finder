@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"net"
 	"slices"
 	"strings"
@@ -66,7 +67,7 @@ func TestMonitorsDoNotWaitForOnlineVendor(t *testing.T) {
 	}
 
 	oldProbe, oldL3 := probeIPsFn, l3ProbeIPsFn
-	probeIPsFn = func(*net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, []net.IP, time.Duration) (*protocol.ARPResult, error) {
+	probeIPsFn = func(context.Context, *net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, []net.IP, time.Duration) (*protocol.ARPResult, error) {
 		r := protocol.NewARPResult()
 		r.Entries[v4] = []net.HardwareAddr{mustMAC(t, listed), mustMAC(t, unknownMAC1)}
 		r.Entries[v4b] = []net.HardwareAddr{mustMAC(t, moved)}
@@ -75,7 +76,7 @@ func TestMonitorsDoNotWaitForOnlineVendor(t *testing.T) {
 	l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
 	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
 	start := time.Now()
-	s.reverifyIPv4(0)
+	s.reverifyIPv4(context.Background(), 0)
 	took := time.Since(start)
 	t.Logf("reverifyIPv4 took %v while the vendor lookup was out", took)
 	if took > time.Second {

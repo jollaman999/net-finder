@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"slices"
@@ -167,7 +168,7 @@ func TestOnlineVendorLookupHoldsNoLock(t *testing.T) {
 			start: func(t *testing.T, s *Scanner) func() {
 				s.state.Hosts = []models.HostEntry{{IP: v4, MAC: listed, IPVersion: 4}}
 				oldProbe, oldL3 := probeIPsFn, l3ProbeIPsFn
-				probeIPsFn = func(*net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, []net.IP, time.Duration) (*protocol.ARPResult, error) {
+				probeIPsFn = func(context.Context, *net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, []net.IP, time.Duration) (*protocol.ARPResult, error) {
 					r := protocol.NewARPResult()
 					r.Entries[v4] = []net.HardwareAddr{mustMAC(t, unknownMAC1)}
 					return r, nil
@@ -175,7 +176,7 @@ func TestOnlineVendorLookupHoldsNoLock(t *testing.T) {
 				l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
 				t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
 				done := make(chan struct{})
-				go func() { defer close(done); s.reverifyIPv4(0) }()
+				go func() { defer close(done); s.reverifyIPv4(context.Background(), 0) }()
 				return func() { <-done }
 			},
 			landed: func(s *Scanner) bool { return hostsByIP(s)[v4].MAC == unknownMAC1 },
@@ -185,14 +186,14 @@ func TestOnlineVendorLookupHoldsNoLock(t *testing.T) {
 			start: func(t *testing.T, s *Scanner) func() {
 				s.state.Hosts = []models.HostEntry{{IP: v6, MAC: listed, IPVersion: 6}}
 				old := ndpScanFromFn
-				ndpScanFromFn = func(*net.Interface, []net.IP, net.HardwareAddr, []*net.IPNet, time.Duration) (*protocol.NDPResult, error) {
+				ndpScanFromFn = func(context.Context, *net.Interface, []net.IP, net.HardwareAddr, []*net.IPNet, time.Duration) (*protocol.NDPResult, error) {
 					r := protocol.NewNDPResult()
 					r.Entries[v6] = []net.HardwareAddr{mustMAC(t, unknownMAC1)}
 					return r, nil
 				}
 				t.Cleanup(func() { ndpScanFromFn = old })
 				done := make(chan struct{})
-				go func() { defer close(done); s.reverifyIPv6(0) }()
+				go func() { defer close(done); s.reverifyIPv6(context.Background(), 0) }()
 				return func() { <-done }
 			},
 			landed: func(s *Scanner) bool { return hostsByIP(s)[v6].MAC == unknownMAC1 },

@@ -214,8 +214,9 @@ func ARPScan(ctx context.Context, iface *net.Interface, localIP net.IP, localMAC
 }
 
 // ProbeIPs sends ARP requests for a small set of IPs and returns observed MACs per IP.
-// Used for quick re-verification of conflicts and host liveness.
-func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, subnets []*net.IPNet, ips []net.IP, timeout time.Duration) (*ARPResult, error) {
+// Used for quick re-verification of conflicts and host liveness. Once ctx is
+// done it sends nothing more and returns what has answered so far.
+func ProbeIPs(ctx context.Context, iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, subnets []*net.IPNet, ips []net.IP, timeout time.Duration) (*ARPResult, error) {
 	if len(ips) == 0 {
 		return NewARPResult(), nil
 	}
@@ -240,7 +241,7 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 		readARPResponses(sock, result, done)
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	sleepContext(ctx, 50*time.Millisecond)
 
 	// Only ARP-probe IPs in a subnet we are attached to, always with our real
 	// source IP. Remote IPs cannot be reached by ARP and must never be spoofed.
@@ -265,15 +266,14 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 		return result, nil
 	}
 
+	send := func(ip net.IP) { sendARPRequest(sock, iface, localIP, localMAC, ip) }
+
 	// Round 1: full sweep (rate-limited)
-	for _, ip := range localIPs {
-		netutil.ARPAcquire()
-		sendARPRequest(sock, iface, localIP, localMAC, ip)
-	}
-	time.Sleep(timeout)
+	sendEach(ctx, localIPs, send)
+	sleepContext(ctx, timeout)
 
 	// Rounds 2-3: retry only missing IPs
-	for retry := 0; retry < 2; retry++ {
+	for retry := 0; retry < 2 && ctx.Err() == nil; retry++ {
 		var missing []net.IP
 		result.Mu.Lock()
 		for _, ip := range localIPs {
@@ -287,11 +287,8 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 			break
 		}
 
-		for _, ip := range missing {
-			netutil.ARPAcquire()
-			sendARPRequest(sock, iface, localIP, localMAC, ip)
-		}
-		time.Sleep(timeout)
+		sendEach(ctx, missing, send)
+		sleepContext(ctx, timeout)
 	}
 
 	close(done)
@@ -300,15 +297,9 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 }
 
 // arpAcquire waits for a token of the global ARP limit and reports whether
-// ctx was done before or while it waited. A variable so tests can count the
-// tokens taken.
-var arpAcquire = func(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	netutil.ARPAcquire()
-	return ctx.Err()
-}
+// ctx was done before or while it waited; a done ctx takes no token. A
+// variable so tests can count the tokens taken.
+var arpAcquire = netutil.ARPAcquireContext
 
 // sendEach hands the addresses to send one at a time, each after a token of
 // the global ARP limit, and stops once ctx is done. It reports whether it got

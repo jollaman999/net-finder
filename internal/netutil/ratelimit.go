@@ -272,6 +272,15 @@ func ARPAcquire() {
 	l.Acquire()
 }
 
+// ARPAcquireContext blocks until the global ARP limiter permits one send or
+// ctx is done. A done ctx returns its error without taking a token.
+func ARPAcquireContext(ctx context.Context) error {
+	limiterMu.RLock()
+	l := arpLimiter
+	limiterMu.RUnlock()
+	return l.AcquireContext(ctx)
+}
+
 // PortScanAcquire blocks until the global port-scan limiter permits one send.
 func PortScanAcquire() {
 	limiterMu.RLock()

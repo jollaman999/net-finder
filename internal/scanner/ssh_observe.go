@@ -1137,7 +1137,9 @@ func (s *Scanner) resolveSSHNames() {
 	st.resolveMu.Unlock()
 	go func() {
 		for {
-			s.resolveHostnames()
+			ctx, cancel := s.liveContext()
+			s.resolveHostnames(ctx)
+			cancel()
 			st.resolveMu.Lock()
 			if !st.again {
 				st.resolving = false

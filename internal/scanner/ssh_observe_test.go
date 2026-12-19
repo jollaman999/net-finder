@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bufio"
+	"context"
 	"maps"
 	"net"
 	"slices"
@@ -192,7 +193,7 @@ func TestObserveSSHLookupNameWins(t *testing.T) {
 		mac22 = "00:11:22:00:00:22"
 	)
 	s.addHosts(0, []models.HostEntry{{IP: "192.0.2.21", MAC: mac21, IPVersion: 4}, {IP: "192.0.2.22", MAC: mac22, IPVersion: 4}})
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 
 	s.ObserveSSH("t1", []models.SSHObservation{
 		obs("192.0.2.21", mac21, "heard-21"),
@@ -218,7 +219,7 @@ func TestObserveSSHLookupNameWins(t *testing.T) {
 	res.Add(net.ParseIP("192.0.2.21"), mustMAC(t, mac21))
 	res.Add(net.ParseIP("192.0.2.22"), mustMAC(t, mac22))
 	s.processARPResults(0, res)
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 	if got := names(); !maps.Equal(got, want) {
 		t.Fatalf("names after the ARP rebuild = %v, want %v", got, want)
 	}
@@ -654,7 +655,7 @@ func TestCertNameBeatsSSHName(t *testing.T) {
 	s.hostnameMu.Lock()
 	s.certNames["198.51.100.72"] = "from-cert-72"
 	s.hostnameMu.Unlock()
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 
 	want := map[string]string{"198.51.100.71": "from-cert-71", "198.51.100.72": "from-cert-72", "198.51.100.73": "from-ptr"}
 	for ip, h := range hostsByIP(s) {

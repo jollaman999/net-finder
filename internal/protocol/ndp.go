@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"slices"
@@ -46,10 +47,11 @@ func (r *NDPResult) Add(ip net.IP, mac net.HardwareAddr) {
 }
 
 // NDPScan discovers IPv6 hosts by sending ICMPv6 Echo Request to ff02::1
-// (all-nodes multicast) and collecting responses.
-func NDPScan(iface *net.Interface, localIPv6 net.IP, localMAC net.HardwareAddr,
+// (all-nodes multicast) and collecting responses. Once ctx is done it sends
+// nothing more and returns what has answered so far.
+func NDPScan(ctx context.Context, iface *net.Interface, localIPv6 net.IP, localMAC net.HardwareAddr,
 	subnets []*net.IPNet, timeout time.Duration) (*NDPResult, error) {
-	return NDPScanFrom(iface, []net.IP{localIPv6}, localMAC, subnets, timeout)
+	return NDPScanFrom(ctx, iface, []net.IP{localIPv6}, localMAC, subnets, timeout)
 }
 
 // NDPScanFrom is NDPScan with the all-nodes echo sent from each of the
@@ -57,7 +59,7 @@ func NDPScan(iface *net.Interface, localIPv6 net.IP, localMAC net.HardwareAddr,
 // that matches the source's scope, so an echo from a link-local address is
 // answered from link-local addresses only, and global addresses show up only
 // for an echo from a global one.
-func NDPScanFrom(iface *net.Interface, sources []net.IP, localMAC net.HardwareAddr,
+func NDPScanFrom(ctx context.Context, iface *net.Interface, sources []net.IP, localMAC net.HardwareAddr,
 	subnets []*net.IPNet, timeout time.Duration) (*NDPResult, error) {
 
 	sock, err := netutil.NewRawSocket(iface.Name)
@@ -80,7 +82,7 @@ func NDPScanFrom(iface *net.Interface, sources []net.IP, localMAC net.HardwareAd
 		readNDPResponses(sock, result, localMAC, done)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	sleepContext(ctx, 100*time.Millisecond)
 
 	// Send ICMPv6 Echo Request to ff02::1 (all-nodes multicast)
 	allNodesMAC := net.HardwareAddr{0x33, 0x33, 0x00, 0x00, 0x00, 0x01}
@@ -110,21 +112,26 @@ func NDPScanFrom(iface *net.Interface, sources []net.IP, localMAC net.HardwareAd
 
 	// Round 1: multicast ping
 	for _, srcIP := range srcIPs {
+		if ctx.Err() != nil {
+			break
+		}
 		if err := sendICMPv6Echo(sock, srcIP, localMAC, allNodesMAC, allNodesIP); err != nil {
 			logx.Warnf("NDP multicast send from %s failed: %v", srcIP, err)
 		}
 	}
 
-	time.Sleep(timeout)
-
 	// Round 2: retry
-	for _, srcIP := range srcIPs {
-		if err := sendICMPv6Echo(sock, srcIP, localMAC, allNodesMAC, allNodesIP); err != nil {
-			logx.Errorf("NDP multicast retry from %s failed: %v", srcIP, err)
+	if sleepContext(ctx, timeout) {
+		for _, srcIP := range srcIPs {
+			if ctx.Err() != nil {
+				break
+			}
+			if err := sendICMPv6Echo(sock, srcIP, localMAC, allNodesMAC, allNodesIP); err != nil {
+				logx.Errorf("NDP multicast retry from %s failed: %v", srcIP, err)
+			}
 		}
+		sleepContext(ctx, 2*time.Second)
 	}
-
-	time.Sleep(2 * time.Second)
 
 	close(done)
 	wg.Wait()

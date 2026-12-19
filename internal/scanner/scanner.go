@@ -383,6 +383,38 @@ func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
+// genContext returns a context for work of generation gen that is done once
+// the generation ends, by Stop or by the Start of the next one: at once when
+// it has ended already. Before the first Start it is never done. The caller
+// must not hold state.Mu.
+func (s *Scanner) genContext(gen uint64) (context.Context, context.CancelFunc) {
+	s.runMu.Lock()
+	current, bg := s.gen == gen, s.bgStopCh
+	s.runMu.Unlock()
+	if !current || (bg != nil && closed(bg)) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx, cancel
+	}
+	if bg == nil {
+		return context.WithCancel(context.Background())
+	}
+	return stopContext(bg)
+}
+
+// liveContext returns a context for work no generation handed over: done
+// once the generation live now ends, and never done while none is live, as
+// before the first Start or after Stop.
+func (s *Scanner) liveContext() (context.Context, context.CancelFunc) {
+	s.runMu.Lock()
+	live, bg := s.active, s.bgStopCh
+	s.runMu.Unlock()
+	if !live {
+		return context.WithCancel(context.Background())
+	}
+	return stopContext(bg)
+}
+
 // writeResult runs write under state.Mu when generation gen's results are
 // still wanted, and reports whether it did.
 func (s *Scanner) writeResult(gen uint64, write func()) bool {
@@ -810,7 +842,9 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				srcIPv6 = s.linkLocalIPv6
 			}
 			logx.Infof("NDP scan starting (source: %s)", srcIPv6)
-			result, err := protocol.NDPScan(s.iface, srcIPv6, s.localMAC, s.snapshotSubnetsV6(), 3*time.Second)
+			ctx, cancel := stopContext(stop)
+			defer cancel()
+			result, err := ndpScanFn(ctx, s.iface, srcIPv6, s.localMAC, s.snapshotSubnetsV6(), 3*time.Second)
 			if err != nil {
 				logx.Errorf("NDP scan failed: %v", err)
 				return
@@ -906,7 +940,9 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 
 	// Hostname resolution after all host discovery is done
 	s.setProgress(gen, "hostname_resolving", 90, len(s.GetHosts()))
-	s.resolveHostnames()
+	nameCtx, cancelNames := stopContext(stop)
+	s.resolveHostnames(nameCtx)
+	cancelNames()
 
 	if stopped() {
 		return
@@ -1258,6 +1294,8 @@ var (
 	probeIPsFn    = protocol.ProbeIPs
 	l3ProbeIPsFn  = protocol.L3ProbeIPs
 	ndpScanFromFn = protocol.NDPScanFrom
+	ndpScanFn     = protocol.NDPScan
+	arpScanFn     = protocol.ARPScan
 )
 
 // clearNames drops every cached name, so a new scan names every host anew:
@@ -1318,7 +1356,9 @@ func (s *Scanner) staleNameLocked(ip string, start uint64) bool {
 	return s.namesCleared > start || s.forgotSinceLocked(ip, start)
 }
 
-func (s *Scanner) resolveHostnames() {
+// resolveHostnames is described above hostnameRetry. In IPv6-only mode it
+// first ARP-scans the IPv4 subnets; that scan sends nothing once ctx is done.
+func (s *Scanner) resolveHostnames(ctx context.Context) {
 	// The lookup starts with the snapshot, so a host whose address passes
 	// to another device after it is told apart.
 	s.state.Mu.RLock()
@@ -1333,7 +1373,7 @@ func (s *Scanner) resolveHostnames() {
 	// In IPv6-only mode, do an internal ARP scan to obtain IPv4->MAC mappings.
 	// Hostnames resolved from IPv4 will be shared to IPv6 hosts via MAC matching.
 	if s.mode() == models.IPModeIPv6 {
-		if extra := s.arpForHostnames(); len(extra) > 0 {
+		if extra := s.arpForHostnames(ctx); len(extra) > 0 {
 			hostsCopy = append(hostsCopy, extra...)
 		}
 	}
@@ -1486,7 +1526,9 @@ func (s *Scanner) resolveWatchNames() {
 	go func() {
 		defer s.nameJobs.Done()
 		for {
-			s.resolveHostnames()
+			ctx, cancel := s.liveContext()
+			s.resolveHostnames(ctx)
+			cancel()
 			s.watchNamesMu.Lock()
 			if !s.watchAgain {
 				s.watchNaming = false
@@ -2027,7 +2069,11 @@ func allTCPPorts() []int {
 
 // arpForHostnames does a quick ARP scan to get IPv4->MAC mappings for hostname resolution.
 // Used in IPv6-only mode so that hostnames resolved from IPv4 can be shared to IPv6 hosts via MAC.
-func (s *Scanner) arpForHostnames() []models.HostEntry {
+// It sends nothing once ctx is done.
+func (s *Scanner) arpForHostnames(ctx context.Context) []models.HostEntry {
+	if ctx.Err() != nil {
+		return nil
+	}
 	localIP, _, err := netutil.GetInterfaceAddr(s.iface)
 	if err != nil || localIP == nil {
 		return nil
@@ -2037,7 +2083,7 @@ func (s *Scanner) arpForHostnames() []models.HostEntry {
 		return nil
 	}
 	logx.Infof("starting internal ARP scan for hostname resolution")
-	result, err := protocol.ARPScan(context.Background(), s.iface, localIP, s.localMAC, subnets, 3*time.Second)
+	result, err := arpScanFn(ctx, s.iface, localIP, s.localMAC, subnets, 3*time.Second)
 	if err != nil {
 		logx.Errorf("ARP scan for hostnames failed: %v", err)
 		return nil
@@ -2710,7 +2756,9 @@ func (s *Scanner) mergeL3IPs(gen uint64, ips []string) []models.HostEntry {
 	}
 	added := s.addHosts(gen, hosts)
 	if len(added) > 0 {
-		s.resolveHostnames()
+		ctx, cancel := s.genContext(gen)
+		s.resolveHostnames(ctx)
+		cancel()
 	}
 	return added
 }
@@ -2785,7 +2833,9 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 
 	s.lookupScanVendors(gen, ips, unknown, m)
 	if len(addedHosts) > 0 {
-		s.resolveHostnames()
+		ctx, cancel := s.genContext(gen)
+		s.resolveHostnames(ctx)
+		cancel()
 	}
 }
 
@@ -2795,7 +2845,8 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 //
 // baseline (owned by the calling backgroundNDPMonitor goroutine) is updated in
 // place so subsequent monitor cycles track the newly-learned hosts for spoofing.
-func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, baseline map[string][]string) {
+// The sweep of a new prefix ends once bg is closed.
+func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[string]string, baseline map[string][]string) {
 	if len(observed) == 0 {
 		return
 	}
@@ -2879,7 +2930,7 @@ func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, basel
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new IPv6 subnet via passive NDP: %s", sn)
 		}
-		go s.sweepV6(gen)
+		go s.sweepV6(gen, bg)
 	}
 
 	if len(newHosts) > 0 {
@@ -2891,8 +2942,9 @@ func (s *Scanner) ingestObservedV6(gen uint64, observed map[string]string, basel
 }
 
 // sweepV6 runs an NDP multicast scan (which reaches every on-link node) and
-// merges newly-discovered IPv6 hosts into the host list.
-func (s *Scanner) sweepV6(gen uint64) {
+// merges newly-discovered IPv6 hosts into the host list. It sends nothing
+// more once bg is closed.
+func (s *Scanner) sweepV6(gen uint64, bg <-chan struct{}) {
 	srcIPv6 := s.localIPv6
 	if srcIPv6 == nil {
 		srcIPv6 = s.linkLocalIPv6
@@ -2902,7 +2954,9 @@ func (s *Scanner) sweepV6(gen uint64) {
 	}
 	s.bgScanBegin()
 	defer s.bgScanEnd()
-	result, err := protocol.NDPScan(s.iface, srcIPv6, s.localMAC, s.snapshotSubnetsV6(), 3*time.Second)
+	ctx, cancel := stopContext(bg)
+	defer cancel()
+	result, err := ndpScanFn(ctx, s.iface, srcIPv6, s.localMAC, s.snapshotSubnetsV6(), 3*time.Second)
 	if err != nil {
 		logx.Errorf("new-subnet NDP sweep failed: %v", err)
 		return
@@ -2974,7 +3028,9 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 
 	s.lookupScanVendors(gen, hostIPs(added), unknown, m)
 	if len(added) > 0 {
-		s.resolveHostnames()
+		ctx, cancel := s.genContext(gen)
+		s.resolveHostnames(ctx)
+		cancel()
 	}
 }
 
@@ -3371,28 +3427,34 @@ const reverifyInterval = 30 * time.Second
 func (s *Scanner) reverifyLoop(gen uint64, bg <-chan struct{}) {
 	t := time.NewTicker(reverifyInterval)
 	defer t.Stop()
+	ctx, cancel := stopContext(bg)
+	defer cancel()
 	for {
 		select {
 		case <-bg:
 			return
 		case <-t.C:
-			s.reverifyHostsAndConflicts(gen)
+			s.reverifyHostsAndConflicts(ctx, gen)
 			s.ageSSH()
 		}
 	}
 }
 
-func (s *Scanner) reverifyHostsAndConflicts(gen uint64) {
+// reverifyHostsAndConflicts re-probes the listed hosts and conflicts. Once
+// ctx is done it sends nothing more; what the hosts that answered by then
+// said is taken, but the silent ones were not all asked, so their silence is
+// no miss.
+func (s *Scanner) reverifyHostsAndConflicts(ctx context.Context, gen uint64) {
 	s.bgScanBegin()
 	defer s.bgScanEnd()
 	// Each family only in a mode that includes it: the mode can be changed
 	// from the UI while both addresses are known.
 	mode := s.mode()
 	if s.localIP != nil && mode != models.IPModeIPv6 {
-		s.reverifyIPv4(gen)
+		s.reverifyIPv4(ctx, gen)
 	}
 	if s.linkLocalIPv6 != nil && mode != models.IPModeIPv4 {
-		s.reverifyIPv6(gen)
+		s.reverifyIPv6(ctx, gen)
 	}
 }
 
@@ -3400,6 +3462,19 @@ func (s *Scanner) reverifyHostsAndConflicts(gen uint64) {
 // that alive says did not answer, and returns those that have now missed
 // maxHostMisses in a row. The caller holds s.state.Mu.
 func (s *Scanner) missedLocked(version int, alive func(ip string) bool) map[string]bool {
+	return s.countMissesLocked(version, alive, true)
+}
+
+// answeredLocked is missedLocked for a re-check cut short: it clears the
+// count of the hosts that answered and counts no miss, as the silent hosts
+// were not all asked. The caller holds s.state.Mu.
+func (s *Scanner) answeredLocked(version int, alive func(ip string) bool) {
+	s.countMissesLocked(version, alive, false)
+}
+
+// countMissesLocked does missedLocked, counting the silent hosts' misses only
+// when count is set.
+func (s *Scanner) countMissesLocked(version int, alive func(ip string) bool, count bool) map[string]bool {
 	s.hostMissMu.Lock()
 	defer s.hostMissMu.Unlock()
 	rm := make(map[string]bool)
@@ -3414,6 +3489,9 @@ func (s *Scanner) missedLocked(version int, alive func(ip string) bool) map[stri
 			delete(s.hostMissCount, h.IP)
 			continue
 		}
+		if !count {
+			continue
+		}
 		s.hostMissCount[h.IP]++
 		if s.hostMissCount[h.IP] >= maxHostMisses {
 			rm[h.IP] = true
@@ -3423,16 +3501,17 @@ func (s *Scanner) missedLocked(version int, alive func(ip string) bool) map[stri
 	return rm
 }
 
-func (s *Scanner) reverifyIPv6(gen uint64) {
+func (s *Scanner) reverifyIPv6(ctx context.Context, gen uint64) {
 	// Send NDP multicast and collect responses. The echo goes out from both
 	// the link-local and the global address: nodes answer from the address
 	// of the same scope, so from link-local alone the global addresses the
 	// scan found (it sends from the global one) never answered and were aged
 	// out every few minutes.
-	ndpResult, err := ndpScanFromFn(s.iface, []net.IP{s.linkLocalIPv6, s.localIPv6}, s.localMAC, s.snapshotSubnetsV6(), 2*time.Second)
+	ndpResult, err := ndpScanFromFn(ctx, s.iface, []net.IP{s.linkLocalIPv6, s.localIPv6}, s.localMAC, s.snapshotSubnetsV6(), 2*time.Second)
 	if err != nil {
 		return
 	}
+	cut := ctx.Err() != nil
 
 	ndpResult.Mu.Lock()
 	aliveV6 := make(map[string]bool)
@@ -3463,7 +3542,13 @@ func (s *Scanner) reverifyIPv6(gen uint64) {
 	}
 	s.scanAnsweredSetLocked(currentMACs)
 
-	rm := s.missedLocked(6, func(ip string) bool { return aliveV6[ip] })
+	alive := func(ip string) bool { return aliveV6[ip] }
+	var rm map[string]bool
+	if cut {
+		s.answeredLocked(6, alive)
+	} else {
+		rm = s.missedLocked(6, alive)
+	}
 
 	if len(rm) > 0 {
 		var kept []models.HostEntry
@@ -3510,7 +3595,7 @@ func (s *Scanner) reverifyIPv6(gen uint64) {
 	pruneMailed(s.emailedNDPKeys, time.Now())
 }
 
-func (s *Scanner) reverifyIPv4(gen uint64) {
+func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 
 	s.state.Mu.RLock()
 	var ips []net.IP
@@ -3560,11 +3645,12 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 		return
 	}
 
-	result, err := probeIPsFn(s.iface, s.localIP, s.localMAC, s.snapshotSubnets(), ips, 2*time.Second)
+	result, err := probeIPsFn(ctx, s.iface, s.localIP, s.localMAC, s.snapshotSubnets(), ips, 2*time.Second)
 	if err != nil {
 		logx.Errorf("reverify error: %v", err)
 		return
 	}
+	cut := ctx.Err() != nil
 
 	result.Mu.Lock()
 	currentMACs := make(map[string]map[string]bool)
@@ -3594,7 +3680,10 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 			remoteIPs = append(remoteIPs, ip)
 		}
 	}
-	aliveL3 := l3ProbeIPsFn(remoteIPs, 2*time.Second)
+	var aliveL3 map[string]bool
+	if !cut {
+		aliveL3 = l3ProbeIPsFn(remoteIPs, 2*time.Second)
+	}
 	isLive := func(ip string) bool {
 		if _, ok := currentMACs[ip]; ok {
 			return true
@@ -3620,7 +3709,12 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 	s.scanAnsweredSetLocked(currentMACs)
 
 	// Update miss counts for IPv4 hosts and decide removals
-	removeHost := s.missedLocked(4, isLive)
+	var removeHost map[string]bool
+	if cut {
+		s.answeredLocked(4, isLive)
+	} else {
+		removeHost = s.missedLocked(4, isLive)
+	}
 
 	// Resolve conflicts: keep if multiple MACs still respond, or if we got no
 	// response at all, or while an SSH target still sees the other MAC.
@@ -3645,7 +3739,12 @@ func (s *Scanner) reverifyIPv4(gen uint64) {
 	}
 
 	s.adoptReprobedMACs(4, currentMACs, vendors)
-	flipped := s.reclassifyLive(currentMACs, time.Now())
+	// reclassifyLive takes a host that did not answer for gone, which a cut
+	// re-check cannot tell.
+	var flipped []models.ConflictEntry
+	if !cut {
+		flipped = s.reclassifyLive(currentMACs, time.Now())
+	}
 
 	// Clean up ARP spoof alerts. Drop an alert when any of:
 	//   - its IP's conflict has resolved,
@@ -3885,7 +3984,9 @@ func (s *Scanner) adoptReprobedMACs(version int, currentMACs map[string]map[stri
 	s.nameJobs.Add(1)
 	go func() {
 		defer s.nameJobs.Done()
-		s.resolveHostnames()
+		ctx, cancel := s.liveContext()
+		defer cancel()
+		s.resolveHostnames(ctx)
 	}()
 }
 
@@ -4239,7 +4340,7 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 		backoff.ok("NDP monitor")
 
 		// Passively learn newly-appeared IPv6 hosts and subnets.
-		s.ingestObservedV6(gen, observed, baseline)
+		s.ingestObservedV6(gen, bg, observed, baseline)
 
 		if len(alerts) > 0 {
 			var alertMACs []string

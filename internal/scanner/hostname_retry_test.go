@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -29,13 +30,13 @@ func TestResolveHostnamesSkipsRecentMisses(t *testing.T) {
 		{IP: "192.0.2.201", IPVersion: 4},
 		{IP: "192.0.2.202", IPVersion: 4},
 	}
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 	if len(asked) != 3 {
 		t.Fatalf("first pass asked %v, want all three", asked)
 	}
 
 	asked = nil
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 	if len(asked) != 0 {
 		t.Fatalf("second pass asked %v again, want nothing", asked)
 	}
@@ -43,7 +44,7 @@ func TestResolveHostnamesSkipsRecentMisses(t *testing.T) {
 	for ip := range s.hostnameMiss {
 		s.hostnameMiss[ip] = time.Now().Add(-hostnameRetry - time.Second)
 	}
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 	if len(asked) != 2 {
 		t.Fatalf("after hostnameRetry asked %v, want the two unnamed hosts", asked)
 	}
@@ -69,7 +70,7 @@ func TestCertNameNamesOnlyUnnamedHosts(t *testing.T) {
 	s.state.Hosts = []models.HostEntry{{IP: "192.0.2.1", IPVersion: 4}, {IP: "192.0.2.2", IPVersion: 4}}
 	s.certNames["192.0.2.1"] = "from-cert-1"
 	s.certNames["192.0.2.2"] = "from-cert-2"
-	s.resolveHostnames()
+	s.resolveHostnames(context.Background())
 	got := map[string]string{}
 	for _, h := range s.GetHosts() {
 		got[h.IP] = h.Hostname
