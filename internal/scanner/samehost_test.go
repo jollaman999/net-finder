@@ -78,9 +78,6 @@ func TestSameHostCheckClassifiesAndMails(t *testing.T) {
 		calls: make(map[string]int),
 	}
 	s.sameHost.check = fake.check
-	bg := make(chan struct{})
-	t.Cleanup(func() { close(bg) })
-	go s.sameHostLoop(0, bg)
 
 	const subnet = "192.0.2.0/24"
 	added := s.addConflicts(0, []models.ConflictEntry{
@@ -102,6 +99,10 @@ func TestSameHostCheckClassifiesAndMails(t *testing.T) {
 	if c := before["192.0.2.11"]; c.Kind != "likely" || c.Reason != "all_laa" {
 		t.Fatalf("192.0.2.11 before the check: %+v", c)
 	}
+
+	bg := make(chan struct{})
+	t.Cleanup(func() { close(bg) })
+	go s.sameHostLoop(0, bg)
 
 	waitFor(t, "the checks", func() bool {
 		cs := conflictsByIP(s)
