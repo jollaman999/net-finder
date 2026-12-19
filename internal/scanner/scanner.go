@@ -688,22 +688,25 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	}()
 	stopped := func() bool { return closed(stop) }
 
+	// The run of a replaced generation can start after the run of the one
+	// that replaced it; it must not clear what that one found. runMu is held
+	// through the clearing so no Start can slip in after the check.
+	subs := append(s.snapshotSubnets(), s.snapshotSubnetsV6()...)
+	s.runMu.Lock()
+	if s.gen != gen {
+		s.runMu.Unlock()
+		return
+	}
 	s.clearNames()
 	s.hostMissMu.Lock()
 	s.hostMissCount = make(map[string]int)
 	s.hostMissMu.Unlock()
-
-	go s.sameHostLoop(gen, bg)
 
 	s.state.Mu.Lock()
 	s.emailedARPKeys = make(map[string]time.Time)
 	s.emailedNDPKeys = make(map[string]time.Time)
 	s.emailedResolvedKeys = make(map[string]time.Time)
 	s.emailedFlipKeys = make(map[string]time.Time)
-	s.state.Mu.Unlock()
-
-	subs := append(s.snapshotSubnets(), s.snapshotSubnetsV6()...)
-	s.state.Mu.Lock()
 	s.state.Hosts = s.keptSSHLocked(s.state.Hosts, keptExcluded(s.state.Hosts, subs))
 	s.state.Conflicts = nil
 	s.state.DHCPServers = nil
@@ -718,6 +721,9 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.state.NDPAlerts = nil
 	s.state.IPMode = s.mode()
 	s.state.Mu.Unlock()
+	s.runMu.Unlock()
+
+	go s.sameHostLoop(gen, bg)
 
 	// Phase 1: Load OUI (0-5%)
 	s.setProgress(gen, "oui_loading", 0, 0)
@@ -732,7 +738,15 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			Vendors: make(map[string]string),
 		}
 	}
+	// A scan replaced while it loaded the database leaves the database of
+	// the scan that replaced it.
+	s.state.Mu.Lock()
+	if gen != s.dataGen {
+		s.state.Mu.Unlock()
+		return
+	}
 	s.ouiPtr.Store(ouiDB)
+	s.state.Mu.Unlock()
 	s.fillUnknownVendors(gen)
 	// Seed synthetic-identity MACs with real vendor OUIs so cross-subnet probes
 	// look like genuine devices rather than software-generated addresses.
