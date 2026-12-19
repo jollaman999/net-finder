@@ -421,13 +421,16 @@ func (db *OUIDatabase) loadCustomConfig() {
 }
 
 func (db *OUIDatabase) loadAPICache() {
-	path := apiCachePath()
-
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(apiCachePath())
 	if err != nil {
 		return
 	}
+	parseAPICache(data, db.apiCache)
+}
 
+// parseAPICache adds the prefixes and vendors listed in data, the contents
+// of api-cache.txt, to m.
+func parseAPICache(data []byte, m map[string]string) {
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -436,38 +439,69 @@ func (db *OUIDatabase) loadAPICache() {
 		}
 		fields := strings.SplitN(line, "\t", 2)
 		if len(fields) == 2 {
-			db.apiCache[strings.ToUpper(fields[0])] = fields[1]
+			m[strings.ToUpper(fields[0])] = fields[1]
 		}
 	}
 }
 
+// apiCacheFileMu serializes the saves of api-cache.txt. Each scan loads an
+// OUIDatabase of its own, and one replaced by a newer scan still finishes
+// the lookups queued on it, so several may save at once.
+var apiCacheFileMu sync.Mutex
+
+// saveAPICache adds the vendors db found online to api-cache.txt. What the
+// file holds already, saved by another OUIDatabase, is kept; db's own answer
+// wins for a prefix both have. The file is replaced whole by a rename, so a
+// reader never sees it half written.
 func (db *OUIDatabase) saveAPICache() {
 	db.apiMu.Lock()
-	defer db.apiMu.Unlock()
-
-	if len(db.apiCache) == 0 {
+	found := make(map[string]string, len(db.apiCache))
+	for prefix, vendor := range db.apiCache {
+		// A miss is remembered for this run only; persisting it would turn
+		// one failed request (network down, rate limit) into "Unknown" for
+		// good.
+		if vendor != "" {
+			found[prefix] = vendor
+		}
+	}
+	db.apiMu.Unlock()
+	if len(found) == 0 {
 		return
 	}
+
+	apiCacheFileMu.Lock()
+	defer apiCacheFileMu.Unlock()
 
 	path := apiCachePath()
 	dir := filepath.Dir(path)
 	os.MkdirAll(dir, 0755)
 
+	merged := make(map[string]string)
+	if data, err := os.ReadFile(path); err == nil {
+		parseAPICache(data, merged)
+	}
+	for prefix, vendor := range found {
+		merged[prefix] = vendor
+	}
+
 	var sb strings.Builder
 	sb.WriteString("# Auto-generated MAC Vendor API cache\n")
-	for prefix, vendor := range db.apiCache {
-		// A miss is remembered for this run only; persisting it would turn
-		// one failed request (network down, rate limit) into "Unknown" for
-		// good.
-		if vendor == "" {
-			continue
-		}
+	for prefix, vendor := range merged {
 		sb.WriteString(prefix)
 		sb.WriteString("\t")
 		sb.WriteString(vendor)
 		sb.WriteString("\n")
 	}
-	os.WriteFile(path, []byte(sb.String()), 0644)
+
+	tmp, err := os.CreateTemp(dir, ".api-cache-*.tmp")
+	if err != nil {
+		return
+	}
+	_, werr := tmp.WriteString(sb.String())
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil || os.Chmod(tmp.Name(), 0644) != nil || os.Rename(tmp.Name(), path) != nil {
+		os.Remove(tmp.Name())
+	}
 }
 
 // apiLookupMAC looks up the vendor of mac's prefix online and returns it, or
