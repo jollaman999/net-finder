@@ -86,7 +86,9 @@ func countProbeTokens(t *testing.T) *atomic.Int64 {
 
 // Once one port of an address answers, the port goroutines still waiting for
 // a token give up without one. They used to take a token each and only then
-// see the address was done, so a live address cost all fifteen.
+// see the address was done, so a live address cost all fifteen. As root the
+// ICMP sweep pings the loopback too, and when its reply comes first no port
+// probe takes a token at all.
 func TestL3ProbeLiveAddressTakesNoTokensAfterAnswer(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -106,18 +108,20 @@ func TestL3ProbeLiveAddressTakesNoTokensAfterAnswer(t *testing.T) {
 	}
 	got := tokens.Load()
 	t.Logf("a live address took %d probe tokens", got)
-	if got < 1 || got > 2 {
-		t.Fatalf("a live address took %d probe tokens, want 1 or 2", got)
+	least := int64(1)
+	if os.Geteuid() == 0 {
+		least = 0
+	}
+	if got < least || got > 2 {
+		t.Fatalf("a live address took %d probe tokens, want %d to 2", got, least)
 	}
 }
 
 // An address that answers nothing still gets every probe port, one token each.
 // The limited broadcast address fails each connect at once without a packet
-// leaving the host; as root the ICMP sweep would ping it, so that run skips.
+// leaving the host, and the ICMP sweep is stubbed so root sends no ping.
 func TestL3ProbeQuietAddressTakesATokenPerPort(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("as root the ICMP sweep would send a broadcast ping")
-	}
+	stubICMPSweep(t, func(context.Context, []net.IP, map[string]bool, time.Duration, func(string)) {})
 	tokens := countProbeTokens(t)
 	quiet := net.IPv4(255, 255, 255, 255)
 	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
@@ -126,5 +130,62 @@ func TestL3ProbeQuietAddressTakesATokenPerPort(t *testing.T) {
 	}
 	if got, want := tokens.Load(), int64(len(l3ProbePorts)); got != want {
 		t.Fatalf("a quiet address took %d probe tokens, want %d", got, want)
+	}
+}
+
+// stubICMPSweep puts sweep in place of the raw-socket ICMP sweep.
+func stubICMPSweep(t *testing.T, sweep func(context.Context, []net.IP, map[string]bool, time.Duration, func(string))) {
+	t.Helper()
+	orig := icmpSweep
+	icmpSweep = sweep
+	t.Cleanup(func() { icmpSweep = orig })
+}
+
+// An ICMP echo reply stops the port goroutines of that address that are still
+// waiting for a token, as a TCP answer does. They used to wait on until each
+// took a token, so as root (where the ping answers first) a live address cost
+// all fifteen. Here every port goroutine is held waiting, then the stubbed
+// sweep marks the address alive, then the hold is let go: only a goroutine
+// that missed the answer takes a token.
+func TestL3ProbeICMPAnswerStopsWaitingPortProbes(t *testing.T) {
+	var entered, taken atomic.Int64
+	allWaiting := make(chan struct{})
+	release := make(chan struct{})
+	orig := probeAcquire
+	probeAcquire = func(ctx context.Context) error {
+		// Like the real limiter, a done ctx wins over a token that is ready.
+		if entered.Add(1) == int64(len(l3ProbePorts)) {
+			close(allWaiting)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		taken.Add(1)
+		return nil
+	}
+	t.Cleanup(func() { probeAcquire = orig })
+
+	quiet := net.IPv4(192, 0, 2, 1) // TEST-NET-1; no goroutine gets to dial it
+	stubICMPSweep(t, func(_ context.Context, _ []net.IP, _ map[string]bool, _ time.Duration, markAlive func(string)) {
+		select {
+		case <-allWaiting:
+		case <-time.After(10 * time.Second):
+			t.Error("the port goroutines never all waited for a token")
+		}
+		markAlive(quiet.String())
+		close(release)
+	})
+
+	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
+	if !alive[quiet.String()] {
+		t.Fatalf("alive = %v, want the address the ping answered", alive)
+	}
+	if got := taken.Load(); got != 0 {
+		t.Fatalf("an address the ping answered took %d probe tokens, want 0", got)
 	}
 }

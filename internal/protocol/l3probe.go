@@ -25,6 +25,20 @@ var l3ProbePorts = []int{445, 139, 135, 3389, 22, 80, 443, 3306, 5432, 1433, 152
 // variable so tests can count the tokens taken.
 var probeAcquire = netutil.ProbeAcquireContext
 
+// icmpSweep pings the targets and marks those that reply alive, returning once
+// the replies had time to arrive or ctx is done. A variable so tests can stand
+// in for the raw socket.
+var icmpSweep = runICMPSweep
+
+// addrProbe is the port probing of one address: the ctx its port goroutines
+// wait and dial with, and how many workers share it (an address listed twice
+// may be on two workers at once).
+type addrProbe struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	refs   int
+}
+
 // L3ProbeScanStream discovers live hosts in routed (non-attached) subnets
 // using normal L3 traffic from our real source IP - TCP connects plus a
 // best-effort ICMP echo sweep. It never forges a source address, so it is
@@ -68,91 +82,38 @@ func l3Probe(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 		targetSet[ip.String()] = true
 	}
 	var mu sync.Mutex
+	// probing holds the cancel of the port probes running on each address, so
+	// an answer from any source, ICMP or TCP, stops the port goroutines of
+	// that address still waiting for a token.
+	probing := make(map[string]*addrProbe)
 	markAlive := func(ip string) {
 		mu.Lock()
 		first := !alive[ip]
 		alive[ip] = true
+		p := probing[ip]
 		mu.Unlock()
+		if p != nil {
+			p.cancel()
+		}
 		if first && onAlive != nil {
 			onAlive(ip)
 		}
 	}
 
-	// Best-effort ICMP echo sweep (requires raw-socket privilege; skipped if
-	// unavailable). Runs concurrently with the TCP probes.
+	// Best-effort ICMP echo sweep, run concurrently with the TCP probes.
 	var icmpWg sync.WaitGroup
-	icmpDone := make(chan struct{})
-	if c, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0"); err == nil {
-		icmpWg.Add(1)
-		go func() {
-			defer icmpWg.Done()
-			defer c.Close()
-			id := os.Getpid() & 0xffff
-
-			// Reader: mark echo-reply sources alive until icmpDone.
-			readerDone := make(chan struct{})
-			go func() {
-				defer close(readerDone)
-				buf := make([]byte, 1500)
-				for {
-					select {
-					case <-icmpDone:
-						return
-					default:
-					}
-					c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-					n, peer, err := c.ReadFrom(buf)
-					if err != nil {
-						continue
-					}
-					m, err := icmp.ParseMessage(1, buf[:n]) // 1 = ICMPv4
-					if err != nil {
-						continue
-					}
-					if m.Type != ipv4.ICMPTypeEchoReply {
-						continue
-					}
-					if echo, ok := m.Body.(*icmp.Echo); !ok || echo.ID != id {
-						continue
-					}
-					if ipAddr, ok := peer.(*net.IPAddr); ok && targetSet[ipAddr.IP.String()] {
-						markAlive(ipAddr.IP.String())
-					}
-				}
-			}()
-
-			for i, ip := range targets {
-				if netutil.Excluded(ip) {
-					continue
-				}
-				if netutil.ProbeAcquireContext(ctx) != nil {
-					break
-				}
-				wm := icmp.Message{
-					Type: ipv4.ICMPTypeEcho, Code: 0,
-					Body: &icmp.Echo{ID: id, Seq: i & 0xffff, Data: []byte("net-finder")},
-				}
-				b, err := wm.Marshal(nil)
-				if err != nil {
-					continue
-				}
-				c.WriteTo(b, &net.IPAddr{IP: ip})
-			}
-			// Give replies time to arrive, then stop the reader.
-			sleepContext(ctx, timeout)
-			close(icmpDone)
-			<-readerDone
-		}()
-	} else {
-		close(icmpDone)
-	}
+	icmpWg.Add(1)
+	go func() {
+		defer icmpWg.Done()
+		icmpSweep(ctx, targets, targetSet, timeout, markAlive)
+	}()
 
 	// TCP connect probes: a worker pool over the addresses, and on each
 	// address all the ports at once. Most addresses of a routed subnet are
 	// empty and answer nothing, so trying the ports one after another spent
 	// the timeout fifteen times an address and kept the probe well under the
 	// rate it may use. Every connection still takes a token of the global
-	// limit, and once one port answers the rest are given up.
+	// limit, and once a port or the ping answers the rest are given up.
 	tcpTimeout := 1 * time.Second
 	jobs := make(chan net.IP, 256)
 	var wg sync.WaitGroup
@@ -168,35 +129,51 @@ func l3Probe(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 			defer wg.Done()
 			for ip := range jobs {
 				ipStr := ip.String()
-				if isAlive(ipStr) || ctx.Err() != nil {
+				mu.Lock()
+				if alive[ipStr] || ctx.Err() != nil {
+					mu.Unlock()
 					continue
 				}
-				ctx, cancel := context.WithCancel(ctx)
+				p := probing[ipStr]
+				if p == nil {
+					p = &addrProbe{}
+					p.ctx, p.cancel = context.WithCancel(ctx)
+					probing[ipStr] = p
+				}
+				p.refs++
+				mu.Unlock()
 				var ports sync.WaitGroup
 				for _, port := range l3ProbePorts {
 					ports.Add(1)
 					go func(port int) {
 						defer ports.Done()
-						if probeAcquire(ctx) != nil || isAlive(ipStr) || netutil.Excluded(ip) {
+						if probeAcquire(p.ctx) != nil || isAlive(ipStr) || netutil.Excluded(ip) {
 							return
 						}
 						d := net.Dialer{Timeout: tcpTimeout}
-						conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ipStr, strconv.Itoa(port)))
+						conn, err := d.DialContext(p.ctx, "tcp", net.JoinHostPort(ipStr, strconv.Itoa(port)))
 						if err == nil {
 							conn.Close()
 							markAlive(ipStr)
-							cancel()
 							return
 						}
 						// A refused connection still proves the host is alive.
 						if strings.Contains(err.Error(), "refused") {
 							markAlive(ipStr)
-							cancel()
 						}
 					}(port)
 				}
 				ports.Wait()
-				cancel()
+				mu.Lock()
+				p.refs--
+				last := p.refs == 0
+				if last {
+					delete(probing, ipStr)
+				}
+				mu.Unlock()
+				if last {
+					p.cancel()
+				}
 			}
 		}()
 	}
@@ -210,9 +187,73 @@ feed:
 	}
 	close(jobs)
 	wg.Wait()
-
-	<-icmpDone
 	icmpWg.Wait()
 
 	return alive
+}
+
+// runICMPSweep is the ICMP echo sweep of l3Probe. It needs raw-socket
+// privilege and does nothing without it. Only replies from targetSet count.
+func runICMPSweep(ctx context.Context, targets []net.IP, targetSet map[string]bool, timeout time.Duration, markAlive func(ip string)) {
+	c, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	id := os.Getpid() & 0xffff
+
+	// Reader: mark echo-reply sources alive until icmpDone.
+	icmpDone := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		buf := make([]byte, 1500)
+		for {
+			select {
+			case <-icmpDone:
+				return
+			default:
+			}
+			c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			n, peer, err := c.ReadFrom(buf)
+			if err != nil {
+				continue
+			}
+			m, err := icmp.ParseMessage(1, buf[:n]) // 1 = ICMPv4
+			if err != nil {
+				continue
+			}
+			if m.Type != ipv4.ICMPTypeEchoReply {
+				continue
+			}
+			if echo, ok := m.Body.(*icmp.Echo); !ok || echo.ID != id {
+				continue
+			}
+			if ipAddr, ok := peer.(*net.IPAddr); ok && targetSet[ipAddr.IP.String()] {
+				markAlive(ipAddr.IP.String())
+			}
+		}
+	}()
+
+	for i, ip := range targets {
+		if netutil.Excluded(ip) {
+			continue
+		}
+		if netutil.ProbeAcquireContext(ctx) != nil {
+			break
+		}
+		wm := icmp.Message{
+			Type: ipv4.ICMPTypeEcho, Code: 0,
+			Body: &icmp.Echo{ID: id, Seq: i & 0xffff, Data: []byte("net-finder")},
+		}
+		b, err := wm.Marshal(nil)
+		if err != nil {
+			continue
+		}
+		c.WriteTo(b, &net.IPAddr{IP: ip})
+	}
+	// Give replies time to arrive, then stop the reader.
+	sleepContext(ctx, timeout)
+	close(icmpDone)
+	<-readerDone
 }
