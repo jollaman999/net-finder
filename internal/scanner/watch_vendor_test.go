@@ -121,8 +121,8 @@ func TestWatchHostMailsNameOnlineVendor(t *testing.T) {
 	_, v6, _ := net.ParseCIDR("2001:db8::/64")
 	s.subnetsV6 = []*net.IPNet{v6}
 
-	s.ingestObserved(0, map[string]string{"192.0.2.40": "00:1b:21:00:00:40"}, map[string][]string{})
-	s.ingestObserved(0, map[string]string{"192.0.2.41": "00:11:22:00:00:41"}, map[string][]string{})
+	s.ingestObserved(0, nil, map[string]string{"192.0.2.40": "00:1b:21:00:00:40"}, map[string][]string{})
+	s.ingestObserved(0, nil, map[string]string{"192.0.2.41": "00:11:22:00:00:41"}, map[string][]string{})
 	s.ingestObservedV6(0, map[string]string{"2001:db8::42": "00:1b:21:00:00:42"}, map[string][]string{})
 
 	time.Sleep(300 * time.Millisecond)

@@ -18,7 +18,7 @@ func TestL3ProbeCallsOnAliveOncePerHost(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
 	lo := net.IPv4(127, 0, 0, 1)
-	alive := l3Probe([]net.IP{lo, lo}, 100*time.Millisecond, func(ip string) {
+	alive := l3Probe(context.Background(), []net.IP{lo, lo}, 100*time.Millisecond, func(ip string) {
 		mu.Lock()
 		calls[ip]++
 		mu.Unlock()
@@ -40,7 +40,7 @@ func TestL3ProbeCallsOnAliveOncePerHost(t *testing.T) {
 func TestL3ProbeTriesThePortsOfAnAddressAtOnce(t *testing.T) {
 	quiet := net.IPv4(192, 0, 2, 1) // TEST-NET-1: nothing answers there
 	start := time.Now()
-	alive := l3Probe([]net.IP{quiet}, 10*time.Millisecond, nil)
+	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
 	if took := time.Since(start); took > 4*time.Second {
 		t.Fatalf("probing one quiet address took %v, want about the 1s connect timeout", took)
 	}
@@ -59,7 +59,7 @@ func TestL3ProbeSkipsExcludedAddresses(t *testing.T) {
 	netutil.SetExcludeRules(r)
 	t.Cleanup(func() { netutil.SetExcludeRules(nil) })
 	called := false
-	alive := l3Probe([]net.IP{net.IPv4(127, 0, 0, 1)}, 10*time.Millisecond, func(string) { called = true })
+	alive := l3Probe(context.Background(), []net.IP{net.IPv4(127, 0, 0, 1)}, 10*time.Millisecond, func(string) { called = true })
 	if len(alive) != 0 || called {
 		t.Fatalf("alive = %v, onAlive called %v; want the excluded loopback left alone", alive, called)
 	}
@@ -100,7 +100,7 @@ func TestL3ProbeLiveAddressTakesNoTokensAfterAnswer(t *testing.T) {
 	tokens := countProbeTokens(t)
 
 	lo := net.IPv4(127, 0, 0, 1)
-	alive := l3Probe([]net.IP{lo}, 10*time.Millisecond, nil)
+	alive := l3Probe(context.Background(), []net.IP{lo}, 10*time.Millisecond, nil)
 	if !alive[lo.String()] {
 		t.Fatalf("alive = %v, want the loopback", alive)
 	}
@@ -120,7 +120,7 @@ func TestL3ProbeQuietAddressTakesATokenPerPort(t *testing.T) {
 	}
 	tokens := countProbeTokens(t)
 	quiet := net.IPv4(255, 255, 255, 255)
-	alive := l3Probe([]net.IP{quiet}, 10*time.Millisecond, nil)
+	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
 	if alive[quiet.String()] {
 		t.Fatalf("alive = %v, want nothing", alive)
 	}

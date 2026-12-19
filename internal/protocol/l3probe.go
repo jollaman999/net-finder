@@ -33,8 +33,9 @@ var probeAcquire = netutil.ProbeAcquireContext
 // alive IPs (MAC is unknowable across a router), and calls onAlive (when not
 // nil) with each live IP as soon as it answers, once per IP, so the caller can
 // list hosts while the rest of the subnets are still being probed. onAlive is
-// called from several goroutines at once and must not block.
-func L3ProbeScanStream(subnets []*net.IPNet, localIP net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
+// called from several goroutines at once and must not block. Once ctx is done
+// no further probe is sent and it returns what has answered so far.
+func L3ProbeScanStream(ctx context.Context, subnets []*net.IPNet, localIP net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
 	// Collect targets from remote subnets only (defensive: skip attached ones).
 	var targets []net.IP
 	for _, sn := range subnets {
@@ -43,17 +44,17 @@ func L3ProbeScanStream(subnets []*net.IPNet, localIP net.IP, timeout time.Durati
 		}
 		targets = append(targets, netutil.ExpandCIDR(sn)...)
 	}
-	return l3Probe(targets, timeout, onAlive)
+	return l3Probe(ctx, targets, timeout, onAlive)
 }
 
 // L3ProbeIPs probes a specific set of IPs for liveness via routed TCP connects
 // and a best-effort ICMP echo sweep, from our real source IP. Used both for
 // initial remote discovery and for cheap re-verification of known remote hosts.
 func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
-	return l3Probe(targets, timeout, nil)
+	return l3Probe(context.Background(), targets, timeout, nil)
 }
 
-func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
+func l3Probe(ctx context.Context, targets []net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
 	targets = netutil.FilterExcluded(targets)
 	alive := make(map[string]bool)
 	if len(targets) == 0 {
@@ -124,7 +125,9 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 				if netutil.Excluded(ip) {
 					continue
 				}
-				netutil.ProbeAcquire()
+				if netutil.ProbeAcquireContext(ctx) != nil {
+					break
+				}
 				wm := icmp.Message{
 					Type: ipv4.ICMPTypeEcho, Code: 0,
 					Body: &icmp.Echo{ID: id, Seq: i & 0xffff, Data: []byte("net-finder")},
@@ -136,7 +139,7 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 				c.WriteTo(b, &net.IPAddr{IP: ip})
 			}
 			// Give replies time to arrive, then stop the reader.
-			time.Sleep(timeout)
+			sleepContext(ctx, timeout)
 			close(icmpDone)
 			<-readerDone
 		}()
@@ -165,10 +168,10 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 			defer wg.Done()
 			for ip := range jobs {
 				ipStr := ip.String()
-				if isAlive(ipStr) {
+				if isAlive(ipStr) || ctx.Err() != nil {
 					continue
 				}
-				ctx, cancel := context.WithCancel(context.Background())
+				ctx, cancel := context.WithCancel(ctx)
 				var ports sync.WaitGroup
 				for _, port := range l3ProbePorts {
 					ports.Add(1)
@@ -197,8 +200,13 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 			}
 		}()
 	}
+feed:
 	for _, ip := range targets {
-		jobs <- ip
+		select {
+		case jobs <- ip:
+		case <-ctx.Done():
+			break feed
+		}
 	}
 	close(jobs)
 	wg.Wait()

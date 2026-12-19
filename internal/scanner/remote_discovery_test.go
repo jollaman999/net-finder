@@ -1,7 +1,9 @@
 package scanner
 
 import (
+	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,7 +50,7 @@ func TestRemoteHostsListedWhileTheProbeRuns(t *testing.T) {
 	routedSubnets = func(string) []*net.IPNet { return remote }
 	first, second := net.IPv4(192, 0, 2, 7).String(), net.IPv4(192, 0, 2, 9).String()
 	listedEarly := make(chan bool, 1)
-	l3ProbeStream = func(_ []*net.IPNet, _ net.IP, _ time.Duration, onAlive func(string)) map[string]bool {
+	l3ProbeStream = func(_ context.Context, _ []*net.IPNet, _ net.IP, _ time.Duration, onAlive func(string)) map[string]bool {
 		onAlive(first)
 		seen := false
 		for i := 0; i < 100 && !seen; i++ {
@@ -62,7 +64,7 @@ func TestRemoteHostsListedWhileTheProbeRuns(t *testing.T) {
 		return map[string]bool{first: true, second: true}
 	}
 
-	s.discoverRemote(0, remote)
+	s.discoverRemote(context.Background(), 0, remote)
 	if !<-listedEarly {
 		t.Fatal("the first host was not listed while the probe went on")
 	}
@@ -72,6 +74,66 @@ func TestRemoteHostsListedWhileTheProbeRuns(t *testing.T) {
 	}
 	if !got[first] || !got[second] || len(got) != 2 {
 		t.Fatalf("hosts after the probe = %v, want %s and %s", got, first, second)
+	}
+}
+
+// The sweep of a subnet learned in the background used to go on probing
+// through every address after Stop, and to report a background scan for
+// seconds after it. The probe is handed the generation's stop now: nothing is
+// sent after Stop, and the sweep ends with it.
+func TestStopEndsTheSweepOfALearnedSubnet(t *testing.T) {
+	s := loopbackScanner(t)
+	s.localIP = net.IPv4(192, 0, 2, 5).To4()
+	routed := cidr(t, net.IPv4(198, 51, 100, 0), 24)
+	oldFlush, oldRouted, oldProbe := l3FlushEvery, routedSubnets, l3ProbeStream
+	t.Cleanup(func() { l3FlushEvery, routedSubnets, l3ProbeStream = oldFlush, oldRouted, oldProbe })
+	l3FlushEvery = 50 * time.Millisecond
+	routedSubnets = func(string) []*net.IPNet { return []*net.IPNet{routed} }
+	// Stand-in for the probe: one address every 10ms across the subnet, as
+	// the real one walks its targets under the probe limit, until ctx is done.
+	var sent atomic.Int64
+	l3ProbeStream = func(ctx context.Context, _ []*net.IPNet, _ net.IP, _ time.Duration, _ func(string)) map[string]bool {
+		for i := 1; i < 255 && ctx.Err() == nil; i++ {
+			sent.Add(1)
+			time.Sleep(10 * time.Millisecond)
+		}
+		return nil
+	}
+
+	s.runMu.Lock()
+	s.gen, s.active, s.running = 1, true, true
+	s.stopCh, s.bgStopCh = make(chan struct{}), make(chan struct{})
+	bg := s.bgStopCh
+	s.runMu.Unlock()
+	s.state.Mu.Lock()
+	s.dataGen = 1
+	s.state.Mu.Unlock()
+
+	done := make(chan struct{})
+	go func() { s.sweepSubnets(1, bg, []*net.IPNet{routed}); close(done) }()
+	time.Sleep(200 * time.Millisecond)
+	s.Stop()
+	atStop, stoppedAt := sent.Load(), time.Now()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the sweep did not end within 2s of Stop")
+	}
+	ended := time.Since(stoppedAt)
+	time.Sleep(100 * time.Millisecond)
+	after := sent.Load()
+	t.Logf("sent before Stop %d, after %d; sweep ended %v after Stop", atStop, after, ended)
+	if atStop == 0 {
+		t.Fatal("nothing was sent before Stop; the test proves nothing")
+	}
+	if after-atStop > 1 {
+		t.Errorf("%d addresses probed after Stop, want at most 1", after-atStop)
+	}
+	if ended > 500*time.Millisecond {
+		t.Errorf("the sweep ended %v after Stop, want within 500ms", ended)
+	}
+	if s.bgScanning() {
+		t.Error("a background scan is still reported after the sweep ended")
 	}
 }
 
@@ -110,6 +172,45 @@ func TestARPRebuildKeepsHostsTheL3ProbeListed(t *testing.T) {
 	}
 	if !got[routed] || !got[answered.String()] || got[stale] {
 		t.Fatalf("hosts after the ARP rebuild = %v, want %s kept, %s added and %s dropped", got, routed, answered, stale)
+	}
+}
+
+// The ARP scan of a stopped scan ends with the answers of part of its
+// subnets. Those are added to the host list; rebuilding the list from them
+// dropped the hosts not reached yet. A finished scan still rebuilds it.
+func TestStoppedARPScanAddsToTheHostList(t *testing.T) {
+	listed := net.IPv4(192, 0, 2, 30).String()
+	answered := net.IPv4(192, 0, 2, 31)
+	for _, tc := range []struct {
+		name       string
+		stopped    bool
+		keepListed bool
+	}{
+		{"stopped", true, true},
+		{"finished", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := loopbackScanner(t)
+			old := resolveHostnamesFn
+			resolveHostnamesFn = func([]string) []models.HostnameEntry { return nil }
+			t.Cleanup(func() { resolveHostnamesFn = old })
+			s.addHosts(0, []models.HostEntry{{IP: listed, MAC: "02:00:00:00:00:30", IPVersion: 4}})
+			res := protocol.NewARPResult()
+			res.Add(answered, net.HardwareAddr{2, 0, 0, 0, 0, 0x31})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.stopped {
+				cancel()
+			}
+			s.applyARPScan(ctx, 0, res)
+			got := map[string]bool{}
+			for _, h := range s.GetHosts() {
+				got[h.IP] = true
+			}
+			if !got[answered.String()] || got[listed] != tc.keepListed {
+				t.Fatalf("hosts = %v, want %s listed and %s kept = %v", got, answered, listed, tc.keepListed)
+			}
+		})
 	}
 }
 

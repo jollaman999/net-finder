@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -363,6 +364,22 @@ func closed(ch <-chan struct{}) bool {
 	default:
 		return false
 	}
+}
+
+// stopContext returns a context that is done once stop is closed or cancel is
+// called. A nil stop never closes.
+func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
 }
 
 // writeResult runs write under state.Mu when generation gen's results are
@@ -736,6 +753,8 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
+			ctx, cancel := stopContext(stop)
+			defer cancel()
 			subs := s.snapshotSubnets()
 			// Subnets behind a router are probed at L3 from the start, beside
 			// the ARP scan: neither needs the other, and they used to wait
@@ -747,17 +766,17 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				routedWg.Add(1)
 				go func() {
 					defer routedWg.Done()
-					s.probeRemoteSubnets(gen, behindRouter)
+					s.probeRemoteSubnets(ctx, gen, behindRouter)
 				}()
 			}
-			result, err := protocol.ARPScan(s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
+			result, err := protocol.ARPScan(ctx, s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
 			if err != nil {
 				logx.Errorf("ARP scan failed: %v", err)
 			} else {
-				s.processARPResults(gen, result)
+				s.applyARPScan(ctx, gen, result)
 			}
 			// Remote subnets: discover via L3 probes, never ARP spoofing.
-			s.probeRemoteSubnets(gen, onLink)
+			s.probeRemoteSubnets(ctx, gen, onLink)
 			routedWg.Wait()
 			s.setProgress(gen, "scan_arp_done", 30, len(s.GetHosts()))
 		}()
@@ -1073,6 +1092,17 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		return
 	}
 	s.lookupScanVendors(gen, hostIPs(sorted), unknown, m)
+}
+
+// applyARPScan puts the result of the scan phase's ARP scan in the host list.
+// A scan cut short by Stop has the answers of part of the subnets only, so
+// they are added to the list rather than rebuilding it from them.
+func (s *Scanner) applyARPScan(ctx context.Context, gen uint64, result *protocol.ARPResult) {
+	if ctx.Err() != nil {
+		s.mergeARPResult(gen, result)
+		return
+	}
+	s.processARPResults(gen, result)
 }
 
 // filterRealConflicts returns only the entries classified as genuine conflicts.
@@ -1803,7 +1833,7 @@ func (s *Scanner) arpForHostnames() []models.HostEntry {
 		return nil
 	}
 	logx.Infof("starting internal ARP scan for hostname resolution")
-	result, err := protocol.ARPScan(s.iface, localIP, s.localMAC, subnets, 3*time.Second)
+	result, err := protocol.ARPScan(context.Background(), s.iface, localIP, s.localMAC, subnets, 3*time.Second)
 	if err != nil {
 		logx.Errorf("ARP scan for hostnames failed: %v", err)
 		return nil
@@ -1931,7 +1961,8 @@ func (s *Scanner) mayLearnSubnet(version, pending int) bool {
 //
 // baseline (owned by the calling backgroundARPMonitor goroutine) is updated in
 // place so subsequent monitor cycles track the newly-learned hosts for spoofing.
-func (s *Scanner) ingestObserved(gen uint64, observed map[string]string, baseline map[string][]string) {
+// The sweep of a new subnet ends once bg is closed.
+func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[string]string, baseline map[string][]string) {
 	if len(observed) == 0 {
 		return
 	}
@@ -2027,7 +2058,7 @@ func (s *Scanner) ingestObserved(gen uint64, observed map[string]string, baselin
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new subnet via passive ARP: %s", sn)
 		}
-		go s.sweepSubnets(gen, newSubnets)
+		go s.sweepSubnets(gen, bg, newSubnets)
 	}
 
 	// Add passively-observed hosts (subnet label may have just been learned).
@@ -2273,13 +2304,16 @@ func (s *Scanner) monitorVendorFound(gen uint64, macs []string, vendor string) {
 
 // sweepSubnets discovers hosts in newly-learned subnets and merges them into the
 // host list additively. Attached subnets use ARP; remote (routed) subnets use
-// L3 probes - never spoofed cross-subnet ARP.
-func (s *Scanner) sweepSubnets(gen uint64, subnets []*net.IPNet) {
+// L3 probes - never spoofed cross-subnet ARP. It sends nothing more once bg is
+// closed.
+func (s *Scanner) sweepSubnets(gen uint64, bg <-chan struct{}, subnets []*net.IPNet) {
 	if s.localIP == nil || len(subnets) == 0 {
 		return
 	}
 	s.bgScanBegin()
 	defer s.bgScanEnd()
+	ctx, cancel := stopContext(bg)
+	defer cancel()
 
 	var attached, remote []*net.IPNet
 	for _, sn := range subnets {
@@ -2290,29 +2324,29 @@ func (s *Scanner) sweepSubnets(gen uint64, subnets []*net.IPNet) {
 		}
 	}
 	if len(attached) > 0 {
-		if result, err := protocol.ARPScan(s.iface, s.localIP, s.localMAC, attached, 3*time.Second); err == nil {
+		if result, err := protocol.ARPScan(ctx, s.iface, s.localIP, s.localMAC, attached, 3*time.Second); err == nil {
 			s.mergeARPResult(gen, result)
 		} else {
 			logx.Errorf("new-subnet ARP sweep failed: %v", err)
 		}
 	}
 	if len(remote) > 0 {
-		s.discoverRemote(gen, remote)
+		s.discoverRemote(ctx, gen, remote)
 	}
 }
 
 // harvestRemoteMACs ARP-scans L2-reachable secondary subnets (Case A) from
 // per-subnet synthetic identities and merges the recovered IP->MAC pairs.
 // discoverRemote leaves out the subnets behind a router, which never answer.
-func (s *Scanner) harvestRemoteMACs(gen uint64, remote []*net.IPNet) {
-	if res := protocol.HarvestRemoteMACs(s.iface, remote, s.localIP, s.subnetIDs, 3*time.Second); res != nil {
+func (s *Scanner) harvestRemoteMACs(ctx context.Context, gen uint64, remote []*net.IPNet) {
+	if res := protocol.HarvestRemoteMACs(ctx, s.iface, remote, s.localIP, s.subnetIDs, 3*time.Second); res != nil {
 		s.mergeARPResult(gen, res)
 	}
 }
 
 // probeRemoteSubnets discovers hosts in the routed (non-attached) subnets of the
 // given list via L3 probes and merges them.
-func (s *Scanner) probeRemoteSubnets(gen uint64, subnets []*net.IPNet) {
+func (s *Scanner) probeRemoteSubnets(ctx context.Context, gen uint64, subnets []*net.IPNet) {
 	if s.localIP == nil {
 		return
 	}
@@ -2326,7 +2360,7 @@ func (s *Scanner) probeRemoteSubnets(gen uint64, subnets []*net.IPNet) {
 		return
 	}
 	s.bgScanBegin()
-	s.discoverRemote(gen, remote)
+	s.discoverRemote(ctx, gen, remote)
 	s.bgScanEnd()
 }
 
@@ -2346,9 +2380,11 @@ var (
 // probe by a minute a subnet. The L3 probe then sweeps them all, and the hosts
 // it finds are listed every l3FlushEvery as they answer rather than once it
 // has gone through every subnet. New hosts are mailed in one alert at the end.
-func (s *Scanner) discoverRemote(gen uint64, remote []*net.IPNet) {
+// Once ctx is done neither sends anything more; what has answered by then is
+// still listed.
+func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.IPNet) {
 	if harvest := harvestTargets(remote, routedSubnets(s.iface.Name)); len(harvest) > 0 {
-		s.harvestRemoteMACs(gen, harvest)
+		s.harvestRemoteMACs(ctx, gen, harvest)
 	}
 
 	var mu sync.Mutex
@@ -2382,7 +2418,7 @@ func (s *Scanner) discoverRemote(gen uint64, remote []*net.IPNet) {
 			}
 		}
 	}()
-	l3ProbeStream(remote, s.localIP, 3*time.Second, func(ip string) {
+	l3ProbeStream(ctx, remote, s.localIP, 3*time.Second, func(ip string) {
 		mu.Lock()
 		pending = append(pending, ip)
 		mu.Unlock()
@@ -3721,7 +3757,7 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 		backoff.ok("ARP monitor")
 
 		// Passively learn newly-appeared hosts and subnets from observed traffic.
-		s.ingestObserved(gen, observed, baseline)
+		s.ingestObserved(gen, bg, observed, baseline)
 
 		if len(alerts) > 0 {
 			var alertMACs []string

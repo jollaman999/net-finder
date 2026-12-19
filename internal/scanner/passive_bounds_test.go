@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"net"
 	"testing"
 	"time"
@@ -44,7 +45,7 @@ func TestPassiveLearningIsBounded(t *testing.T) {
 		return []*net.IPNet{{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}}
 	}
 	probed := make(chan struct{}, 1)
-	l3ProbeStream = func([]*net.IPNet, net.IP, time.Duration, func(string)) map[string]bool {
+	l3ProbeStream = func(context.Context, []*net.IPNet, net.IP, time.Duration, func(string)) map[string]bool {
 		select {
 		case probed <- struct{}{}:
 		default:
@@ -59,7 +60,7 @@ func TestPassiveLearningIsBounded(t *testing.T) {
 	for i := 0; i < 10; i++ { // private senders in ten /24s
 		observed[net.IPv4(10, 77, byte(i), 9).String()] = senderMAC(2000 + i)
 	}
-	s.ingestObserved(0, observed, map[string][]string{})
+	s.ingestObserved(0, nil, observed, map[string][]string{})
 	waitSignal(t, probed, "the sweep of the learned subnets")
 	if !waitUntil(5*time.Second, func() bool { return !s.bgScanning() }) {
 		t.Fatal("the sweep of the learned subnets did not end")
@@ -90,11 +91,11 @@ func TestPassiveHostsPerWindowBounded(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		observed[net.IPv4(10, 9, byte(1+i/200), byte(1+i%200)).String()] = senderMAC(i)
 	}
-	s.ingestObserved(0, observed, map[string][]string{})
+	s.ingestObserved(0, nil, observed, map[string][]string{})
 	if n := len(s.GetHosts()); n != maxNewHostsWindow {
 		t.Fatalf("%d hosts listed in one window, want %d", n, maxNewHostsWindow)
 	}
-	s.ingestObserved(0, observed, map[string][]string{})
+	s.ingestObserved(0, nil, observed, map[string][]string{})
 	if n := len(s.GetHosts()); n != 2*maxNewHostsWindow {
 		t.Fatalf("%d hosts after two windows, want %d", n, 2*maxNewHostsWindow)
 	}
@@ -140,7 +141,7 @@ func TestOldScanWritesNothingIntoTheNewOne(t *testing.T) {
 	s.state.Mu.Unlock()
 
 	old := uint64(1)
-	s.ingestObserved(old, map[string]string{"192.0.2.7": senderMAC(7)}, map[string][]string{})
+	s.ingestObserved(old, nil, map[string]string{"192.0.2.7": senderMAC(7)}, map[string][]string{})
 	if got := s.addHosts(old, []models.HostEntry{{IP: "192.0.2.8", IPVersion: 4}}); got != nil {
 		t.Errorf("old scan added hosts %v", got)
 	}
@@ -150,7 +151,7 @@ func TestOldScanWritesNothingIntoTheNewOne(t *testing.T) {
 	if hosts := s.GetHosts(); len(hosts) != 0 {
 		t.Fatalf("new scan's hosts = %v, want none", hosts)
 	}
-	s.ingestObserved(2, map[string]string{"192.0.2.7": senderMAC(7)}, map[string][]string{})
+	s.ingestObserved(2, nil, map[string]string{"192.0.2.7": senderMAC(7)}, map[string][]string{})
 	if hosts := s.GetHosts(); len(hosts) != 1 {
 		t.Fatalf("current scan's own write lost: %v", hosts)
 	}

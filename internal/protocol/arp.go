@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"sync"
@@ -99,7 +100,10 @@ func DiscoverSubnets(iface *net.Interface, duration time.Duration) ([]*net.IPNet
 	return subnets, nil
 }
 
-func ARPScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, subnets []*net.IPNet, timeout time.Duration) (*ARPResult, error) {
+// ARPScan sweeps the subnets this host is attached to with ARP requests from
+// localIP. Once ctx is done it sends nothing more and returns what has
+// answered so far.
+func ARPScan(ctx context.Context, iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, subnets []*net.IPNet, timeout time.Duration) (*ARPResult, error) {
 	sock, err := netutil.NewRawSocket(iface.Name)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open socket: %v", err)
@@ -120,7 +124,7 @@ func ARPScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, su
 		readARPResponses(sock, result, done)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	sleepContext(ctx, 100*time.Millisecond)
 
 	// ARP is L2-local: only scan subnets we are directly attached to, and always
 	// use our real source IP. Never synthesize a foreign in-subnet source - that
@@ -140,16 +144,14 @@ func ARPScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, su
 		return result, nil
 	}
 
-	// Round 1: full sweep (globally rate-limited to stay under DAI thresholds)
-	for _, ip := range targets {
-		netutil.ARPAcquire()
-		sendARPRequest(sock, iface, localIP, localMAC, ip)
-	}
+	send := func(ip net.IP) { sendARPRequest(sock, iface, localIP, localMAC, ip) }
 
-	time.Sleep(timeout)
+	// Round 1: full sweep (globally rate-limited to stay under DAI thresholds)
+	sendEach(ctx, targets, send)
+	sleepContext(ctx, timeout)
 
 	// Rounds 2-3: retry missing IPs
-	for retry := 0; retry < 2; retry++ {
+	for retry := 0; retry < 2 && ctx.Err() == nil; retry++ {
 		var missing []net.IP
 		result.Mu.Lock()
 		for _, ip := range targets {
@@ -163,16 +165,15 @@ func ARPScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, su
 			break
 		}
 
-		for _, ip := range missing {
-			netutil.ARPAcquire()
-			sendARPRequest(sock, iface, localIP, localMAC, ip)
-		}
-
-		time.Sleep(2 * time.Second)
+		sendEach(ctx, missing, send)
+		sleepContext(ctx, 2*time.Second)
 	}
 
 	close(done)
 	wg.Wait()
+	if ctx.Err() != nil {
+		return result, nil
+	}
 
 	// Phase 3: ICMP fallback for hosts that didn't respond to ARP
 	var finalMissing []net.IP
@@ -206,7 +207,7 @@ func ARPScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, su
 			}
 		}
 		result.Mu.Unlock()
-		icmpFallbackScan(iface, localIP, localMAC, subnets, finalMissing, result, gwMACs)
+		icmpFallbackScan(ctx, iface, localIP, localMAC, subnets, finalMissing, result, gwMACs)
 	}
 
 	return result, nil
@@ -296,6 +297,43 @@ func ProbeIPs(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, s
 	close(done)
 	wg.Wait()
 	return result, nil
+}
+
+// arpAcquire waits for a token of the global ARP limit and reports whether
+// ctx was done before or while it waited. A variable so tests can count the
+// tokens taken.
+var arpAcquire = func(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	netutil.ARPAcquire()
+	return ctx.Err()
+}
+
+// sendEach hands the addresses to send one at a time, each after a token of
+// the global ARP limit, and stops once ctx is done. It reports whether it got
+// through them all.
+func sendEach(ctx context.Context, ips []net.IP, send func(net.IP)) bool {
+	for _, ip := range ips {
+		if arpAcquire(ctx) != nil {
+			return false
+		}
+		send(ip)
+	}
+	return true
+}
+
+// sleepContext waits for d or until ctx is done, and reports whether it
+// waited the whole of d.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // resolveGatewaysViaKernel takes the gateways out of targets and records
@@ -407,7 +445,7 @@ func readARPResponses(sock *netutil.RawSocket, result *ARPResult, done <-chan st
 
 // icmpFallbackScan sends ICMP echo requests to hosts that didn't respond to ARP
 // and captures any resulting traffic in promiscuous mode to extract their MACs.
-func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, subnets []*net.IPNet, missing []net.IP, result *ARPResult, gwMACs map[string]bool) {
+func icmpFallbackScan(ctx context.Context, iface *net.Interface, localIP net.IP, localMAC net.HardwareAddr, subnets []*net.IPNet, missing []net.IP, result *ARPResult, gwMACs map[string]bool) {
 	missing = netutil.FilterExcluded(missing)
 	if len(missing) == 0 {
 		return
@@ -509,13 +547,11 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 
 	broadcastMAC := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
-	// Round 1: send ICMP echo via broadcast MAC (rate-limited, real source IP)
-	for _, ip := range missing {
-		netutil.ARPAcquire()
-		sendICMPEcho(sock, localIP, localMAC, broadcastMAC, ip)
-	}
+	echo := func(ip net.IP) { sendICMPEcho(sock, localIP, localMAC, broadcastMAC, ip) }
 
-	time.Sleep(3 * time.Second)
+	// Round 1: send ICMP echo via broadcast MAC (rate-limited, real source IP)
+	sendEach(ctx, missing, echo)
+	sleepContext(ctx, 3*time.Second)
 
 	// Round 2: retry remaining via broadcast MAC
 	var stillMissing []net.IP
@@ -525,12 +561,9 @@ func icmpFallbackScan(iface *net.Interface, localIP net.IP, localMAC net.Hardwar
 		}
 	}
 
-	if len(stillMissing) > 0 {
-		for _, ip := range stillMissing {
-			netutil.ARPAcquire()
-			sendICMPEcho(sock, localIP, localMAC, broadcastMAC, ip)
-		}
-		time.Sleep(2 * time.Second)
+	if len(stillMissing) > 0 && ctx.Err() == nil {
+		sendEach(ctx, stillMissing, echo)
+		sleepContext(ctx, 2*time.Second)
 	}
 
 	close(done)

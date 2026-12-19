@@ -318,7 +318,7 @@ func TestWatchNamesOneLookupAtATime(t *testing.T) {
 		go func() {
 			defer ingests.Done()
 			defer close(done)
-			s.ingestObserved(0, map[string]string{ip: fmt.Sprintf("02:00:00:00:00:%02x", 80+i)}, map[string][]string{})
+			s.ingestObserved(0, nil, map[string]string{ip: fmt.Sprintf("02:00:00:00:00:%02x", 80+i)}, map[string][]string{})
 		}()
 		waitSignal(t, done, "the watch to take "+ip)
 	}
