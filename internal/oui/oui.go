@@ -56,6 +56,40 @@ var extendedOUIURLs = []struct {
 
 const ouiMaxAge = 7 * 24 * time.Hour
 
+// ouiRetryDelay is how long a stale cache is used as it is after its
+// download failed, before the download is tried again.
+const ouiRetryDelay = 6 * time.Hour
+
+var (
+	ouiNow       = time.Now
+	ouiRetryMu   sync.Mutex
+	ouiRetryNext = map[string]time.Time{}
+)
+
+// refreshDue reports whether the stale cache at path may be downloaded
+// again, that is no failed download of it is waiting out ouiRetryDelay.
+func refreshDue(path string) bool {
+	ouiRetryMu.Lock()
+	defer ouiRetryMu.Unlock()
+	next, ok := ouiRetryNext[path]
+	return !ok || !ouiNow().Before(next)
+}
+
+// refreshFailed records that the download for the stale cache at path
+// failed, so it is not tried again before ouiRetryDelay has passed.
+func refreshFailed(path string) {
+	ouiRetryMu.Lock()
+	ouiRetryNext[path] = ouiNow().Add(ouiRetryDelay)
+	ouiRetryMu.Unlock()
+}
+
+// refreshDone forgets a failed download for the cache at path.
+func refreshDone(path string) {
+	ouiRetryMu.Lock()
+	delete(ouiRetryNext, path)
+	ouiRetryMu.Unlock()
+}
+
 func ouiCachePath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -126,7 +160,7 @@ func (db *OUIDatabase) loadIEEE() error {
 	cachePath := ouiCachePath()
 
 	if info, err := os.Stat(cachePath); err == nil {
-		if time.Since(info.ModTime()) < ouiMaxAge {
+		if time.Since(info.ModTime()) < ouiMaxAge || !refreshDue(cachePath) {
 			return db.parseIEEEFile(cachePath)
 		}
 	}
@@ -134,10 +168,12 @@ func (db *OUIDatabase) loadIEEE() error {
 	data, err := downloadOUI()
 	if err != nil {
 		if _, statErr := os.Stat(cachePath); statErr == nil {
+			refreshFailed(cachePath)
 			return db.parseIEEEFile(cachePath)
 		}
 		return err
 	}
+	refreshDone(cachePath)
 
 	dir := filepath.Dir(cachePath)
 	if mkErr := os.MkdirAll(dir, 0755); mkErr == nil {
@@ -171,7 +207,14 @@ func (db *OUIDatabase) loadExtendedIEEE() {
 		// cache when the download below does not work out.
 		useStale := func() {
 			if data, err := os.ReadFile(cachePath); err == nil {
+				refreshFailed(cachePath)
 				db.parseIEEEData(data)
+			}
+		}
+		if !refreshDue(cachePath) {
+			if data, err := os.ReadFile(cachePath); err == nil {
+				db.parseIEEEData(data)
+				continue
 			}
 		}
 
@@ -199,6 +242,7 @@ func (db *OUIDatabase) loadExtendedIEEE() {
 			continue
 		}
 
+		refreshDone(cachePath)
 		os.MkdirAll(cacheDir, 0755)
 		os.WriteFile(cachePath, data, 0644)
 
