@@ -38,43 +38,81 @@ func NewLimiter(perSec int) *Limiter {
 }
 
 func (l *Limiter) run(perSec int) {
-	interval, perTick := tickParams(perSec)
-	t := time.NewTicker(interval)
+	t := time.NewTicker(tickInterval(perSec))
 	defer t.Stop()
+	var credit refill
+	last := time.Now()
 	for {
 		select {
 		case <-l.stop:
 			return
 		case n := <-l.rateCh:
-			interval, perTick = tickParams(n)
-			t.Reset(interval)
+			now := time.Now()
+			l.release(credit.add(now.Sub(last), perSec, cap(l.tokens)))
+			last = now
+			perSec = n
+			t.Reset(tickInterval(perSec))
 		case <-t.C:
-			for i := 0; i < perTick; i++ {
-				select {
-				case l.tokens <- struct{}{}:
-				default:
-				}
-			}
+			now := time.Now()
+			l.release(credit.add(now.Sub(last), perSec, cap(l.tokens)))
+			last = now
 		}
 	}
 }
 
-// tickParams picks a refill tick interval and the number of tokens to release per
-// tick for a target rate. Above ~1000/sec a per-token tick would be throttled by
-// timer resolution (~1ms), so it releases a batch of tokens on each 1ms tick.
-func tickParams(perSec int) (time.Duration, int) {
+// release offers n tokens to the bucket, dropping those that do not fit.
+func (l *Limiter) release(n int) {
+	for i := 0; i < n; i++ {
+		select {
+		case l.tokens <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// refill turns elapsed time into whole tokens at a rate, carrying the fraction
+// of a token left over to the next call. Going by the time that really passed,
+// rather than by the number of ticks, keeps the rate when a tick comes late.
+type refill struct {
+	frac int64 // part of a token owed, in units of 1/1e9 token
+}
+
+// add credits elapsed at perSec tokens a second and returns the whole tokens
+// owed, at most limit (the bucket size): a bucket cannot hold more than that,
+// however long the refill was held up.
+func (r *refill) add(elapsed time.Duration, perSec, limit int) int {
+	if perSec < 1 {
+		perSec = 1
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if elapsed > time.Second {
+		elapsed = time.Second
+	}
+	owed := r.frac + int64(elapsed)*int64(perSec)
+	n := owed / int64(time.Second)
+	r.frac = owed % int64(time.Second)
+	if n >= int64(limit) {
+		r.frac = 0
+		return limit
+	}
+	return int(n)
+}
+
+// tickInterval picks how often to refill for a target rate: once per token, but
+// no more often than every 1ms, since a finer tick would be throttled by timer
+// resolution. A 1ms tick then releases however many tokens the time it covered
+// is worth.
+func tickInterval(perSec int) time.Duration {
 	if perSec < 1 {
 		perSec = 1
 	}
 	interval := time.Second / time.Duration(perSec)
 	if interval < time.Millisecond {
-		perTick := perSec / 1000
-		if perTick < 1 {
-			perTick = 1
-		}
-		return time.Millisecond, perTick
+		return time.Millisecond
 	}
-	return interval, 1
+	return interval
 }
 
 // SetRate changes the refill rate (operations/sec) of a running limiter in

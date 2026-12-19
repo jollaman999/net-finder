@@ -3,6 +3,8 @@ package netutil
 import (
 	"context"
 	"errors"
+	"sort"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -80,5 +82,97 @@ func TestAcquireContextNilAndStopped(t *testing.T) {
 	l.Stop()
 	if err := l.AcquireContext(context.Background()); err != nil {
 		t.Fatalf("stopped limiter AcquireContext = %v, want nil", err)
+	}
+}
+
+// measureRate takes rate tokens (one second's worth) from a fresh limiter
+// created at created a second and set to rate, and returns the rate it
+// delivered them at.
+func measureRate(created, rate int) float64 {
+	l := NewLimiter(created)
+	defer l.Stop()
+	if rate != created {
+		l.SetRate(rate)
+	}
+	start := time.Now()
+	for i := 0; i < rate; i++ {
+		l.Acquire()
+	}
+	return float64(rate) / time.Since(start).Seconds()
+}
+
+// The limiter delivers its configured rate, including rates that are not a
+// multiple of 1000 a second and so do not divide into whole tokens per 1ms
+// tick, and a rate set with SetRate after creation.
+func TestLimiterDeliversConfiguredRate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes a few seconds")
+	}
+	const reps = 3
+	cases := []struct{ created, rate int }{
+		{10, 10}, {100, 100}, {300, 300}, {1500, 1500}, {1999, 1999},
+		{2500, 2500}, {20000, 20000}, {50000, 50000},
+		{20000, 1500}, {1500, 10},
+	}
+	for _, c := range cases {
+		created, rate := c.created, c.rate
+		t.Run(strconv.Itoa(created)+"-to-"+strconv.Itoa(rate), func(t *testing.T) {
+			t.Parallel()
+			got := make([]float64, reps)
+			for i := range got {
+				got[i] = measureRate(created, rate)
+			}
+			sort.Float64s(got)
+			median := got[reps/2]
+			t.Logf("rate %d: median %.0f/s, runs %.0f", rate, median, got)
+			if ratio := median / float64(rate); ratio < 0.95 || ratio > 1.05 {
+				t.Errorf("rate %d: median %.0f/s (%.1f%%), runs %.0f", rate, median, ratio*100, got)
+			}
+		})
+	}
+}
+
+// A second of refills owes exactly the rate in tokens, whether the ticks come
+// on time or late, and a rate that is not a multiple of 1000 keeps its fraction.
+func TestRefillCreditsElapsedTime(t *testing.T) {
+	cases := []struct {
+		name  string
+		rate  int
+		tick  time.Duration
+		ticks int
+		want  int
+	}{
+		{"1500 on 1ms ticks", 1500, time.Millisecond, 1000, 1500},
+		{"1999 on 1ms ticks", 1999, time.Millisecond, 1000, 1999},
+		{"2500 on 1ms ticks", 2500, time.Millisecond, 1000, 2500},
+		{"20000 on 1ms ticks", 20000, time.Millisecond, 1000, 20000},
+		{"1500 on ticks late to 3ms", 1500, 3 * time.Millisecond, 333, 1498},
+		{"300 on its own interval", 300, time.Second / 300, 300, 299},
+		{"10 on its own interval", 10, 100 * time.Millisecond, 10, 10},
+	}
+	for _, c := range cases {
+		var r refill
+		got := 0
+		for i := 0; i < c.ticks; i++ {
+			got += r.add(c.tick, c.rate, 1<<30)
+		}
+		if got != c.want {
+			t.Errorf("%s: %d tokens, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// One refill never owes more than the bucket holds, however late it is, and
+// carries no backlog into the next one.
+func TestRefillCapsAtBucketSize(t *testing.T) {
+	var r refill
+	if got := r.add(5*time.Second, 1000, 200); got != 200 {
+		t.Fatalf("late refill = %d tokens, want the bucket size 200", got)
+	}
+	if got := r.add(time.Millisecond, 1000, 200); got != 1 {
+		t.Fatalf("next refill = %d tokens, want 1", got)
+	}
+	if got := r.add(-time.Millisecond, 1000, 200); got != 0 {
+		t.Fatalf("refill over negative time = %d tokens, want 0", got)
 	}
 }
