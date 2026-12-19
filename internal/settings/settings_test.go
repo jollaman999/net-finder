@@ -54,7 +54,7 @@ func TestDefaultsWithoutFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := General{Port: 9090, Interface: "", Subnets: "", Mode: "both", AutoScan: true,
-		ARPRate: 10, ProbeRate: 300, PortscanRate: 500, SYNRate: 20000}
+		ARPRate: 10, ProbeRate: 300, PortscanRate: 500, SYNRate: 50000}
 	if got := st.Get().General; got != want {
 		t.Fatalf("defaults %+v, want %+v", got, want)
 	}
@@ -91,7 +91,7 @@ func TestSaveAndReload(t *testing.T) {
 		{"subnets", "", "192.0.2.0/24, 198.51.100.0/24", "restart"},
 		{"mode", "both", "ipv4", "restart"},
 		{"autoScan", true, false, "restart"},
-		{"synRate", 20000, 5000, "restart"},
+		{"synRate", 50000, 5000, "restart"},
 	}
 	if !reflect.DeepEqual(changes, wantChanges) {
 		t.Fatalf("changes %+v, want %+v", changes, wantChanges)
@@ -340,7 +340,7 @@ func TestUpdateLockedField(t *testing.T) {
 	if !errors.As(err, &fe) || fe.Field != "port" || !fe.Locked {
 		t.Fatalf("err %v, want a locked FieldError on port", err)
 	}
-	if st.Get().SYNRate != 20000 {
+	if st.Get().SYNRate != 50000 {
 		t.Fatal("other fields of a refused update were applied")
 	}
 
@@ -360,7 +360,7 @@ func TestResolvePrecedence(t *testing.T) {
 	flags := Defaults()
 	flags.Port = 7070
 	flags.Subnets = "198.51.100.0/24"
-	flags.SYNRate = 20000
+	flags.SYNRate = 50000
 	flags.Mode = "ipv4"
 
 	// Only -p and -mode were given: they win, the file wins over the flags'

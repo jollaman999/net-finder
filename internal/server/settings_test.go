@@ -64,7 +64,7 @@ func TestSettingsGetShape(t *testing.T) {
 		t.Fatalf("GET: %d %v", code, out)
 	}
 	st, _ := out["settings"].(map[string]any)
-	if st["port"] != float64(9090) || st["mode"] != "both" || st["autoScan"] != true || st["synRate"] != float64(20000) {
+	if st["port"] != float64(9090) || st["mode"] != "both" || st["autoScan"] != true || st["synRate"] != float64(50000) {
 		t.Fatalf("settings %v", st)
 	}
 	if run, _ := out["running"].(map[string]any); run["port"] != float64(7070) {
@@ -103,7 +103,7 @@ func TestSettingsPutPartial(t *testing.T) {
 	}
 	want := []any{
 		map[string]any{"name": "interface", "from": "", "to": "eth0", "applied": "restart"},
-		map[string]any{"name": "synRate", "from": float64(20000), "to": float64(5000), "applied": "restart"},
+		map[string]any{"name": "synRate", "from": float64(50000), "to": float64(5000), "applied": "restart"},
 	}
 	if !reflect.DeepEqual(out["changes"], want) {
 		t.Fatalf("changes %v", out["changes"])
@@ -123,14 +123,14 @@ func TestSettingsPutPartial(t *testing.T) {
 	code, out = a.do("GET", "/api/settings", "", false)
 	wantPending := []any{
 		map[string]any{"name": "interface", "running": "", "stored": "eth0"},
-		map[string]any{"name": "synRate", "running": float64(20000), "stored": float64(5000)},
+		map[string]any{"name": "synRate", "running": float64(50000), "stored": float64(5000)},
 	}
 	if code != 200 || !reflect.DeepEqual(out["pendingRestart"], wantPending) {
 		t.Fatalf("pendingRestart after PUT: %d %v", code, out["pendingRestart"])
 	}
 
 	// Putting the running values back leaves nothing to restart for.
-	code, out = a.do("PUT", "/api/settings", `{"synRate":20000,"interface":""}`, true)
+	code, out = a.do("PUT", "/api/settings", `{"synRate":50000,"interface":""}`, true)
 	if code != 200 || out["restartRequired"] != false {
 		t.Fatalf("PUT back: %d %v", code, out)
 	}

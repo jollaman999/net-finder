@@ -144,7 +144,7 @@ func Defaults() Settings {
 		ARPRate:      10,
 		ProbeRate:    300,
 		PortscanRate: 500,
-		SYNRate:      20000,
+		SYNRate:      50000,
 	}, Log: Log{
 		Level: "info",
 		File: LogFile{
