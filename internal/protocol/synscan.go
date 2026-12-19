@@ -136,32 +136,14 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 
 	// Single send pass: one SYN per (host, port), globally rate-limited.
 	var tcp [20]byte
-	stopped := false
-	for _, ip4 := range v4hosts {
-		if stopped {
-			break
-		}
-		var addr syscall.SockaddrInet4
-		copy(addr.Addr[:], ip4)
-		for _, port := range ports {
-			select {
-			case <-stopCh:
-				stopped = true
-			default:
-			}
-			if stopped {
-				break
-			}
-			// Asked for every port: a host put on the exclusion list during
-			// its 65535 ports gets no more of them.
-			if netutil.Excluded(ip4) {
-				break
-			}
-			netutil.SYNScanAcquire()
-			seg := buildSYN(src4, ip4, synScanSrcPort, uint16(port), synSeq, tcp[:])
-			_ = syscall.Sendto(sendFD, seg, 0, &addr)
-		}
+	addrs := make([]syscall.SockaddrInet4, len(v4hosts))
+	for i, ip4 := range v4hosts {
+		copy(addrs[i].Addr[:], ip4)
 	}
+	sendSYNRounds(v4hosts, ports, stopCh, func(i, port int) {
+		seg := buildSYN(src4, v4hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
+		_ = syscall.Sendto(sendFD, seg, 0, &addrs[i])
+	})
 
 	// Wait for the last responses to arrive, then stop the reader.
 	time.Sleep(timeout)
@@ -170,6 +152,39 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 
 	collectOpen(states, result)
 	return result
+}
+
+// sendSYNRounds calls send once per (host, port), each call waiting on the
+// global SYN-scan limiter. The hosts take turns, one port each (every host
+// gets ports[0], then every host gets ports[1], ...), so each target sees the
+// send rate split across the batch rather than all of it for the seconds its
+// 65535 ports take. A host put on the exclusion list during the scan gets no
+// more of them. It returns early when stopCh closes.
+func sendSYNRounds(hosts []net.IP, ports []int, stopCh <-chan struct{}, send func(host, port int)) {
+	dropped := make([]bool, len(hosts))
+	left := len(hosts)
+	for _, port := range ports {
+		if left == 0 {
+			return
+		}
+		for i, ip := range hosts {
+			if dropped[i] {
+				continue
+			}
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			if netutil.Excluded(ip) {
+				dropped[i] = true
+				left--
+				continue
+			}
+			netutil.SYNScanAcquire()
+			send(i, port)
+		}
+	}
 }
 
 // collectOpen moves the per-host open-port sets into the returned map, dropping
@@ -271,12 +286,7 @@ func SYNScanIPv6(iface *net.Interface, srcGlobal, srcLinkLocal net.IP, hosts []n
 	// Give the reader a moment to attach before flooding.
 	time.Sleep(50 * time.Millisecond)
 
-	for _, g := range []*v6SendGroup{linkLocal, global} {
-		if len(g.hosts) == 0 {
-			continue
-		}
-		sendSYNv6(g, ports, stopCh)
-	}
+	sendSYNv6([]*v6SendGroup{linkLocal, global}, ports, stopCh)
 
 	// Wait for the last responses to arrive, then stop the reader.
 	time.Sleep(timeout)
@@ -287,45 +297,42 @@ func SYNScanIPv6(iface *net.Interface, srcGlobal, srcLinkLocal net.IP, hosts []n
 	return result
 }
 
-// sendSYNv6 sends one SYN per (host, port) in the group, globally rate-limited.
-// The socket is bound to the group's source address so the source is fixed and the
-// checksum we compute is the one the target will verify.
-func sendSYNv6(g *v6SendGroup, ports []int, stopCh <-chan struct{}) {
-	fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
-	if err != nil {
-		return
-	}
-	defer syscall.Close(fd)
+// sendSYNv6 sends one SYN per (host, port) across the groups, globally
+// rate-limited. Each group's socket is bound to its source address so the
+// source is fixed and the checksum we compute is the one the target will verify.
+func sendSYNv6(groups []*v6SendGroup, ports []int, stopCh <-chan struct{}) {
+	var hosts []net.IP
+	var addrs []syscall.SockaddrInet6
+	var fds []int
+	var srcs []net.IP
+	for _, g := range groups {
+		if len(g.hosts) == 0 {
+			continue
+		}
+		fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+		if err != nil {
+			continue
+		}
+		defer syscall.Close(fd)
 
-	bind := syscall.SockaddrInet6{ZoneId: g.zone}
-	copy(bind.Addr[:], g.src.To16())
-	if err := syscall.Bind(fd, &bind); err != nil {
-		return
+		bind := syscall.SockaddrInet6{ZoneId: g.zone}
+		copy(bind.Addr[:], g.src.To16())
+		if err := syscall.Bind(fd, &bind); err != nil {
+			continue
+		}
+		for j := range g.hosts {
+			hosts = append(hosts, net.IP(g.hosts[j][:]))
+			addrs = append(addrs, syscall.SockaddrInet6{Addr: g.hosts[j], ZoneId: g.zone})
+			fds = append(fds, fd)
+			srcs = append(srcs, g.src)
+		}
 	}
 
 	var tcp [20]byte
-	for _, host := range g.hosts {
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
-		addr := syscall.SockaddrInet6{Addr: host, ZoneId: g.zone}
-		dst := net.IP(host[:])
-		for _, port := range ports {
-			select {
-			case <-stopCh:
-				return
-			default:
-			}
-			if netutil.Excluded(dst) {
-				break
-			}
-			netutil.SYNScanAcquire()
-			seg := buildSYN6(g.src, dst, synScanSrcPort, uint16(port), synSeq, tcp[:])
-			_ = syscall.Sendto(fd, seg, 0, &addr)
-		}
-	}
+	sendSYNRounds(hosts, ports, stopCh, func(i, port int) {
+		seg := buildSYN6(srcs[i], hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
+		_ = syscall.Sendto(fds[i], seg, 0, &addrs[i])
+	})
 }
 
 // parseSYNACK6 is parseSYNACK for IPv6. The IPv6 header is a fixed 40 bytes, so
