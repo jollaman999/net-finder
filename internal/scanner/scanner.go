@@ -1184,6 +1184,10 @@ var resolveNotesStreamFn = hostname.ResolveNotesStream
 // replace it so they send nothing.
 var synScanIPv4Fn = protocol.SYNScanIPv4
 
+// probeServicesFn is the service probe resolveNotes runs on the open ports a
+// SYN scan found; tests replace it so they send nothing.
+var probeServicesFn = hostname.ProbeServices
+
 // The captures and probes of the ARP and NDP watches and the re-check;
 // tests replace them so they capture and send nothing.
 var (
@@ -1687,15 +1691,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 			kept := slices.DeleteFunc(slices.Clone(batch), func(ip string) bool { return s.forgotSinceLocked(ip, since) })
 			s.noteOpenPorts(kept, openMap)
 			s.hostnameMu.RUnlock()
-			for _, ipStr := range batch {
-				if bgStopped() {
-					break
-				}
-				if note, name := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" || name != "" {
-					setNote(ipStr, note, name)
-				}
-				incDone()
-			}
+			probeHosts(batch, openMap, bg, bgStopped, setNote, incDone)
 		}
 	} else if len(v4ips) > 0 {
 		resolveNotesStreamFn(v4ips, bg, setNote, incDone)
@@ -1718,15 +1714,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 				}
 			}
 			openMap := protocol.SYNScanIPv6(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
-			for _, ipStr := range batch {
-				if bgStopped() {
-					break
-				}
-				if note, name := hostname.ProbeServices(ipStr, openMap[ipStr], bg); note != "" || name != "" {
-					setNote(ipStr, note, name)
-				}
-				incDone()
-			}
+			probeHosts(batch, openMap, bg, bgStopped, setNote, incDone)
 		}
 	} else if len(v6ips) > 0 {
 		resolveNotesStreamFn(v6ips, bg, setNote, incDone)
@@ -1737,6 +1725,34 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		s.noteScanRunning = false
 	}
 	s.noteScanMu.Unlock()
+}
+
+// probeWorkers is how many hosts probeHosts service-probes at once.
+const probeWorkers = 16
+
+// probeHosts service-probes the open ports in openMap of each host in ips,
+// up to probeWorkers hosts at once and the ports of one host one after
+// another, and returns when every probe it started has ended. No host is
+// started once stopped reports true.
+func probeHosts(ips []string, openMap map[string][]int, bg <-chan struct{}, stopped func() bool, setNote func(ip, note, name string), done func()) {
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(probeWorkers, len(ips)) {
+		wg.Go(func() {
+			for !stopped() {
+				i := next.Add(1) - 1
+				if i >= int64(len(ips)) {
+					return
+				}
+				ip := ips[i]
+				if note, name := probeServicesFn(ip, openMap[ip], bg); note != "" || name != "" {
+					setNote(ip, note, name)
+				}
+				done()
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // setNoteLocked records the note and the certificate name the service scan
