@@ -48,49 +48,13 @@ func ListenHSRP(ifaceName string, duration time.Duration, stopCh <-chan struct{}
 		return nil, fmt.Errorf("failed to set HSRP BPF filter: %v", err)
 	}
 
-	var entries []models.HSRPEntry
-	seen := make(map[string]bool)
-	deadline := time.Now().Add(duration)
-
-	for time.Now().Before(deadline) {
-		select {
-		case <-stopCh:
-			return entries, nil
-		default:
-		}
-
-		data, err := sock.ReadPacket()
-		if err != nil {
-			continue
-		}
-		if data == nil {
-			continue
-		}
-
-		packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
-
-		entry, ok := parseHSRPPacket(packet)
-		if !ok {
-			continue
-		}
-
-		key := fmt.Sprintf("%d-%d-%s", entry.Version, entry.Group, entry.SourceIP)
-		if !seen[key] {
-			seen[key] = true
-			entries = append(entries, entry)
-		} else {
-			// Update existing entry with newer timestamp
-			for i, e := range entries {
-				k := fmt.Sprintf("%d-%d-%s", e.Version, e.Group, e.SourceIP)
-				if k == key {
-					entries[i] = entry
-					break
-				}
-			}
-		}
-	}
-
+	entries := receiveEntries(sock.ReadPacket, time.Now().Add(duration), stopCh, parseHSRPPacket, hsrpKey)
 	return entries, nil
+}
+
+// hsrpKey is the key under which an HSRP entry is kept once per window.
+func hsrpKey(entry models.HSRPEntry) string {
+	return fmt.Sprintf("%d-%d-%s", entry.Version, entry.Group, entry.SourceIP)
 }
 
 func parseHSRPPacket(packet gopacket.Packet) (models.HSRPEntry, bool) {

@@ -25,48 +25,13 @@ func ListenLLDP(ifaceName string, duration time.Duration, stopCh <-chan struct{}
 		return nil, fmt.Errorf("failed to set LLDP BPF filter: %v", err)
 	}
 
-	var entries []models.LLDPNeighbor
-	seen := make(map[string]bool)
-	deadline := time.Now().Add(duration)
-
-	for time.Now().Before(deadline) {
-		select {
-		case <-stopCh:
-			return entries, nil
-		default:
-		}
-
-		data, err := sock.ReadPacket()
-		if err != nil {
-			continue
-		}
-		if data == nil {
-			continue
-		}
-
-		packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
-
-		entry, ok := parseLLDPPacket(packet)
-		if !ok {
-			continue
-		}
-
-		key := entry.ChassisID + "-" + entry.PortID
-		if !seen[key] {
-			seen[key] = true
-			entries = append(entries, entry)
-		} else {
-			for i, e := range entries {
-				k := e.ChassisID + "-" + e.PortID
-				if k == key {
-					entries[i] = entry
-					break
-				}
-			}
-		}
-	}
-
+	entries := receiveEntries(sock.ReadPacket, time.Now().Add(duration), stopCh, parseLLDPPacket, lldpKey)
 	return entries, nil
+}
+
+// lldpKey is the key under which an LLDP entry is kept once per window.
+func lldpKey(entry models.LLDPNeighbor) string {
+	return entry.ChassisID + "-" + entry.PortID
 }
 
 func parseLLDPPacket(packet gopacket.Packet) (models.LLDPNeighbor, bool) {

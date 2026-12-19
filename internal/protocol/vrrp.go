@@ -38,48 +38,13 @@ func ListenVRRP(ifaceName string, duration time.Duration, stopCh <-chan struct{}
 		return nil, fmt.Errorf("failed to set VRRP BPF filter: %v", err)
 	}
 
-	var entries []models.VRRPEntry
-	seen := make(map[string]bool)
-	deadline := time.Now().Add(duration)
-
-	for time.Now().Before(deadline) {
-		select {
-		case <-stopCh:
-			return entries, nil
-		default:
-		}
-
-		data, err := sock.ReadPacket()
-		if err != nil {
-			continue
-		}
-		if data == nil {
-			continue
-		}
-
-		packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
-
-		entry, ok := parseVRRPPacket(packet)
-		if !ok {
-			continue
-		}
-
-		key := fmt.Sprintf("%d-%s", entry.RouterID, entry.SourceIP)
-		if !seen[key] {
-			seen[key] = true
-			entries = append(entries, entry)
-		} else {
-			for i, e := range entries {
-				k := fmt.Sprintf("%d-%s", e.RouterID, e.SourceIP)
-				if k == key {
-					entries[i] = entry
-					break
-				}
-			}
-		}
-	}
-
+	entries := receiveEntries(sock.ReadPacket, time.Now().Add(duration), stopCh, parseVRRPPacket, vrrpKey)
 	return entries, nil
+}
+
+// vrrpKey is the key under which a VRRP entry is kept once per window.
+func vrrpKey(entry models.VRRPEntry) string {
+	return fmt.Sprintf("%d-%s", entry.RouterID, entry.SourceIP)
 }
 
 func parseVRRPPacket(packet gopacket.Packet) (models.VRRPEntry, bool) {

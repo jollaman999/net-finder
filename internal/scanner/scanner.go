@@ -830,7 +830,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("HSRP listener error: %v", err)
 			return
 		}
-		s.writeResult(gen, func() { s.state.HSRPEntries = append(s.state.HSRPEntries, entries...) })
+		s.writeResult(gen, func() { s.state.HSRPEntries, _ = capEntries(append(s.state.HSRPEntries, entries...), nil) })
 	}()
 	go func() {
 		defer scanWg.Done()
@@ -839,7 +839,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("VRRP listener error: %v", err)
 			return
 		}
-		s.writeResult(gen, func() { s.state.VRRPEntries = append(s.state.VRRPEntries, entries...) })
+		s.writeResult(gen, func() { s.state.VRRPEntries, _ = capEntries(append(s.state.VRRPEntries, entries...), nil) })
 	}()
 	go func() {
 		defer scanWg.Done()
@@ -848,7 +848,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("LLDP listener error: %v", err)
 			return
 		}
-		s.writeResult(gen, func() { s.state.LLDPNeighbors = append(s.state.LLDPNeighbors, entries...) })
+		s.writeResult(gen, func() { s.state.LLDPNeighbors, _ = capEntries(append(s.state.LLDPNeighbors, entries...), nil) })
 	}()
 	go func() {
 		defer scanWg.Done()
@@ -857,7 +857,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			logx.Errorf("CDP listener error: %v", err)
 			return
 		}
-		s.writeResult(gen, func() { s.state.CDPNeighbors = append(s.state.CDPNeighbors, entries...) })
+		s.writeResult(gen, func() { s.state.CDPNeighbors, _ = capEntries(append(s.state.CDPNeighbors, entries...), nil) })
 	}()
 
 	scanWg.Wait()

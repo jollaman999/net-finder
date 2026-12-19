@@ -25,48 +25,60 @@ func ListenCDP(ifaceName string, duration time.Duration, stopCh <-chan struct{})
 		return nil, fmt.Errorf("failed to set CDP BPF filter: %v", err)
 	}
 
-	var entries []models.CDPNeighbor
-	seen := make(map[string]bool)
-	deadline := time.Now().Add(duration)
+	entries := receiveEntries(sock.ReadPacket, time.Now().Add(duration), stopCh, parseCDPPacket, cdpKey)
+	return entries, nil
+}
+
+// cdpKey is the key under which a CDP entry is kept once per window.
+func cdpKey(entry models.CDPNeighbor) string {
+	return entry.DeviceID + "-" + entry.PortID
+}
+
+// maxProtoEntries bounds the entries one CDP, LLDP, HSRP or VRRP window keeps.
+// The keys come from the frames, so a sender using a new device or group ID
+// in each frame grew the list, and the memory it holds, without end. Past the
+// bound, entries already kept are still updated and new keys are dropped.
+const maxProtoEntries = 1024
+
+// receiveEntries reads frames with read until deadline or stopCh, parses each
+// with parse and keeps one entry per key, the newest one. It is the receive
+// loop of the CDP, LLDP, HSRP and VRRP listeners.
+func receiveEntries[T any](read func() ([]byte, error), deadline time.Time, stopCh <-chan struct{}, parse func(gopacket.Packet) (T, bool), key func(T) string) []T {
+	var entries []T
+	index := make(map[string]int)
 
 	for time.Now().Before(deadline) {
 		select {
 		case <-stopCh:
-			return entries, nil
+			return entries
 		default:
 		}
 
-		data, err := sock.ReadPacket()
-		if err != nil {
-			continue
-		}
-		if data == nil {
+		data, err := read()
+		if err != nil || data == nil {
 			continue
 		}
 
 		packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
 
-		entry, ok := parseCDPPacket(packet)
+		entry, ok := parse(packet)
 		if !ok {
 			continue
 		}
 
-		key := entry.DeviceID + "-" + entry.PortID
-		if !seen[key] {
-			seen[key] = true
-			entries = append(entries, entry)
-		} else {
-			for i, e := range entries {
-				k := e.DeviceID + "-" + e.PortID
-				if k == key {
-					entries[i] = entry
-					break
-				}
-			}
+		k := key(entry)
+		if i, ok := index[k]; ok {
+			entries[i] = entry
+			continue
 		}
+		if len(entries) >= maxProtoEntries {
+			continue
+		}
+		index[k] = len(entries)
+		entries = append(entries, entry)
 	}
 
-	return entries, nil
+	return entries
 }
 
 func parseCDPPacket(packet gopacket.Packet) (models.CDPNeighbor, bool) {
