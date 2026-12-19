@@ -354,3 +354,101 @@ func TestOpenRefusesLinkAndSystemDir(t *testing.T) {
 		t.Fatalf("open in /etc: %v, want the system folder refused", err)
 	}
 }
+
+func TestCompressDoesNotFollowTmpLink(t *testing.T) {
+	for _, dangling := range []bool{false, true} {
+		t.Run(map[bool]string{false: "target", true: "dangling"}[dangling], func(t *testing.T) {
+			testCompressTmpLink(t, dangling)
+		})
+	}
+}
+
+func testCompressTmpLink(t *testing.T, dangling bool) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if !dangling {
+		os.WriteFile(victim, []byte("keep me\n"), 0644)
+	}
+	src := filepath.Join(dir, "net-finder-2026-12-06T11-00-00.000.log")
+	os.WriteFile(src, []byte("old log\n"), 0600)
+	if err := os.Symlink(victim, src+".gz.tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := compress(src); err != nil {
+		t.Fatalf("compress: %v", err)
+	}
+	b, err := os.ReadFile(victim)
+	if dangling {
+		if !os.IsNotExist(err) {
+			t.Errorf("dangling link target was created: %q, %v", b, err)
+		}
+	} else if string(b) != "keep me\n" {
+		t.Errorf("link target changed: %q", b)
+	}
+	if fi, err := os.Lstat(src + ".gz"); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("archive is not a regular file: %v", err)
+	}
+	if s := readGzip(t, src+".gz"); s != "old log\n" {
+		t.Errorf("gzip holds %q", s)
+	}
+	if got := strings.Join(listDir(t, dir), " "); got != "net-finder-2026-12-06T11-00-00.000.log.gz" {
+		t.Errorf("files left: %s", got)
+	}
+}
+
+func TestCompressReplacesLeftoverTmp(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "net-finder-2026-12-06T11-00-00.000.log")
+	os.WriteFile(src, []byte("old log\n"), 0600)
+	os.WriteFile(src+".gz.tmp", []byte(strings.Repeat("partial", 100)), 0644)
+	if err := compress(src); err != nil {
+		t.Fatal(err)
+	}
+	if s := readGzip(t, src+".gz"); s != "old log\n" {
+		t.Errorf("gzip holds %q", s)
+	}
+	if fi, _ := os.Stat(src + ".gz"); fi.Mode().Perm() != 0600 {
+		t.Errorf("gzip mode %v", fi.Mode().Perm())
+	}
+	if got := strings.Join(listDir(t, dir), " "); got != "net-finder-2026-12-06T11-00-00.000.log.gz" {
+		t.Errorf("files left: %s", got)
+	}
+}
+
+func TestCompressDoesNotReadLinkedSource(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(secret, []byte("not a log\n"), 0600)
+	src := filepath.Join(dir, "net-finder-2026-12-06T11-00-00.000.log")
+	os.Symlink(secret, src)
+	if err := compress(src); err == nil {
+		t.Error("compressed through a symbolic link")
+	}
+	if _, err := os.Lstat(src + ".gz"); !os.IsNotExist(err) {
+		t.Errorf("archive of the link target written: %v", err)
+	}
+	if b, _ := os.ReadFile(secret); string(b) != "not a log\n" {
+		t.Errorf("link target changed: %q", b)
+	}
+}
+
+func TestCompressReplacesArchiveLink(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	os.WriteFile(victim, []byte("keep me\n"), 0644)
+	src := filepath.Join(dir, "net-finder-2026-12-06T11-00-00.000.log")
+	os.WriteFile(src, []byte("old log\n"), 0600)
+	os.Symlink(victim, src+".gz")
+	if err := compress(src); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep me\n" {
+		t.Errorf("link target changed: %q", b)
+	}
+	if fi, err := os.Lstat(src + ".gz"); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("archive is not a regular file: %v", err)
+	}
+	if s := readGzip(t, src+".gz"); s != "old log\n" {
+		t.Errorf("gzip holds %q", s)
+	}
+}

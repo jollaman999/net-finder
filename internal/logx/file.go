@@ -378,16 +378,17 @@ func (w *FileWriter) mill() {
 }
 
 // compress writes src.gz (mode 0600) through a temporary file and removes
-// src once the archive is complete.
+// src once the archive is complete. Neither src nor the temporary file is
+// opened through a symbolic link.
 func compress(src string) error {
-	in, err := os.Open(src)
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 	dst := src + ".gz"
 	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	out, err := createNew(tmp)
 	if err != nil {
 		return err
 	}
@@ -408,4 +409,20 @@ func compress(src string) error {
 		return err
 	}
 	return os.Remove(src)
+}
+
+// createNew creates p (mode 0600) and never opens a file that is already
+// there. A leftover from an interrupted run, a plain file or a symbolic
+// link, is removed (the link itself, not what it points to) and the create
+// is tried once more.
+func createNew(p string) (*os.File, error) {
+	const flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL | syscall.O_NOFOLLOW
+	f, err := os.OpenFile(p, flags, 0600)
+	if errors.Is(err, os.ErrExist) {
+		if err := os.Remove(p); err != nil {
+			return nil, err
+		}
+		f, err = os.OpenFile(p, flags, 0600)
+	}
+	return f, err
 }
