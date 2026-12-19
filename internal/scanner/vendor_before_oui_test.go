@@ -1,7 +1,9 @@
 package scanner
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"net-finder/internal/models"
 	"net-finder/internal/oui"
@@ -88,4 +90,37 @@ func TestFillUnknownVendorsOldGeneration(t *testing.T) {
 	if v := hostVendor(t, s, "192.0.2.41"); v != "Unknown" {
 		t.Errorf("vendor %q after a fill of another generation, want Unknown", v)
 	}
+}
+
+// An SSH sighting looked up before the database was loaded, and taken in
+// only after the scan stored it and filled in the Unknown vendors, gets the
+// vendor too. The test holds state.Mu so the fill reads the lists first.
+func TestVendorFilledForSightingInFlight(t *testing.T) {
+	s := vendorBeforeOUIScanner(t)
+	s.state.Mu.Lock()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
+	}()
+	time.Sleep(50 * time.Millisecond)
+	s.ouiPtr.Store(openStackDB())
+	go func() { defer wg.Done(); s.fillUnknownVendors(s.dataGen) }()
+	time.Sleep(50 * time.Millisecond)
+	s.state.Mu.Unlock()
+	wg.Wait()
+
+	if v := hostVendor(t, s, "192.0.2.41"); v != "OpenStack/KVM (Neutron)" {
+		t.Errorf("vendor %q, want OpenStack/KVM (Neutron)", v)
+	}
+	s.state.Mu.RLock()
+	for _, sg := range s.ssh.seen["t1"] {
+		for mac, x := range sg.macs {
+			if x.vendor != "OpenStack/KVM (Neutron)" {
+				t.Errorf("sighting of %s keeps vendor %q", mac, x.vendor)
+			}
+		}
+	}
+	s.state.Mu.RUnlock()
 }

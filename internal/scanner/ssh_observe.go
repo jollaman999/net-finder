@@ -230,9 +230,15 @@ func (s *Scanner) ObserveSSH(target string, obs []models.SSHObservation) {
 	// The caller may hold its own lock while this runs: vendors only an
 	// online lookup knows are looked up in the background, after the
 	// sightings are in, and filled in when the answer comes.
+	db := s.ouiDB()
 	vendors, unknown := s.sshVendors(macs)
 
 	s.state.Mu.Lock()
+	// A scan that loaded the OUI database meanwhile has filled in the Unknown
+	// vendors listed then, which leaves these out.
+	if s.ouiDB() != db {
+		vendors, unknown = s.sshVendors(macs)
+	}
 	ch := s.observeSSHLocked(target, list, vendors)
 	m := s.queueSSHMailLocked(ch)
 	s.state.Mu.Unlock()
