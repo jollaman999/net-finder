@@ -1,7 +1,6 @@
 package scanner
 
 import (
-	"net"
 	"testing"
 
 	"net-finder/internal/models"
@@ -13,10 +12,14 @@ func openStackDB() *oui.OUIDatabase {
 	return &oui.OUIDatabase{Vendors: map[string]string{"FA:16:3E": "OpenStack/KVM (Neutron)"}}
 }
 
-func vendorBeforeOUIScanner() *Scanner {
-	_, v4, _ := net.ParseCIDR("192.0.2.0/24")
-	own := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x05}
-	return NewScanner(nil, net.ParseIP("192.0.2.5").To4(), nil, nil, own, []*net.IPNet{v4}, nil, models.IPModeIPv4, nil)
+// vendorBeforeOUIScanner is a scanner whose scan has not loaded the OUI
+// database yet. It looks names up as sshScanner does, so the lookup an SSH
+// sighting starts ends before the test.
+func vendorBeforeOUIScanner(t *testing.T) *Scanner {
+	t.Helper()
+	s, _ := sshScanner(t, nil, nil)
+	s.ouiPtr.Store(nil)
+	return s
 }
 
 func hostVendor(t *testing.T, s *Scanner, ip string) string {
@@ -36,7 +39,7 @@ func hostVendor(t *testing.T, s *Scanner, ip string) string {
 // database lists the host Unknown. Loading it fills the vendor in, so two
 // hosts of one prefix do not show different vendors.
 func TestVendorFilledOnceOUILoads(t *testing.T) {
-	s := vendorBeforeOUIScanner()
+	s := vendorBeforeOUIScanner(t)
 	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
 	if v := hostVendor(t, s, "192.0.2.41"); v != "Unknown" {
 		t.Fatalf("before the database is loaded the vendor is %q, want Unknown", v)
@@ -66,7 +69,7 @@ func TestVendorFilledOnceOUILoads(t *testing.T) {
 // and the vendor is known by then, as when the sighting was taken in after
 // the database was loaded but looked up before.
 func TestVendorFilledWhenSeenAgain(t *testing.T) {
-	s := vendorBeforeOUIScanner()
+	s := vendorBeforeOUIScanner(t)
 	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
 	s.ouiPtr.Store(openStackDB())
 	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
@@ -78,7 +81,7 @@ func TestVendorFilledWhenSeenAgain(t *testing.T) {
 // A scan that replaced the one that loaded the database leaves the lists of
 // the new one alone.
 func TestFillUnknownVendorsOldGeneration(t *testing.T) {
-	s := vendorBeforeOUIScanner()
+	s := vendorBeforeOUIScanner(t)
 	s.ObserveSSH("t1", []models.SSHObservation{{IP: "192.0.2.41", MAC: "fa:16:3e:bd:55:88"}})
 	s.ouiPtr.Store(openStackDB())
 	s.fillUnknownVendors(s.dataGen + 1)
