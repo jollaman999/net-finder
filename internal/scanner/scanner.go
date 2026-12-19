@@ -251,6 +251,14 @@ func (s *Scanner) startLocked() {
 	s.startedAt = time.Now()
 	s.finishedAt = time.Time{}
 	s.state.Mu.Unlock()
+	// Checks queued by an earlier generation are dropped with it; the
+	// conflicts found anew queue theirs again. Done here rather than in run:
+	// the run of a replaced generation may start after this one's.
+	s.sameHost.mu.Lock()
+	s.sameHost.queue = nil
+	s.sameHost.queued = make(map[string]bool)
+	s.sameHost.gen = s.gen
+	s.sameHost.mu.Unlock()
 	s.noteScanMu.Lock()
 	s.noteScanTotal, s.noteScanDone = 0, 0
 	s.noteScanRunning = false
@@ -667,13 +675,6 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.hostMissCount = make(map[string]int)
 	s.hostMissMu.Unlock()
 
-	// Checks queued by an earlier generation are dropped with it; the
-	// conflicts found anew queue theirs again.
-	s.sameHost.mu.Lock()
-	s.sameHost.queue = nil
-	s.sameHost.queued = make(map[string]bool)
-	s.sameHost.gen = gen
-	s.sameHost.mu.Unlock()
 	go s.sameHostLoop(gen, bg)
 
 	s.state.Mu.Lock()

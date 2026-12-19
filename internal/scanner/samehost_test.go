@@ -287,6 +287,39 @@ func TestSameHostOldGenerationLeavesQueue(t *testing.T) {
 	}
 }
 
+// The scan goroutine of a replaced generation can start after the one that
+// replaced it. It used to set the same-host generation back to its own and
+// drop the queue of the current one, so the current worker ended at its
+// first wake-up and nothing was checked until the next scan.
+func TestLateOldRunLeavesSameHostGeneration(t *testing.T) {
+	s := loopbackScanner(t)
+	s.Start()
+	s.Stop()
+	s.Start()
+	waitStatus(t, s, "done")
+	s.runMu.Lock()
+	cur := s.gen
+	s.runMu.Unlock()
+	const ip = "192.0.2.40"
+	s.sameHost.mu.Lock()
+	s.sameHost.queue = []string{ip}
+	s.sameHost.queued[ip] = true
+	s.sameHost.mu.Unlock()
+
+	closedCh := make(chan struct{})
+	close(closedCh)
+	s.run(cur-1, closedCh, closedCh)
+
+	s.sameHost.mu.Lock()
+	defer s.sameHost.mu.Unlock()
+	if s.sameHost.gen != cur {
+		t.Fatalf("same-host generation %d after a late run of %d, want %d", s.sameHost.gen, cur-1, cur)
+	}
+	if !s.sameHost.queued[ip] || !slices.Equal(s.sameHost.queue, []string{ip}) {
+		t.Fatalf("queue %v, marks %v after a late run of an old generation", s.sameHost.queue, s.sameHost.queued)
+	}
+}
+
 // A conflict found to be separate machines again within repeatMailWindow is
 // not mailed a second time.
 func TestSameHostDifferentMailedOnce(t *testing.T) {
