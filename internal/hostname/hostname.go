@@ -53,6 +53,12 @@ func init() {
 	}
 }
 
+// TopPorts returns the common TCP ports a scan checks first.
+func TopPorts() []int { return slices.Clone(topPorts) }
+
+// RemainingPorts returns every TCP port not in TopPorts.
+func RemainingPorts() []int { return slices.Clone(remainingPorts) }
+
 // scanZone is the interface a link-local IPv6 address has to be qualified with
 // before the kernel will route a connection to it. Set once at startup.
 var scanZone string
@@ -596,25 +602,72 @@ func (hs *hostServices) note() string {
 // or "" if none are found, and the host name the TLS certificate of one of
 // the ports gives, or "". No port scanning is done here - only service probing.
 func ProbeServices(ip string, openPorts []int, stopCh <-chan struct{}) (note, name string) {
-	if len(openPorts) == 0 || netutil.ExcludedString(ip) {
+	return NewServiceProbe(ip).Probe(openPorts, stopCh)
+}
+
+// ServiceProbe identifies the services on the open ports of one host that a
+// scan finds a few at a time, such as the common ports first and the rest
+// later. Each port is probed once, and what every call found adds up to what
+// ProbeServices would find given all the ports at once.
+type ServiceProbe struct {
+	ip       string
+	hs       hostServices
+	open     map[int]bool
+	namePort int
+}
+
+// NewServiceProbe returns a ServiceProbe for ip that has probed nothing.
+func NewServiceProbe(ip string) *ServiceProbe {
+	return &ServiceProbe{ip: ip, hs: hostServices{probed: make(map[int]bool)}, open: make(map[int]bool)}
+}
+
+// probePortFn is the probe a ServiceProbe runs on one port; tests replace it.
+var probePortFn = probePort
+
+// Probe probes the ports of openPorts no earlier call probed, lowest first,
+// and returns the note of every service found so far and the host name the
+// TLS certificate of the lowest such port gives, or "". Once the host has
+// shown more than maxProbedPorts open ports in all, only those in topPorts
+// are probed, as in ProbeServices.
+func (sp *ServiceProbe) Probe(openPorts []int, stopCh <-chan struct{}) (note, name string) {
+	if netutil.ExcludedString(sp.ip) {
 		return "", ""
 	}
-	openPorts = probeablePorts(openPorts)
-	hs := &hostServices{probed: make(map[int]bool)}
-	sort.Ints(openPorts)
 	for _, p := range openPorts {
+		sp.open[p] = true
+	}
+	bounded := len(sp.open) > maxProbedPorts
+	var ports []int
+	for _, p := range openPorts {
+		if !sp.hs.probed[p] && (!bounded || slices.Contains(topPorts, p)) {
+			ports = append(ports, p)
+		}
+	}
+	slices.Sort(ports)
+	ports = slices.Compact(ports)
+
+	prevName := sp.hs.name
+	sp.hs.name = ""
+	namePort := 0
+probe:
+	for _, p := range ports {
 		select {
 		case <-stopCh:
-			return hs.note(), hs.name
+			break probe
 		default:
 		}
-		if hs.probed[p] {
-			continue
+		sp.hs.probed[p] = true
+		probePortFn(sp.ip, p, &sp.hs)
+		if namePort == 0 && sp.hs.name != "" {
+			namePort = p
 		}
-		hs.probed[p] = true
-		probePort(ip, p, hs)
 	}
-	return hs.note(), hs.name
+	if sp.hs.name == "" || (prevName != "" && sp.namePort < namePort) {
+		sp.hs.name = prevName
+	} else {
+		sp.namePort = namePort
+	}
+	return sp.hs.note(), sp.hs.name
 }
 
 // bannerWait is how long an open port is listened to before anything is

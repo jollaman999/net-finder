@@ -127,7 +127,7 @@ sudo ./net-finder [options]
 | `-mode` | `both` | IP version mode: `ipv4`, `ipv6`, or `both` |
 | `-arp-rate` | `10` | Max ARP packets/sec (kept low to stay under Dynamic ARP Inspection thresholds), 1-1000 |
 | `-probe-rate` | `300` | Max routed L3 liveness probes/sec, 1-10000 |
-| `-syn-rate` | `50000` | SYN-scan send rate (packets/sec) for the background service scan, 1-100000. The hosts scanned together (up to 128) take turns, so each gets a share of it; a host scanned on its own gets all of it |
+| `-syn-rate` | `50000` | SYN-scan send rate (packets/sec) for the background service scan, 1-100000. The hosts scanned together (every host for the common ports, then up to 128 at a time for the rest) take turns, so each gets a share of it; a host scanned on its own gets all of it |
 | `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned, 1-10000 |
 | `-https` | `true` | Serve the web UI over HTTPS; `-https=false` serves plain HTTP |
 | `-reset-password` | | Write a new initial password file to set up an administrator (the other users are kept) and exit |
@@ -392,7 +392,7 @@ The time and the result of every check, Check now or the timer, failed or not, a
    - ARP traffic anomalies indicating potential spoofing (IPv4)
    - NDP traffic anomalies indicating potential spoofing (IPv6)
    - Newly-appeared subnets and hosts, folded in automatically (rate-limited)
-4. **Background service scan** - SYN scan of all 65535 TCP ports on each host, IPv4 hosts first and then IPv6, probing the open ports for HTTP/HTTPS and database services. Hosts found later are added to it as they appear. Results update incrementally in the web UI. If the interface has no address of the family being scanned, that family falls back to a latency-adaptive connect scan, which covers the same ports but has to wait on each one
+4. **Background service scan** - SYN scan of all 65535 TCP ports on each host, IPv4 hosts first and then IPv6, probing the open ports for HTTP/HTTPS and database services. Some 150 common ports go first on every host and what is open there is probed at once, so the first results do not wait for a full sweep; the other ports follow 128 hosts at a time, and only the ports they newly turn up are probed. Hosts found later are added to it as they appear. Results update incrementally in the web UI. If the interface has no address of the family being scanned, that family falls back to a latency-adaptive connect scan, which covers the same ports but has to wait on each one
 5. **SSH collection** - While the scan runs, stays logged in to the SSH targets that are turned on and adds the hosts they see on their own links (see [SSH collection](#ssh-collection))
 
 Packet capture uses Linux `AF_PACKET` raw sockets with kernel-level BPF filters, bypassing the need for libpcap. Packet parsing is handled by `gopacket/layers` (pure Go).

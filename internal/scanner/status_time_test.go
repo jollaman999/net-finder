@@ -144,11 +144,11 @@ func TestStatusScanTimes(t *testing.T) {
 func TestStartResetsNoteScanCounts(t *testing.T) {
 	s := loopbackScanner(t)
 	s.noteScanMu.Lock()
-	s.noteScanTotal, s.noteScanDone = 27, 14
+	s.noteScanTotal, s.noteScanDone, s.noteScanCommon = 27, 14, 20
 	s.noteScanMu.Unlock()
 	s.Start()
 	ns := s.GetStatus()["noteScan"].(map[string]interface{})
-	if ns["total"] != 0 || ns["done"] != 0 {
-		t.Fatalf("noteScan after Start = %v, want total 0 done 0", ns)
+	if ns["total"] != 0 || ns["done"] != 0 || ns["commonDone"] != 0 {
+		t.Fatalf("noteScan after Start = %v, want total 0 done 0 commonDone 0", ns)
 	}
 }

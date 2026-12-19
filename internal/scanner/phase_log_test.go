@@ -65,12 +65,15 @@ func parseDur(t *testing.T, s string) time.Duration {
 }
 
 var (
-	batchLineRE = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan batch (\d+)/(\d+) \(IPv4\) complete: (\d+) hosts, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
-	passLineRE  = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan of (\d+) IPv4 and (\d+) IPv6 hosts complete in (\S+): (\d+) batches, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
+	commonLineRE = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan common ports \(IPv4\) complete: (\d+) hosts, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
+	batchLineRE  = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan batch (\d+)/(\d+) \(IPv4\) complete: (\d+) hosts, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
+	passLineRE   = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan of (\d+) IPv4 and (\d+) IPv6 hosts complete in (\S+): (\d+) batches, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
 )
 
-// A service scan pass logs how long its SYN scan and its service probes
-// took, each on its own, so a slow pass shows which of the two was slow.
+// A service scan pass logs how long its SYN scans and its service probes
+// took, each on its own, so a slow pass shows which of the two was slow:
+// once for the common ports step, once for each batch of the other ports,
+// and in all.
 func TestServiceScanLogsSYNAndProbeTimeApart(t *testing.T) {
 	const n = 20
 	const slow = 300 * time.Millisecond
@@ -99,6 +102,14 @@ func TestServiceScanLogsSYNAndProbeTimeApart(t *testing.T) {
 
 			s.resolveNotes(s.noteScanGen, make(chan struct{}), ips, nil)
 
+			commons := logMatches(buf, commonLineRE)
+			if len(commons) != 1 {
+				t.Fatalf("%d common ports lines, want 1:\n%s", len(commons), buf.String())
+			}
+			c := commons[0]
+			if c[1] != "INFO" || atoi(t, c[2]) != n || atoi(t, c[3]) != n {
+				t.Fatalf("common ports line %q, want INFO of %d hosts with %d open ports", c[0], n, n)
+			}
 			batches := logMatches(buf, batchLineRE)
 			if len(batches) != 1 {
 				t.Fatalf("%d batch lines, want 1:\n%s", len(batches), buf.String())
@@ -107,12 +118,15 @@ func TestServiceScanLogsSYNAndProbeTimeApart(t *testing.T) {
 			if b[1] != "INFO" || b[2] != "1" || b[3] != "1" || atoi(t, b[4]) != n || atoi(t, b[5]) != n {
 				t.Fatalf("batch line %q, want INFO batch 1/1 of %d hosts with %d open ports", b[0], n, n)
 			}
+			// Port 80 is a common port: it is probed in the first step and
+			// the second finds nothing new to probe.
+			cSyn, cProbe := parseDur(t, c[4]), parseDur(t, c[5])
 			syn, probe := parseDur(t, b[6]), parseDur(t, b[7])
-			if tc.synWait > 0 && (syn < slow || probe >= slow) {
-				t.Fatalf("batch line %q: SYN scan %v, probes %v, want SYN at least %v and probes under it", b[0], syn, probe, slow)
+			if tc.synWait > 0 && (cSyn < slow || syn < slow || cProbe >= slow || probe >= slow) {
+				t.Fatalf("lines %q and %q: want SYN scans of at least %v and probes under it", c[0], b[0], slow)
 			}
-			if tc.prWait > 0 && (probe < slow || syn >= slow) {
-				t.Fatalf("batch line %q: SYN scan %v, probes %v, want probes at least %v and SYN under it", b[0], syn, probe, slow)
+			if tc.prWait > 0 && (cProbe < slow || cSyn >= slow || syn >= slow) {
+				t.Fatalf("lines %q and %q: want the common ports probes at least %v and SYN scans under it", c[0], b[0], slow)
 			}
 
 			passes := logMatches(buf, passLineRE)
@@ -123,8 +137,9 @@ func TestServiceScanLogsSYNAndProbeTimeApart(t *testing.T) {
 			if p[1] != "INFO" || atoi(t, p[2]) != n || p[3] != "0" || p[5] != "1" || atoi(t, p[6]) != n {
 				t.Fatalf("pass line %q, want INFO with %d IPv4 hosts, 1 batch, %d open ports", p[0], n, n)
 			}
-			if parseDur(t, p[7]) != syn || parseDur(t, p[8]) != probe {
-				t.Fatalf("pass line %q: SYN and probe totals differ from the one batch's %v and %v", p[0], syn, probe)
+			near := func(a, b time.Duration) bool { return (a - b).Abs() <= 2*time.Millisecond }
+			if !near(parseDur(t, p[7]), cSyn+syn) || !near(parseDur(t, p[8]), cProbe+probe) {
+				t.Fatalf("pass line %q: SYN and probe totals differ from the steps' %v and %v", p[0], cSyn+syn, cProbe+probe)
 			}
 			if took := parseDur(t, p[4]); took < slow {
 				t.Fatalf("pass line %q: took %v, want at least %v", p[0], took, slow)

@@ -123,8 +123,11 @@ type Scanner struct {
 	// Background note scanning progress. noteScanGen is the generation
 	// whose note scan may write them (and the notes): one of an older
 	// generation can still be finishing a probe after the next Start.
+	// noteScanCommon counts the hosts whose common ports are done, which a
+	// SYN scan reaches well before the hosts are done.
 	noteScanTotal   int
 	noteScanDone    int
+	noteScanCommon  int
 	noteScanRunning bool
 	noteScanGen     uint64
 	noteScanMu      sync.RWMutex
@@ -262,7 +265,7 @@ func (s *Scanner) startLocked() {
 	s.sameHost.gen = s.gen
 	s.sameHost.mu.Unlock()
 	s.noteScanMu.Lock()
-	s.noteScanTotal, s.noteScanDone = 0, 0
+	s.noteScanTotal, s.noteScanDone, s.noteScanCommon = 0, 0, 0
 	s.noteScanRunning = false
 	s.noteScanGen = s.gen
 	s.noteQueue = nil
@@ -460,9 +463,10 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 	defer s.state.Mu.RUnlock()
 	s.noteScanMu.RLock()
 	noteProgress := map[string]interface{}{
-		"running": s.noteScanRunning,
-		"total":   s.noteScanTotal,
-		"done":    s.noteScanDone,
+		"running":    s.noteScanRunning,
+		"total":      s.noteScanTotal,
+		"done":       s.noteScanDone,
+		"commonDone": s.noteScanCommon,
 	}
 	s.noteScanMu.RUnlock()
 
@@ -1282,9 +1286,19 @@ var synScanIPv4Fn = protocol.SYNScanIPv4
 // replace it so they send nothing.
 var synScanIPv6Fn = protocol.SYNScanIPv6
 
-// probeServicesFn is the service probe resolveNotes runs on the open ports a
-// SYN scan found; tests replace it so they send nothing.
-var probeServicesFn = hostname.ProbeServices
+// probeServicesFn, when set, is run in place of the service probe on the
+// open ports each SYN scan step found on a host; tests set it so they send
+// nothing. Unset, each host gets a hostname.ServiceProbe, which keeps what
+// the earlier steps found.
+var probeServicesFn func(ip string, openPorts []int, bg <-chan struct{}) (note, name string)
+
+// newHostProbe returns the service probe of one service scan for ip.
+func newHostProbe(ip string) func(openPorts []int, bg <-chan struct{}) (note, name string) {
+	if fn := probeServicesFn; fn != nil {
+		return func(openPorts []int, bg <-chan struct{}) (string, string) { return fn(ip, openPorts, bg) }
+	}
+	return hostname.NewServiceProbe(ip).Probe
+}
 
 // The captures and probes of the ARP and NDP watches and the re-check;
 // tests replace them so they capture and send nothing.
@@ -1814,6 +1828,23 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		}
 		s.noteScanMu.Unlock()
 	}
+	incCommon := func() {
+		s.noteScanMu.Lock()
+		if s.noteScanGen == gen {
+			s.noteScanCommon++
+		}
+		s.noteScanMu.Unlock()
+	}
+	// A connect scan has no step of its own for the common ports: a host
+	// is done with them when it is done.
+	incBoth := func() {
+		s.noteScanMu.Lock()
+		if s.noteScanGen == gen {
+			s.noteScanDone++
+			s.noteScanCommon++
+		}
+		s.noteScanMu.Unlock()
+	}
 
 	bgStopped := func() bool {
 		select {
@@ -1836,10 +1867,11 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	// A host the SYN scan could not send to is not scanned: nothing is
 	// recorded or probed for it, it is taken back out of the progress total
 	// (a later pass that tries it again adds it anew), and it is returned
-	// to be tried again.
+	// to be tried again. counted says the hosts were counted as done with
+	// their common ports, which is taken back too.
 	var synMissed int
 	var synErr error
-	synFailed := func(missed []string, err error) {
+	synFailed := func(missed []string, err error, counted bool) {
 		retry = append(retry, missed...)
 		synMissed += len(missed)
 		if synErr == nil {
@@ -1848,6 +1880,9 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		s.noteScanMu.Lock()
 		if s.noteScanGen == gen {
 			s.noteScanTotal -= len(missed)
+			if counted {
+				s.noteScanCommon -= len(missed)
+			}
 		}
 		s.noteScanMu.Unlock()
 	}
@@ -1863,45 +1898,88 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	}
 	var missed4, missed6 int
 
+	// synSteps service-scans the hosts of one IP version in two SYN scan
+	// steps. The common ports of every host go first, in one scan, and the
+	// hosts are probed on what it found, so the first notes show up after a
+	// short scan rather than after every port of a batch. The other ports
+	// then go batch by batch, and a host is probed only on the ports that
+	// step newly found. Every port of every host is sent once. Only the
+	// hosts the first step reached go on to the second. The open ports of
+	// IPv4 hosts are recorded after each step.
+	synSteps := func(version int, ips []string, syn func(targets []net.IP, ports []int) (map[string][]int, error)) {
+		if bgStopped() {
+			return
+		}
+		record := func(hosts []string, open map[string][]int) {
+			if version != 4 {
+				return
+			}
+			// Under hostnameMu, so that no forget falls between the check
+			// and the write.
+			s.hostnameMu.RLock()
+			kept := slices.DeleteFunc(slices.Clone(hosts), func(ip string) bool { return s.forgotSinceLocked(ip, since) })
+			s.noteOpenPorts(kept, open)
+			s.hostnameMu.RUnlock()
+		}
+		synBegin := time.Now()
+		topOpen, err := syn(parseIPs(ips), hostname.TopPorts())
+		synTook := time.Since(synBegin)
+		reached, missed := synScanMissed(ips, err)
+		if len(missed) > 0 {
+			synFailed(missed, err, false)
+			pass.batches -= noteBatches(len(ips)) - noteBatches(len(reached))
+		}
+		record(reached, topOpen)
+		probes := make(map[string]func([]int, <-chan struct{}) (string, string), len(reached))
+		for _, ip := range reached {
+			probes[ip] = newHostProbe(ip)
+		}
+		probe := func(ip string, ports []int) (string, string) { return probes[ip](ports, bg) }
+		probeBegin := time.Now()
+		probeHosts(reached, topOpen, bgStopped, probe, setNote, incCommon)
+		pass.commonDone(version, reached, topOpen, synTook, time.Since(probeBegin))
+
+		rest := hostname.RemainingPorts()
+		for start := 0; start < len(reached) && !bgStopped(); start += noteBatchSize {
+			batch := reached[start:min(start+noteBatchSize, len(reached))]
+			synBegin := time.Now()
+			openMap, err := syn(parseIPs(batch), rest)
+			synTook := time.Since(synBegin)
+			covered, missed := synScanMissed(batch, err)
+			if len(missed) > 0 {
+				synFailed(missed, err, true)
+			}
+			found := make(map[string][]int, len(covered))
+			all := make(map[string][]int, len(covered))
+			for _, ip := range covered {
+				for _, p := range openMap[ip] {
+					if !slices.Contains(topOpen[ip], p) {
+						found[ip] = append(found[ip], p)
+					}
+				}
+				if ports := slices.Concat(topOpen[ip], found[ip]); len(ports) > 0 {
+					all[ip] = slices.Sorted(slices.Values(ports))
+				}
+			}
+			record(covered, all)
+			probeBegin := time.Now()
+			probeHosts(covered, found, bgStopped, probe, setNote, incDone)
+			pass.batchDone(version, covered, all, synTook, time.Since(probeBegin))
+		}
+	}
+
 	// Phase 1: IPv4 hosts. A fast SYN scan finds open ports across all hosts at
 	// once (no per-port connect timeout), then each host's open ports are probed
 	// for HTTP/HTTPS/DB services. Falls back to connect scanning when the
 	// interface has no IPv4 address.
 	if len(v4ips) > 0 && s.localIP != nil {
-		ports := allTCPPorts()
-		// Scan in batches so notes and progress appear periodically rather than
-		// only after the whole host set finishes.
-		const batchSize = noteBatchSize
-		for start := 0; start < len(v4ips) && !bgStopped(); start += batchSize {
-			end := min(start+batchSize, len(v4ips))
-			batch := v4ips[start:end]
-			var targets []net.IP
-			for _, ipStr := range batch {
-				if ip := net.ParseIP(ipStr); ip != nil {
-					targets = append(targets, ip)
-				}
-			}
-			synBegin := time.Now()
-			openMap, err := synScanIPv4Fn(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
-			synTook := time.Since(synBegin)
-			covered, missed := synScanMissed(batch, err)
-			if len(missed) > 0 {
-				synFailed(missed, err)
-			}
-			// Under hostnameMu, so that no forget falls between the check
-			// and the write.
-			s.hostnameMu.RLock()
-			kept := slices.DeleteFunc(slices.Clone(covered), func(ip string) bool { return s.forgotSinceLocked(ip, since) })
-			s.noteOpenPorts(kept, openMap)
-			s.hostnameMu.RUnlock()
-			probeBegin := time.Now()
-			probeHosts(covered, openMap, bg, bgStopped, setNote, incDone)
-			pass.batchDone(4, covered, openMap, synTook, time.Since(probeBegin))
-		}
+		synSteps(4, v4ips, func(targets []net.IP, ports []int) (map[string][]int, error) {
+			return synScanIPv4Fn(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
+		})
 		missed4 = warnSYN("IPv4", len(v4ips))
 	} else if len(v4ips) > 0 {
 		connectBegin := time.Now()
-		resolveNotesStreamFn(v4ips, bg, setNote, incDone)
+		resolveNotesStreamFn(v4ips, bg, setNote, incBoth)
 		pass.connect += time.Since(connectBegin)
 	}
 
@@ -1910,32 +1988,13 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	// scan runs whenever the interface has either. Falls back to connect scanning
 	// when it has neither.
 	if len(v6ips) > 0 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
-		ports := allTCPPorts()
-		const batchSize = noteBatchSize
-		for start := 0; start < len(v6ips) && !bgStopped(); start += batchSize {
-			end := min(start+batchSize, len(v6ips))
-			batch := v6ips[start:end]
-			var targets []net.IP
-			for _, ipStr := range batch {
-				if ip := net.ParseIP(ipStr); ip != nil {
-					targets = append(targets, ip)
-				}
-			}
-			synBegin := time.Now()
-			openMap, err := synScanIPv6Fn(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
-			synTook := time.Since(synBegin)
-			covered, missed := synScanMissed(batch, err)
-			if len(missed) > 0 {
-				synFailed(missed, err)
-			}
-			probeBegin := time.Now()
-			probeHosts(covered, openMap, bg, bgStopped, setNote, incDone)
-			pass.batchDone(6, covered, openMap, synTook, time.Since(probeBegin))
-		}
+		synSteps(6, v6ips, func(targets []net.IP, ports []int) (map[string][]int, error) {
+			return synScanIPv6Fn(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
+		})
 		missed6 = warnSYN("IPv6", len(v6ips))
 	} else if len(v6ips) > 0 {
 		connectBegin := time.Now()
-		resolveNotesStreamFn(v6ips, bg, setNote, incDone)
+		resolveNotesStreamFn(v6ips, bg, setNote, incBoth)
 		pass.connect += time.Since(connectBegin)
 	}
 	pass.complete(len(v4ips)-missed4, len(v6ips)-missed6, time.Since(begin), bgStopped())
@@ -1958,6 +2017,17 @@ var noteBatchInfoMax = 8
 
 func noteBatches(hosts int) int {
 	return (hosts + noteBatchSize - 1) / noteBatchSize
+}
+
+// parseIPs returns the addresses of ips that parse.
+func parseIPs(ips []string) []net.IP {
+	var out []net.IP
+	for _, s := range ips {
+		if ip := net.ParseIP(s); ip != nil {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 // noteScanLog adds up what the batches of one service scan pass found and
@@ -1991,6 +2061,20 @@ func (l *noteScanLog) batchDone(version int, batch []string, openMap map[string]
 		l.done, l.batches, version, len(batch), open, syn.Round(time.Millisecond), probe.Round(time.Millisecond))
 }
 
+// commonDone logs the SYN scan of the common ports of the hosts in hosts,
+// whose open ports are in openMap, and the probes of them, and adds their
+// times to the pass. Their open ports are counted with the batches.
+func (l *noteScanLog) commonDone(version int, hosts []string, openMap map[string][]int, syn, probe time.Duration) {
+	open := 0
+	for _, ip := range hosts {
+		open += len(openMap[ip])
+	}
+	l.syn += syn
+	l.probe += probe
+	logx.Infof("service scan common ports (IPv%d) complete: %d hosts, %d open ports, SYN scan %v, probes %v",
+		version, len(hosts), open, syn.Round(time.Millisecond), probe.Round(time.Millisecond))
+}
+
 // complete logs the pass's total.
 func (l *noteScanLog) complete(v4, v6 int, took time.Duration, stopped bool) {
 	var extra string
@@ -2007,11 +2091,11 @@ func (l *noteScanLog) complete(v4, v6 int, took time.Duration, stopped bool) {
 // probeWorkers is how many hosts probeHosts service-probes at once.
 const probeWorkers = 16
 
-// probeHosts service-probes the open ports in openMap of each host in ips,
-// up to probeWorkers hosts at once and the ports of one host one after
-// another, and returns when every probe it started has ended. No host is
-// started once stopped reports true.
-func probeHosts(ips []string, openMap map[string][]int, bg <-chan struct{}, stopped func() bool, setNote func(ip, note, name string), done func()) {
+// probeHosts runs probe on the open ports in openMap of each host in ips
+// that has any, up to probeWorkers hosts at once, and calls done, when it is
+// not nil, for each host it has finished. It returns when every probe it
+// started has ended. No host is started once stopped reports true.
+func probeHosts(ips []string, openMap map[string][]int, stopped func() bool, probe func(ip string, ports []int) (note, name string), setNote func(ip, note, name string), done func()) {
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range min(probeWorkers, len(ips)) {
@@ -2022,10 +2106,14 @@ func probeHosts(ips []string, openMap map[string][]int, bg <-chan struct{}, stop
 					return
 				}
 				ip := ips[i]
-				if note, name := probeServicesFn(ip, openMap[ip], bg); note != "" || name != "" {
-					setNote(ip, note, name)
+				if ports := openMap[ip]; len(ports) > 0 {
+					if note, name := probe(ip, ports); note != "" || name != "" {
+						setNote(ip, note, name)
+					}
 				}
-				done()
+				if done != nil {
+					done()
+				}
 			}
 		})
 	}
@@ -2035,10 +2123,13 @@ func probeHosts(ips []string, openMap map[string][]int, bg <-chan struct{}, stop
 // setNoteLocked records the note and the certificate name the service scan
 // found for ip. A certificate name names the host only while no lookup has
 // (lock order state.Mu, then hostnameMu, as resolveHostnames takes them).
-// The caller holds s.state.Mu.
+// It takes the place of the certificate name an earlier step of the scan
+// gave, which came from a higher port. The caller holds s.state.Mu.
 func (s *Scanner) setNoteLocked(ip, note, name string) {
+	var prev string
 	if name != "" {
 		s.hostnameMu.Lock()
+		prev = s.certNames[ip]
 		s.certNames[ip] = name
 		if _, named := s.hostnameMap[ip]; named {
 			name = ""
@@ -2050,21 +2141,12 @@ func (s *Scanner) setNoteLocked(ip, note, name string) {
 			if note != "" {
 				s.state.Hosts[i].Note = note
 			}
-			if cur := s.state.Hosts[i].Hostname; name != "" && (cur == "" || cur == s.sshNameLocked(s.state.Hosts[i])) {
+			if cur := s.state.Hosts[i].Hostname; name != "" && (cur == "" || cur == prev || cur == s.sshNameLocked(s.state.Hosts[i])) {
 				s.state.Hosts[i].Hostname = name
 			}
 			break
 		}
 	}
-}
-
-// allTCPPorts returns the full 1-65535 TCP port list for a SYN scan.
-func allTCPPorts() []int {
-	ports := make([]int, 65535)
-	for i := range ports {
-		ports[i] = i + 1
-	}
-	return ports
 }
 
 // arpForHostnames does a quick ARP scan to get IPv4->MAC mappings for hostname resolution.

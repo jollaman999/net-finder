@@ -96,7 +96,8 @@ func TestServiceProbesRunHostsInParallel(t *testing.T) {
 }
 
 // Once the scan is stopped no new host is probed: only the hosts whose
-// probes were already out finish.
+// probes were already out finish. Stopped in the common ports step, no host
+// counts done, as none has had its other ports scanned.
 func TestServiceProbesStopStartsNoNewHost(t *testing.T) {
 	const n, workers = 40, 16
 	fakeLookups(t)
@@ -127,7 +128,7 @@ func TestServiceProbesStopStartsNoNewHost(t *testing.T) {
 	if got := calls.Load(); got != workers {
 		t.Fatalf("%d hosts were probed, want only the %d out when the scan stopped", got, workers)
 	}
-	if got := noteScanDoneOf(s); got != workers {
-		t.Fatalf("%d hosts counted done, want %d", got, workers)
+	if got := noteScanDoneOf(s); got != 0 {
+		t.Fatalf("%d hosts counted done, want 0", got)
 	}
 }
