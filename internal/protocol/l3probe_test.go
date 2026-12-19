@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -187,5 +188,75 @@ func TestL3ProbeICMPAnswerStopsWaitingPortProbes(t *testing.T) {
 	}
 	if got := taken.Load(); got != 0 {
 		t.Fatalf("an address the ping answered took %d probe tokens, want 0", got)
+	}
+}
+
+// fakeRoutes stands in for the kernel's routing: each address goes out of
+// the interface routes names, and one not named cannot be told.
+func fakeRoutes(t *testing.T, scanIface string, routes map[string]string) {
+	t.Helper()
+	netutil.SetScanInterface(scanIface)
+	t.Cleanup(func() { netutil.SetScanInterface("") })
+	t.Cleanup(netutil.SetEgressLookup(func(ips []net.IP) []string {
+		out := make([]string, len(ips))
+		for i, ip := range ips {
+			out[i] = routes[ip.String()]
+		}
+		return out
+	}))
+}
+
+// recordICMPTargets stubs the ICMP sweep and keeps the addresses it is given.
+func recordICMPTargets(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var got []string
+	stubICMPSweep(t, func(_ context.Context, targets []net.IP, _ map[string]bool, _ time.Duration, _ func(string)) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ip := range targets {
+			got = append(got, ip.String())
+		}
+	})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+}
+
+// An address routed out of another interface gets neither the TCP probes nor
+// the ping; one on the scan interface and one whose route cannot be told get
+// both. The loopback refuses the probe ports, so a probed address is alive.
+func TestL3ProbeSkipsAddressesRoutedOffTheScanInterface(t *testing.T) {
+	fakeRoutes(t, "lo", map[string]string{"127.0.0.1": "wg0", "127.0.0.2": "lo"})
+	pinged := recordICMPTargets(t)
+	in := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2), net.IPv4(127, 0, 0, 3)}
+
+	alive := L3ProbeIPs(in, 10*time.Millisecond)
+	if want := map[string]bool{"127.0.0.2": true, "127.0.0.3": true}; !reflect.DeepEqual(alive, want) {
+		t.Errorf("L3ProbeIPs alive = %v, want %v", alive, want)
+	}
+	if got, want := pinged(), []string{"127.0.0.2", "127.0.0.3"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("pinged = %v, want %v", got, want)
+	}
+
+	_, sn, _ := net.ParseCIDR("127.0.0.0/30")
+	alive = L3ProbeScanStream(context.Background(), []*net.IPNet{sn}, nil, 10*time.Millisecond, nil)
+	if want := map[string]bool{"127.0.0.2": true}; !reflect.DeepEqual(alive, want) {
+		t.Errorf("L3ProbeScanStream alive = %v, want %v", alive, want)
+	}
+}
+
+// With no scan interface set every address is probed.
+func TestL3ProbeKeepsAllWithoutScanInterface(t *testing.T) {
+	fakeRoutes(t, "", map[string]string{"127.0.0.1": "wg0", "127.0.0.2": "wg0"})
+	pinged := recordICMPTargets(t)
+	alive := L3ProbeIPs([]net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2)}, 10*time.Millisecond)
+	if want := map[string]bool{"127.0.0.1": true, "127.0.0.2": true}; !reflect.DeepEqual(alive, want) {
+		t.Errorf("alive = %v, want %v", alive, want)
+	}
+	if got := pinged(); len(got) != 2 {
+		t.Errorf("pinged = %v, want both", got)
 	}
 }

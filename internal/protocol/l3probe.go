@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/netutil"
 
 	"golang.org/x/net/icmp"
@@ -58,7 +59,7 @@ func L3ProbeScanStream(ctx context.Context, subnets []*net.IPNet, localIP net.IP
 		}
 		targets = append(targets, netutil.ExpandCIDR(sn)...)
 	}
-	return l3Probe(ctx, targets, timeout, onAlive)
+	return probeL3(ctx, targets, timeout, onAlive, true)
 }
 
 // L3ProbeIPs probes a specific set of IPs for liveness via routed TCP connects
@@ -69,7 +70,18 @@ func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
 }
 
 func l3Probe(ctx context.Context, targets []net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {
+	return probeL3(ctx, targets, timeout, onAlive, false)
+}
+
+// probeL3 probes targets, leaving out the excluded addresses and those routed
+// out of an interface other than the scan's. logSkips logs how many of the
+// latter there were.
+func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAlive func(ip string), logSkips bool) map[string]bool {
 	targets = netutil.FilterExcluded(targets)
+	targets, off, via := netutil.FilterOffInterface(targets)
+	if logSkips && len(off) > 0 {
+		logx.Infof("L3 probe skips %d addresses routed out of %s, not %s", len(off), via, netutil.ScanInterface())
+	}
 	alive := make(map[string]bool)
 	if len(targets) == 0 {
 		return alive

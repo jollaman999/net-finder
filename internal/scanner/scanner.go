@@ -1746,19 +1746,51 @@ func (s *Scanner) queueNoteScan(hosts []models.HostEntry) {
 // noteTargets picks the hosts of hosts still to be service-scanned, split by
 // IP version, and marks them in scanned.
 func (s *Scanner) noteTargets(hosts []models.HostEntry, scanned map[string]bool) (v4ips, v6ips []string) {
+	var picked []models.HostEntry
+	var ips []net.IP
 	for _, h := range hosts {
 		// The scanner's own ports are not probed: it would only be
 		// talking to itself.
 		if h.Note != "" || scanned[h.IP] || s.isSelf(h.IP) {
 			continue
 		}
+		ip := net.ParseIP(h.IP)
 		// Gateways are left out of the 1-65535 sweep: 65535 SYNs in a few
 		// seconds land on the router's control plane, where policing (CoPP)
 		// can drop the routing protocols' own packets with them.
-		if ip := net.ParseIP(h.IP); ip != nil && netutil.IsGateway(ip) {
+		if ip != nil && netutil.IsGateway(ip) {
 			continue
 		}
 		scanned[h.IP] = true
+		picked = append(picked, h)
+		ips = append(ips, ip)
+	}
+	// A host the kernel routes out of another interface (a VPN tunnel taking
+	// the default route) is not on the scanned network, and the sweep would
+	// only load that interface. It is not marked scanned, so it is looked at
+	// again if it turns up once more.
+	_, off, via := netutil.FilterOffInterface(ips)
+	skip := make(map[string]bool, len(off))
+	if len(off) > 0 {
+		names := make([]string, 0, 5)
+		for _, ip := range off {
+			skip[ip.String()] = true
+			if len(names) < 5 {
+				names = append(names, ip.String())
+			}
+		}
+		more := ""
+		if len(off) > len(names) {
+			more = " ..."
+		}
+		logx.Infof("service scan skips %d hosts routed out of %s, not %s: %s%s",
+			len(off), via, netutil.ScanInterface(), strings.Join(names, ", "), more)
+	}
+	for i, h := range picked {
+		if ips[i] != nil && skip[ips[i].String()] {
+			delete(scanned, h.IP)
+			continue
+		}
 		if h.IPVersion == 4 {
 			v4ips = append(v4ips, h.IP)
 		} else {

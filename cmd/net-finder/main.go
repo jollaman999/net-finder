@@ -288,6 +288,9 @@ func main() {
 
 	// Link-local IPv6 targets can only be dialled with an interface zone.
 	hostname.SetScanZone(iface.Name)
+	// Addresses the kernel routes out of another interface get no SYN scan
+	// or L3 probe.
+	netutil.SetScanInterface(iface.Name)
 
 	var localIP net.IP
 	var localMAC net.HardwareAddr
