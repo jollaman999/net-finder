@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
@@ -173,6 +174,34 @@ func sshHWAddr(mac string) string {
 	return hw.String()
 }
 
+// maxSSHName is the longest host name kept from an SSH target, in bytes:
+// the longest a DNS name can be.
+const maxSSHName = 255
+
+// sshName returns the first line of a host name an SSH target reports, with
+// control characters dropped and cut to maxSSHName bytes on a character
+// boundary.
+func sshName(s string) string {
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if len(s) > maxSSHName {
+		n := maxSSHName
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = strings.TrimSpace(s[:n])
+	}
+	return s
+}
+
 // ObserveSSH takes the hosts the SSH target named target sees now. A host
 // not listed yet is listed, as the scan lists a host it finds; a listed one
 // gets target among its sources, and its MAC, vendor and name when it has
@@ -193,7 +222,7 @@ func (s *Scanner) ObserveSSH(target string, obs []models.SSHObservation) {
 		if mac != "" {
 			macs = append(macs, mac)
 		}
-		list = append(list, sshObs{ip: ip.String(), version: v, mac: mac, name: strings.TrimSpace(o.Name), subnet: s.findSubnet(ip)})
+		list = append(list, sshObs{ip: ip.String(), version: v, mac: mac, name: sshName(o.Name), subnet: s.findSubnet(ip)})
 	}
 	if len(list) == 0 {
 		return

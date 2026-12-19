@@ -712,3 +712,37 @@ func TestSSHHostQueuedForServiceScan(t *testing.T) {
 		t.Fatalf("queued for the service scan = %v, want [198.51.100.91]", queued)
 	}
 }
+
+// A host name an SSH target reports is kept to one line of at most 255
+// bytes, the longest a DNS name can be, cut on a character boundary.
+// A name within that is kept as it is.
+func TestObserveSSHClipsLongName(t *testing.T) {
+	s, _ := sshScanner(t, nil, nil)
+	long := strings.Repeat("a", 1<<20)
+	wide := strings.Repeat("\u00e9", 200)
+	s.ObserveSSH("t1", []models.SSHObservation{
+		obs("198.51.100.1", "00:11:22:00:00:01", long),
+		obs("198.51.100.2", "00:11:22:00:00:02", wide),
+		obs("198.51.100.3", "00:11:22:00:00:03", " printer.example.com "),
+		obs("198.51.100.4", "00:11:22:00:00:04", "nas\x1b[31m\r\nsecond line"),
+		obs("198.51.100.5", "00:11:22:00:00:05", strings.Repeat("b", 255)),
+	})
+	waitSSHNames(t, s)
+
+	got := hostsByIP(s)
+	if n := got["198.51.100.1"].Hostname; n != strings.Repeat("a", 255) {
+		t.Errorf("1 MiB name kept as %d bytes, want the first 255", len(n))
+	}
+	if n := got["198.51.100.2"].Hostname; n != strings.Repeat("\u00e9", 127) {
+		t.Errorf("400 byte name kept as %q (%d bytes), want 127 whole characters", n, len(n))
+	}
+	if n := got["198.51.100.3"].Hostname; n != "printer.example.com" {
+		t.Errorf("name = %q, want printer.example.com", n)
+	}
+	if n := got["198.51.100.4"].Hostname; n != "nas[31m" {
+		t.Errorf("name = %q, want nas[31m", n)
+	}
+	if n := got["198.51.100.5"].Hostname; n != strings.Repeat("b", 255) {
+		t.Errorf("255 byte name kept as %d bytes, want all 255", len(n))
+	}
+}
