@@ -3,7 +3,9 @@ package scanner
 import (
 	"fmt"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -380,14 +382,20 @@ func TestGetHostsHoldsNoLockForExclusion(t *testing.T) {
 		}
 	}
 
-	start := time.Now()
-	for _, h := range got {
-		netutil.ExcludedHost(h.IP, h.MAC)
+	// The shortest of a few runs is what the check costs when nothing else
+	// gets in its way.
+	check := time.Duration(1<<63 - 1)
+	for range 3 {
+		start := time.Now()
+		for _, h := range got {
+			netutil.ExcludedHost(h.IP, h.MAC)
+		}
+		check = min(check, time.Since(start))
 	}
-	check := time.Since(start)
 
 	stop := make(chan struct{})
 	readerDone := make(chan struct{})
+	var reads atomic.Int64
 	go func() {
 		defer close(readerDone)
 		for {
@@ -396,23 +404,36 @@ func TestGetHostsHoldsNoLockForExclusion(t *testing.T) {
 				return
 			default:
 				s.GetHosts()
+				reads.Add(1)
 			}
 		}
 	}()
-	var worst time.Duration
-	for end := time.Now().Add(time.Second); time.Now().Before(end); {
+	// The median wait, not the longest: on a busy machine a writer now and
+	// then waits a few ms on the copy GetHosts takes under the lock, while
+	// with the check under the lock nearly every writer waits for most of it.
+	var waits []time.Duration
+	end, giveUp := time.Now().Add(time.Second), time.Now().Add(30*time.Second)
+	for time.Now().Before(end) || reads.Load() < 3 {
+		if time.Now().After(giveUp) {
+			break
+		}
 		t0 := time.Now()
 		s.state.Mu.Lock()
-		worst = max(worst, time.Since(t0))
+		waits = append(waits, time.Since(t0))
 		s.state.Mu.Unlock()
 		time.Sleep(time.Millisecond)
 	}
 	close(stop)
 	<-readerDone
 
-	t.Logf("exclusion check of %d hosts against %d rules: %v; longest a writer waited on GetHosts: %v", nHosts, nRules, check, worst)
-	if worst > check/4 {
-		t.Fatalf("a writer waited %v on GetHosts, the exclusion check takes %v: it runs under the lock", worst, check)
+	if n := reads.Load(); n < 3 {
+		t.Fatalf("GetHosts ran %d times while the writer measured, want at least 3", n)
+	}
+	slices.Sort(waits)
+	median, worst := waits[len(waits)/2], waits[len(waits)-1]
+	t.Logf("exclusion check of %d hosts against %d rules: %v; a writer waited on GetHosts %v at the median, %v at most (%d waits)", nHosts, nRules, check, median, worst, len(waits))
+	if median > check/4 {
+		t.Fatalf("a writer waited %v (median) on GetHosts, the exclusion check takes %v: it runs under the lock", median, check)
 	}
 }
 
