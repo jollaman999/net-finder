@@ -142,7 +142,7 @@ func Defaults() Settings {
 		Mode:         string(models.IPModeBoth),
 		AutoScan:     true,
 		ARPRate:      10,
-		ProbeRate:    100,
+		ProbeRate:    300,
 		PortscanRate: 500,
 		SYNRate:      20000,
 	}, Log: Log{

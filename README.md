@@ -126,7 +126,7 @@ sudo ./net-finder [options]
 | `-auto` | `true` | Start scanning automatically on launch |
 | `-mode` | `both` | IP version mode: `ipv4`, `ipv6`, or `both` |
 | `-arp-rate` | `10` | Max ARP packets/sec (kept low to stay under Dynamic ARP Inspection thresholds), 1-1000 |
-| `-probe-rate` | `100` | Max routed L3 liveness probes/sec, 1-10000 |
+| `-probe-rate` | `300` | Max routed L3 liveness probes/sec, 1-10000 |
 | `-syn-rate` | `20000` | SYN-scan send rate (packets/sec) for the background service scan, 1-100000 |
 | `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned, 1-10000 |
 | `-https` | `true` | Serve the web UI over HTTPS; `-https=false` serves plain HTTP |

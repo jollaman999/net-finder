@@ -122,7 +122,7 @@ sudo ./net-finder [옵션]
 | `-auto` | `true` | 실행 시 자동 스캔 시작 |
 | `-mode` | `both` | IP 버전 모드: `ipv4`, `ipv6`, `both` |
 | `-arp-rate` | `10` | 초당 최대 ARP 패킷 수 (Dynamic ARP Inspection 임계치 회피를 위해 낮게 유지), 1-1000 |
-| `-probe-rate` | `100` | 초당 최대 라우팅 L3 liveness 프로브 수, 1-10000 |
+| `-probe-rate` | `300` | 초당 최대 라우팅 L3 liveness 프로브 수, 1-10000 |
 | `-syn-rate` | `20000` | 백그라운드 서비스 스캔의 SYN 스캔 전송 속도 (초당 패킷 수), 1-100000 |
 | `-portscan-rate` | `500` | 지연 기반 적응형 포트 스캔 속도의 상한 (초당 연결 수). 스캔하는 주소 계열의 주소가 인터페이스에 없을 때 씀, 1-10000 |
 | `-https` | `true` | 웹 UI 를 HTTPS 로 제공. `-https=false` 면 평문 HTTP 로 제공 |

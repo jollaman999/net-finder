@@ -54,7 +54,7 @@ func TestDefaultsWithoutFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := General{Port: 9090, Interface: "", Subnets: "", Mode: "both", AutoScan: true,
-		ARPRate: 10, ProbeRate: 100, PortscanRate: 500, SYNRate: 20000}
+		ARPRate: 10, ProbeRate: 300, PortscanRate: 500, SYNRate: 20000}
 	if got := st.Get().General; got != want {
 		t.Fatalf("defaults %+v, want %+v", got, want)
 	}
@@ -116,7 +116,7 @@ func TestSaveAndReload(t *testing.T) {
 	if again.Get() != got {
 		t.Fatalf("reloaded %+v, want %+v", again.Get(), got)
 	}
-	if g := again.Get(); g.ARPRate != 10 || g.ProbeRate != 100 || g.Interface != "" {
+	if g := again.Get(); g.ARPRate != 10 || g.ProbeRate != 300 || g.Interface != "" {
 		t.Fatalf("fields the patch left out changed: %+v", g)
 	}
 
