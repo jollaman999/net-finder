@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/netutil"
 )
 
@@ -171,16 +172,7 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 	// Give the reader a moment to attach before flooding.
 	time.Sleep(50 * time.Millisecond)
 
-	// Single send pass: one SYN per (host, port), globally rate-limited.
-	var tcp [20]byte
-	addrs := make([]syscall.SockaddrInet4, len(v4hosts))
-	for i, ip4 := range v4hosts {
-		copy(addrs[i].Addr[:], ip4)
-	}
-	sendSYNRounds(v4hosts, ports, stopCh, func(i, port int) {
-		seg := buildSYN(src4, v4hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
-		_ = syscall.Sendto(sendFD, seg, 0, &addrs[i])
-	})
+	sendSYNv4(sendFD, src4, v4hosts, ports, stopCh)
 
 	// Wait for the last responses to arrive, then stop the reader.
 	time.Sleep(timeout)
@@ -189,6 +181,49 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 
 	collectOpen(states, result)
 	return result, nil
+}
+
+// sendtoFn sends one SYN; tests replace it so they send nothing.
+var sendtoFn = syscall.Sendto
+
+// synSendTally counts the SYNs of a send pass and those the kernel refused
+// (a firewall rule, no route, a full send buffer).
+type synSendTally struct {
+	sent, failed int
+	first        error
+}
+
+func (t *synSendTally) note(err error) {
+	t.sent++
+	if err != nil {
+		if t.failed == 0 {
+			t.first = err
+		}
+		t.failed++
+	}
+}
+
+// warn logs one line when any SYN of the pass failed to go out.
+func (t *synSendTally) warn(family string) {
+	if t.failed > 0 {
+		logx.Warnf("SYN scan (%s): %d of %d SYNs failed to send, first error: %v", family, t.failed, t.sent, t.first)
+	}
+}
+
+// sendSYNv4 is the single send pass of an IPv4 scan: one SYN per (host,
+// port) out of fd, globally rate-limited.
+func sendSYNv4(fd int, src4 net.IP, hosts []net.IP, ports []int, stopCh <-chan struct{}) {
+	var tcp [20]byte
+	addrs := make([]syscall.SockaddrInet4, len(hosts))
+	for i, ip4 := range hosts {
+		copy(addrs[i].Addr[:], ip4.To4())
+	}
+	var tally synSendTally
+	sendSYNRounds(hosts, ports, stopCh, func(i, port int) {
+		seg := buildSYN(src4, hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
+		tally.note(sendtoFn(fd, seg, 0, &addrs[i]))
+	})
+	tally.warn("IPv4")
 }
 
 // sendSYNRounds calls send once per (host, port), each call waiting on the
@@ -411,10 +446,12 @@ func (snd *v6Senders) close() {
 // send sends one SYN per (host, port), globally rate-limited.
 func (snd *v6Senders) send(ports []int, stopCh <-chan struct{}) {
 	var tcp [20]byte
+	var tally synSendTally
 	sendSYNRounds(snd.hosts, ports, stopCh, func(i, port int) {
 		seg := buildSYN6(snd.srcs[i], snd.hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
-		_ = syscall.Sendto(snd.fds[i], seg, 0, &snd.addrs[i])
+		tally.note(sendtoFn(snd.fds[i], seg, 0, &snd.addrs[i]))
 	})
+	tally.warn("IPv6")
 }
 
 // parseSYNACK6 is parseSYNACK for IPv6. The IPv6 header is a fixed 40 bytes, so
