@@ -21,6 +21,10 @@ import (
 // Windows hosts that drop ICMP echo but keep 445/139/135/3389 reachable.
 var l3ProbePorts = []int{445, 139, 135, 3389, 22, 80, 443, 3306, 5432, 1433, 1521, 6379, 27017, 8080, 23}
 
+// probeAcquire takes a token of the global probe limit for one TCP probe. A
+// variable so tests can count the tokens taken.
+var probeAcquire = netutil.ProbeAcquireContext
+
 // L3ProbeScanStream discovers live hosts in routed (non-attached) subnets
 // using normal L3 traffic from our real source IP - TCP connects plus a
 // best-effort ICMP echo sweep. It never forges a source address, so it is
@@ -170,11 +174,7 @@ func l3Probe(targets []net.IP, timeout time.Duration, onAlive func(ip string)) m
 					ports.Add(1)
 					go func(port int) {
 						defer ports.Done()
-						if ctx.Err() != nil {
-							return
-						}
-						netutil.ProbeAcquire()
-						if ctx.Err() != nil || isAlive(ipStr) || netutil.Excluded(ip) {
+						if probeAcquire(ctx) != nil || isAlive(ipStr) || netutil.Excluded(ip) {
 							return
 						}
 						d := net.Dialer{Timeout: tcpTimeout}

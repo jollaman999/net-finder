@@ -1,8 +1,11 @@
 package protocol
 
 import (
+	"context"
 	"net"
+	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,5 +62,69 @@ func TestL3ProbeSkipsExcludedAddresses(t *testing.T) {
 	alive := l3Probe([]net.IP{net.IPv4(127, 0, 0, 1)}, 10*time.Millisecond, func(string) { called = true })
 	if len(alive) != 0 || called {
 		t.Fatalf("alive = %v, onAlive called %v; want the excluded loopback left alone", alive, called)
+	}
+}
+
+// countProbeTokens slows the global probe limit so the port goroutines of an
+// address queue for tokens, and counts the tokens the TCP probes take.
+func countProbeTokens(t *testing.T) *atomic.Int64 {
+	t.Helper()
+	netutil.SetProbeRate(10)
+	t.Cleanup(func() { netutil.SetProbeRate(0) })
+	var n atomic.Int64
+	orig := probeAcquire
+	probeAcquire = func(ctx context.Context) error {
+		err := orig(ctx)
+		if err == nil {
+			n.Add(1)
+		}
+		return err
+	}
+	t.Cleanup(func() { probeAcquire = orig })
+	return &n
+}
+
+// Once one port of an address answers, the port goroutines still waiting for
+// a token give up without one. They used to take a token each and only then
+// see the address was done, so a live address cost all fifteen.
+func TestL3ProbeLiveAddressTakesNoTokensAfterAnswer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	open := ln.Addr().(*net.TCPAddr).Port
+	origPorts := l3ProbePorts
+	l3ProbePorts = append([]int{open}, origPorts[1:]...)
+	t.Cleanup(func() { l3ProbePorts = origPorts })
+	tokens := countProbeTokens(t)
+
+	lo := net.IPv4(127, 0, 0, 1)
+	alive := l3Probe([]net.IP{lo}, 10*time.Millisecond, nil)
+	if !alive[lo.String()] {
+		t.Fatalf("alive = %v, want the loopback", alive)
+	}
+	got := tokens.Load()
+	t.Logf("a live address took %d probe tokens", got)
+	if got < 1 || got > 2 {
+		t.Fatalf("a live address took %d probe tokens, want 1 or 2", got)
+	}
+}
+
+// An address that answers nothing still gets every probe port, one token each.
+// The limited broadcast address fails each connect at once without a packet
+// leaving the host; as root the ICMP sweep would ping it, so that run skips.
+func TestL3ProbeQuietAddressTakesATokenPerPort(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("as root the ICMP sweep would send a broadcast ping")
+	}
+	tokens := countProbeTokens(t)
+	quiet := net.IPv4(255, 255, 255, 255)
+	alive := l3Probe([]net.IP{quiet}, 10*time.Millisecond, nil)
+	if alive[quiet.String()] {
+		t.Fatalf("alive = %v, want nothing", alive)
+	}
+	if got, want := tokens.Load(), int64(len(l3ProbePorts)); got != want {
+		t.Fatalf("a quiet address took %d probe tokens, want %d", got, want)
 	}
 }

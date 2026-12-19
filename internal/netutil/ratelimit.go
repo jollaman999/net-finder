@@ -1,6 +1,7 @@
 package netutil
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -102,6 +103,33 @@ func (l *Limiter) Acquire() {
 	select {
 	case <-l.tokens:
 	case <-l.stop:
+	}
+}
+
+// AcquireContext blocks until the limiter permits one operation or ctx is done,
+// whichever comes first. When ctx is done it returns ctx.Err() and leaves the
+// tokens to other callers. A nil limiter is a no-op (unlimited).
+func (l *Limiter) AcquireContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if l == nil {
+		return nil
+	}
+	select {
+	case <-l.tokens:
+		if err := ctx.Err(); err != nil {
+			select {
+			case l.tokens <- struct{}{}:
+			default:
+			}
+			return err
+		}
+		return nil
+	case <-l.stop:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -220,4 +248,13 @@ func ProbeAcquire() {
 	l := probeLimiter
 	limiterMu.RUnlock()
 	l.Acquire()
+}
+
+// ProbeAcquireContext blocks until the global probe limiter permits one send or
+// ctx is done. A done ctx returns its error without taking a token.
+func ProbeAcquireContext(ctx context.Context) error {
+	limiterMu.RLock()
+	l := probeLimiter
+	limiterMu.RUnlock()
+	return l.AcquireContext(ctx)
 }
