@@ -3,6 +3,8 @@ package netutil
 import (
 	"sync"
 	"time"
+
+	"net-finder/internal/logx"
 )
 
 // Limiter is a simple token-bucket rate limiter. It caps the rate of outbound
@@ -135,13 +137,28 @@ func SetARPRate(perSec int) {
 	arpLimiter = NewLimiter(perSec)
 }
 
+// probeRateLimit gives the highest probe rate the host can take; tests swap it.
+var probeRateLimit = ConntrackSafeProbeRate
+
 // SetProbeRate configures the global rate for routed probes and port-scan
-// connections (packets/sec). n <= 0 disables.
+// connections (packets/sec). n <= 0 disables. A rate above
+// ConntrackSafeProbeRate is lowered to it, because every probe holds a
+// conntrack entry; the setting itself is left as it is.
 func SetProbeRate(perSec int) {
+	perSec = capProbeRate(perSec)
 	limiterMu.Lock()
 	defer limiterMu.Unlock()
 	probeLimiter.Stop()
 	probeLimiter = NewLimiter(perSec)
+}
+
+func capProbeRate(perSec int) int {
+	limit, why := probeRateLimit()
+	if limit > 0 && perSec > limit {
+		logx.Warnf("Lowering the probe rate from %d to %d a second so the probes cannot fill the conntrack table (%s)", perSec, limit, why)
+		return limit
+	}
+	return perSec
 }
 
 // SetPortScanRate configures the global rate for the full TCP port-scan sweep

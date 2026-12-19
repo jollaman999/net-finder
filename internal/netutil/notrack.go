@@ -120,11 +120,23 @@ func portInUse(port int) bool {
 // traffic, and the figures it used. It returns 0 when the host has no
 // conntrack table to fill (the module is not loaded).
 func ConntrackSafeSYNRate() (int, string) {
-	max, err := readProcInt(conntrackMaxFile)
+	return conntrackSafeRate(conntrackMaxFile, conntrackSynSentFile)
+}
+
+// ConntrackSafeProbeRate is ConntrackSafeSYNRate for the routed L3 probes.
+// Their TCP connects go through the kernel socket layer from ephemeral ports,
+// which the SYN scan exemption never covers, so each connect to an address
+// that does not answer holds a SYN_SENT entry for the same timeout.
+func ConntrackSafeProbeRate() (int, string) {
+	return conntrackSafeRate(conntrackMaxFile, conntrackSynSentFile)
+}
+
+func conntrackSafeRate(maxFile, synSentFile string) (int, string) {
+	max, err := readProcInt(maxFile)
 	if err != nil || max <= 0 {
 		return 0, ""
 	}
-	timeout, err := readProcInt(conntrackSynSentFile)
+	timeout, err := readProcInt(synSentFile)
 	if err != nil || timeout <= 0 {
 		timeout = 120
 	}

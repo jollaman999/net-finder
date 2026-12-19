@@ -399,6 +399,8 @@ Packet capture uses Linux `AF_PACKET` raw sockets with kernel-level BPF filters,
 
 The SYN scan sends from a raw socket, so the kernel would otherwise create a connection-tracking entry per probe and a full sweep would fill the conntrack table, at which point unrelated traffic on the machine starts getting dropped. To avoid that, Net Finder installs an nftables table at startup that marks its own scan source port `notrack`. Each run has its own table, `net_finder_notrack_<port>`, removed on exit; a table left by a killed run is cleared by the next start once nothing holds its port. Nothing else on the machine is affected, and the scan itself needs no tracking because it reads its replies from AF_PACKET rather than through the socket layer.
 
+The routed L3 probe connects through the socket layer from ephemeral ports, so it cannot be exempted that way: each connect to an address that does not answer holds a `SYN_SENT` entry for `nf_conntrack_tcp_timeout_syn_sent` (120s by default). Its rate is therefore held to the same quarter of `nf_conntrack_max` whatever `-probe-rate` says (546 a second at 262144 with the 120s timeout), and a warning is logged when it is lowered. The stored setting is left as it is.
+
 ## API Endpoints
 
 Every endpoint except `/api/login` and `/api/session` needs a logged-in session (the `nf_session` cookie) whose role may use it (see [Users and roles](#users-and-roles)); otherwise the answer is 403. A session opened with the initial password may only use `/api/setup` and `/api/logout`. Requests other than GET must also send the session's CSRF token, returned by `/api/login`, in an `X-CSRF-Token` header. A JSON or HTML answer of 1 KiB or more, the page included, is sent gzipped when the request's `Accept-Encoding` takes gzip.

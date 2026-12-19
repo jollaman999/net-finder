@@ -393,6 +393,8 @@ aa:bb:cc              # 제조사 접두 (MAC 앞 3바이트)
 
 패킷 캡처는 Linux `AF_PACKET` raw socket과 커널 수준 BPF 필터를 사용하여 libpcap 없이 동작합니다. 패킷 파싱은 `gopacket/layers` (순수 Go)로 처리합니다.
 
+라우팅된 대역의 L3 프로브는 커널 소켓으로 연결하므로 연결 추적(conntrack)에서 뺄 수 없습니다. 응답 없는 주소로 연결할 때마다 `SYN_SENT` 항목이 `nf_conntrack_tcp_timeout_syn_sent`(기본 120초) 동안 남습니다. 그래서 `-probe-rate` 가 얼마든 실제 속도는 그 항목이 `nf_conntrack_max` 의 4분의 1 안에 들도록 낮추고(262144, 타임아웃 120초면 초당 546) 낮출 때 로그에 경고를 남깁니다. 저장된 설정값은 그대로 둡니다.
+
 ## API 엔드포인트
 
 `/api/login` 과 `/api/session` 말고는 모두 로그인한 세션(`nf_session` 쿠키)이 있어야 하고, 그 세션의 역할이 쓸 수 있는 엔드포인트여야 합니다([사용자와 역할](#사용자와-역할) 참고). 아니면 403 으로 답합니다. 초기 비밀번호로 연 세션은 `/api/setup` 과 `/api/logout` 만 씁니다. GET 이 아닌 요청은 `/api/login` 이 돌려준 CSRF 토큰을 `X-CSRF-Token` 헤더로도 보내야 합니다. 요청의 `Accept-Encoding` 이 gzip 을 받으면 1 KiB 이상인 JSON·HTML 응답(페이지 포함)은 gzip 으로 보냅니다.
