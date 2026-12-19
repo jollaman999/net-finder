@@ -158,6 +158,23 @@ type Scanner struct {
 
 	// Same-host checks of IPv4 conflicts (samehost.go).
 	sameHost sameHostState
+
+	// listen holds the HSRP/VRRP/LLDP/CDP captures; tests replace them.
+	listen protocolListeners
+}
+
+// protocolListenWindow is how long one HSRP/VRRP/LLDP/CDP capture listens.
+const protocolListenWindow = 30 * time.Second
+
+// protocolListeners are the captures of the HSRP/VRRP/LLDP/CDP listeners
+// and where their new entries go.
+type protocolListeners struct {
+	hsrp func(iface string, d time.Duration, stop <-chan struct{}, mode ...models.IPMode) ([]models.HSRPEntry, error)
+	vrrp func(iface string, d time.Duration, stop <-chan struct{}, mode ...models.IPMode) ([]models.VRRPEntry, error)
+	lldp func(iface string, d time.Duration, stop <-chan struct{}) ([]models.LLDPNeighbor, error)
+	cdp  func(iface string, d time.Duration, stop <-chan struct{}) ([]models.CDPNeighbor, error)
+	// mail is handed the entries a round heard that were not known before.
+	mail func(hsrp []models.HSRPEntry, vrrp []models.VRRPEntry, lldp []models.LLDPNeighbor, cdp []models.CDPNeighbor)
 }
 
 // bgScanBegin/bgScanEnd bracket a background scan task; bgScanning reports
@@ -214,6 +231,13 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 	}
 	s.sameHost.init()
 	s.sameHost.check = s.probeSameHost
+	s.listen = protocolListeners{
+		hsrp: protocol.ListenHSRP,
+		vrrp: protocol.ListenVRRP,
+		lldp: protocol.ListenLLDP,
+		cdp:  protocol.ListenCDP,
+		mail: s.mailProtocolEntries,
+	}
 	return s
 }
 
@@ -760,6 +784,10 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.runMu.Unlock()
 
 	go s.sameHostLoop(gen, bg)
+	// The HSRP/VRRP/LLDP/CDP listeners run for the whole generation, from
+	// the start of the scan phase on. The scan phase does not wait for their
+	// 30-second capture windows.
+	go s.backgroundProtocolListeners(gen, bg)
 
 	// Phase 1: Load OUI (0-5%)
 	s.setProgress(gen, "oui_loading", 0, 0)
@@ -897,45 +925,6 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		}()
 	}
 
-	// -- Protocol Listeners: HSRP/VRRP/LLDP/CDP (parallel branch 3) --
-	scanWg.Add(4)
-	go func() {
-		defer scanWg.Done()
-		entries, err := protocol.ListenHSRP(s.iface.Name, 30*time.Second, stop, s.mode())
-		if err != nil {
-			logx.Errorf("HSRP listener error: %v", err)
-			return
-		}
-		s.writeResult(gen, func() { s.state.HSRPEntries, _ = capEntries(append(s.state.HSRPEntries, entries...), nil) })
-	}()
-	go func() {
-		defer scanWg.Done()
-		entries, err := protocol.ListenVRRP(s.iface.Name, 30*time.Second, stop, s.mode())
-		if err != nil {
-			logx.Errorf("VRRP listener error: %v", err)
-			return
-		}
-		s.writeResult(gen, func() { s.state.VRRPEntries, _ = capEntries(append(s.state.VRRPEntries, entries...), nil) })
-	}()
-	go func() {
-		defer scanWg.Done()
-		entries, err := protocol.ListenLLDP(s.iface.Name, 30*time.Second, stop)
-		if err != nil {
-			logx.Errorf("LLDP listener error: %v", err)
-			return
-		}
-		s.writeResult(gen, func() { s.state.LLDPNeighbors, _ = capEntries(append(s.state.LLDPNeighbors, entries...), nil) })
-	}()
-	go func() {
-		defer scanWg.Done()
-		entries, err := protocol.ListenCDP(s.iface.Name, 30*time.Second, stop)
-		if err != nil {
-			logx.Errorf("CDP listener error: %v", err)
-			return
-		}
-		s.writeResult(gen, func() { s.state.CDPNeighbors, _ = capEntries(append(s.state.CDPNeighbors, entries...), nil) })
-	}()
-
 	scanWg.Wait()
 
 	if stopped() {
@@ -972,7 +961,6 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	logx.Infof("scan complete in %v: %d hosts", took.Round(time.Millisecond), hostCount)
 
 	// Start background listeners
-	go s.backgroundProtocolListeners(gen, bg)
 	if s.mode() != models.IPModeIPv6 {
 		go s.backgroundARPMonitor(gen, bg)
 	}
@@ -3365,9 +3353,12 @@ func sortHostsByIP(hosts []models.HostEntry) {
 }
 
 // backgroundProtocolListeners continuously listens for protocol advertisements
+// from the start of the scan phase until bg closes. What the first round
+// hears is the scan's own finding and is not mailed; its capture errors are
+// logged as the scan phase's listeners logged them.
 func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 	var backoff retryBackoff
-	for {
+	for first := true; ; first = false {
 		select {
 		case <-bg:
 			return
@@ -3389,7 +3380,10 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenHSRP(s.iface.Name, 30*time.Second, bg, s.mode())
+			entries, err := s.listen.hsrp(s.iface.Name, protocolListenWindow, bg, s.mode())
+			if err != nil && first {
+				logx.Errorf("HSRP listener error: %v", err)
+			}
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				if gen != s.dataGen {
@@ -3411,7 +3405,10 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenVRRP(s.iface.Name, 30*time.Second, bg, s.mode())
+			entries, err := s.listen.vrrp(s.iface.Name, protocolListenWindow, bg, s.mode())
+			if err != nil && first {
+				logx.Errorf("VRRP listener error: %v", err)
+			}
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				if gen != s.dataGen {
@@ -3433,7 +3430,10 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenLLDP(s.iface.Name, 30*time.Second, bg)
+			entries, err := s.listen.lldp(s.iface.Name, protocolListenWindow, bg)
+			if err != nil && first {
+				logx.Errorf("LLDP listener error: %v", err)
+			}
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				if gen != s.dataGen {
@@ -3455,7 +3455,10 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, _ := protocol.ListenCDP(s.iface.Name, 30*time.Second, bg)
+			entries, err := s.listen.cdp(s.iface.Name, protocolListenWindow, bg)
+			if err != nil && first {
+				logx.Errorf("CDP listener error: %v", err)
+			}
 			if len(entries) > 0 {
 				s.state.Mu.Lock()
 				if gen != s.dataGen {
@@ -3484,14 +3487,23 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 		}
 		backoff.ok("protocol listeners")
 
-		if s.alertMgr != nil {
-			if len(newHSRP) > 0 || len(newVRRP) > 0 {
-				go s.alertMgr.SendProtocolAlerts(newHSRP, newVRRP)
-			}
-			if len(newLLDP) > 0 || len(newCDP) > 0 {
-				go s.alertMgr.SendDiscoveryAlerts(newLLDP, newCDP)
-			}
+		if !first {
+			s.listen.mail(newHSRP, newVRRP, newLLDP, newCDP)
 		}
+	}
+}
+
+// mailProtocolEntries mails the HSRP/VRRP/LLDP/CDP entries a capture heard
+// that were not known before.
+func (s *Scanner) mailProtocolEntries(hsrp []models.HSRPEntry, vrrp []models.VRRPEntry, lldp []models.LLDPNeighbor, cdp []models.CDPNeighbor) {
+	if s.alertMgr == nil {
+		return
+	}
+	if len(hsrp) > 0 || len(vrrp) > 0 {
+		go s.alertMgr.SendProtocolAlerts(hsrp, vrrp)
+	}
+	if len(lldp) > 0 || len(cdp) > 0 {
+		go s.alertMgr.SendDiscoveryAlerts(lldp, cdp)
 	}
 }
 
