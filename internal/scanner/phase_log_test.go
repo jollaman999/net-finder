@@ -85,7 +85,7 @@ func TestServiceScanLogsSYNAndProbeTimeApart(t *testing.T) {
 			fakeLookups(t)
 			s, ips := probeTestHosts(t, n)
 			fakeSYN := synScanIPv4Fn
-			synScanIPv4Fn = func(iface *net.Interface, src net.IP, targets []net.IP, ports []int, timeout time.Duration, bg <-chan struct{}) map[string][]int {
+			synScanIPv4Fn = func(iface *net.Interface, src net.IP, targets []net.IP, ports []int, timeout time.Duration, bg <-chan struct{}) (map[string][]int, error) {
 				time.Sleep(tc.synWait)
 				return fakeSYN(iface, src, targets, ports, timeout, bg)
 			}

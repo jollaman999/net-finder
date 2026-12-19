@@ -18,11 +18,11 @@ func fakeSYNScan(t *testing.T, bg chan struct{}, open map[string][]int) (entered
 	entered = make(chan struct{})
 	release = make(chan struct{})
 	old := synScanIPv4Fn
-	synScanIPv4Fn = func(_ *net.Interface, _ net.IP, _ []net.IP, _ []int, _ time.Duration, _ <-chan struct{}) map[string][]int {
+	synScanIPv4Fn = func(_ *net.Interface, _ net.IP, _ []net.IP, _ []int, _ time.Duration, _ <-chan struct{}) (map[string][]int, error) {
 		close(entered)
 		<-release
 		close(bg)
-		return open
+		return open, nil
 	}
 	t.Cleanup(func() { synScanIPv4Fn = old })
 	return entered, release

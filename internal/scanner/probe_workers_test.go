@@ -23,12 +23,12 @@ func probeTestHosts(t *testing.T, n int) (*Scanner, []string) {
 		s.state.Hosts = append(s.state.Hosts, models.HostEntry{IP: ips[i], MAC: fmt.Sprintf("00:1b:21:00:01:%02x", i), IPVersion: 4})
 	}
 	old := synScanIPv4Fn
-	synScanIPv4Fn = func(_ *net.Interface, _ net.IP, targets []net.IP, _ []int, _ time.Duration, _ <-chan struct{}) map[string][]int {
+	synScanIPv4Fn = func(_ *net.Interface, _ net.IP, targets []net.IP, _ []int, _ time.Duration, _ <-chan struct{}) (map[string][]int, error) {
 		open := make(map[string][]int, len(targets))
 		for _, ip := range targets {
 			open[ip.String()] = []int{80}
 		}
-		return open
+		return open, nil
 	}
 	t.Cleanup(func() { synScanIPv4Fn = old })
 	return s, ips

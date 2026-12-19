@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"sort"
 	"sync"
@@ -57,53 +58,89 @@ func (s *synHostState) add(port int) {
 	s.mu.Unlock()
 }
 
+// SYNScanError is the error a SYN scan returns when it could not send to
+// some or all of its targets: a raw socket could not be opened or bound
+// (no CAP_NET_RAW, the source address gone). Hosts are those targets, keyed
+// as in the result; the result holds what the scan found on the others.
+type SYNScanError struct {
+	Hosts []string
+	Err   error
+}
+
+func (e *SYNScanError) Error() string {
+	return fmt.Sprintf("SYN scan of %d hosts: %v", len(e.Hosts), e.Err)
+}
+
+func (e *SYNScanError) Unwrap() error { return e.Err }
+
+// openRawSendFn opens the socket SYNs go out of; tests replace it so they
+// need no raw socket.
+var openRawSendFn = openRawSend
+
+// openRawSend opens a raw TCP socket of family bound to src, so the kernel
+// builds the IP header with src as its source and routes the segment.
+func openRawSend(family int, src syscall.Sockaddr) (int, error) {
+	fd, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	if err != nil {
+		return -1, err
+	}
+	if err := syscall.Bind(fd, src); err != nil {
+		syscall.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
 // SYNScanIPv4 SYN-scans the given IPv4 hosts across the given ports and returns
 // the open TCP ports per host (keyed by IP string). srcIP must be the scanning
-// interface's own IPv4 address. It honours stopCh for cancellation.
-func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int, timeout time.Duration, stopCh <-chan struct{}) map[string][]int {
+// interface's own IPv4 address. It honours stopCh for cancellation. When the
+// scan cannot run it returns a *SYNScanError naming every IPv4 host, so the
+// caller can tell that from hosts with no open port.
+func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int, timeout time.Duration, stopCh <-chan struct{}) (map[string][]int, error) {
 	result := make(map[string][]int)
 	if srcIP == nil || srcIP.To4() == nil || len(hosts) == 0 || len(ports) == 0 {
-		return result
+		return result, nil
+	}
+	states := make(map[string]*synHostState, len(hosts))
+	var v4hosts []net.IP
+	var keys []string
+	for _, ip := range hosts {
+		if ip4 := ip.To4(); ip4 != nil {
+			states[ip.String()] = &synHostState{open: make(map[int]bool)}
+			v4hosts = append(v4hosts, ip4)
+			keys = append(keys, ip.String())
+		}
+	}
+	if len(v4hosts) == 0 {
+		return result, nil
+	}
+	fail := func(what string, err error) (map[string][]int, error) {
+		return result, &SYNScanError{Hosts: keys, Err: fmt.Errorf("%s: %w", what, err)}
 	}
 
 	// Receive socket: capture TCP responses addressed to our scan source port.
 	recv, err := netutil.NewRawSocket(iface.Name)
 	if err != nil {
-		return result
+		return fail("receive socket on "+iface.Name, err)
 	}
 	defer recv.Close()
 	if err := recv.SetBPFFilter(netutil.BPFFilterTCPToPort(synScanSrcPort)); err != nil {
-		return result
+		return fail("receive filter on "+iface.Name, err)
 	}
 
-	// Send socket: raw IPv4 TCP; kernel builds the IP header and routes.
-	sendFD, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
-	if err != nil {
-		return result
-	}
-	defer syscall.Close(sendFD)
-
-	// Bind to srcIP, as sendSYNv6 does. The checksum below is computed over
-	// srcIP; left unbound, the kernel picks the source by route, and where
-	// that is another address (a secondary IP's subnet, policy routing) every
-	// SYN carries a bad checksum, is dropped, and the host shows no open port.
+	// Send socket: raw IPv4 TCP bound to srcIP, as the IPv6 ones are. The
+	// checksum below is computed over srcIP; left unbound, the kernel picks
+	// the source by route, and where that is another address (a secondary
+	// IP's subnet, policy routing) every SYN carries a bad checksum, is
+	// dropped, and the host shows no open port.
 	src4 := srcIP.To4()
 	var bind syscall.SockaddrInet4
 	copy(bind.Addr[:], src4)
-	if err := syscall.Bind(sendFD, &bind); err != nil {
-		return result
+	sendFD, err := openRawSendFn(syscall.AF_INET, &bind)
+	if err != nil {
+		return fail("send socket from "+srcIP.String(), err)
 	}
-	states := make(map[string]*synHostState, len(hosts))
-	var v4hosts []net.IP
-	for _, ip := range hosts {
-		if ip4 := ip.To4(); ip4 != nil {
-			states[ip.String()] = &synHostState{open: make(map[int]bool)}
-			v4hosts = append(v4hosts, ip4)
-		}
-	}
-	if len(v4hosts) == 0 {
-		return result
-	}
+	defer syscall.Close(sendFD)
 
 	// Reader: mark open ports until done is closed.
 	done := make(chan struct{})
@@ -151,7 +188,7 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 	wg.Wait()
 
 	collectOpen(states, result)
-	return result
+	return result, nil
 }
 
 // sendSYNRounds calls send once per (host, port), each call waiting on the
@@ -217,15 +254,18 @@ type v6SendGroup struct {
 // the open TCP ports per host (keyed by IP string). srcGlobal and srcLinkLocal are
 // the scanning interface's own addresses; either may be nil, in which case
 // destinations of that scope are skipped. It honours stopCh for cancellation.
-func SYNScanIPv6(iface *net.Interface, srcGlobal, srcLinkLocal net.IP, hosts []net.IP, ports []int, timeout time.Duration, stopCh <-chan struct{}) map[string][]int {
+// When the scan cannot send to some or all of the hosts it returns a
+// *SYNScanError naming them, with what it found on the others.
+func SYNScanIPv6(iface *net.Interface, srcGlobal, srcLinkLocal net.IP, hosts []net.IP, ports []int, timeout time.Duration, stopCh <-chan struct{}) (map[string][]int, error) {
 	result := make(map[string][]int)
 	if iface == nil || len(hosts) == 0 || len(ports) == 0 {
-		return result
+		return result, nil
 	}
 
 	linkLocal := &v6SendGroup{src: srcLinkLocal, zone: uint32(iface.Index)}
 	global := &v6SendGroup{src: srcGlobal}
 	states := make(map[string]*synHostState, len(hosts))
+	var keys []string
 	for _, ip := range hosts {
 		ip16 := ip.To16()
 		if ip16 == nil || ip.To4() != nil {
@@ -242,19 +282,36 @@ func SYNScanIPv6(iface *net.Interface, srcGlobal, srcLinkLocal net.IP, hosts []n
 		copy(addr[:], ip16)
 		g.hosts = append(g.hosts, addr)
 		states[ip.String()] = &synHostState{open: make(map[int]bool)}
+		keys = append(keys, ip.String())
 	}
 	if len(states) == 0 {
-		return result
+		return result, nil
+	}
+	fail := func(what string, err error) (map[string][]int, error) {
+		return result, &SYNScanError{Hosts: keys, Err: fmt.Errorf("%s: %w", what, err)}
 	}
 
 	// Receive socket: capture TCP responses addressed to our scan source port.
 	recv, err := netutil.NewRawSocket(iface.Name)
 	if err != nil {
-		return result
+		return fail("receive socket on "+iface.Name, err)
 	}
 	defer recv.Close()
 	if err := recv.SetBPFFilter(netutil.BPFFilterTCP6ToPort(synScanSrcPort)); err != nil {
-		return result
+		return fail("receive filter on "+iface.Name, err)
+	}
+
+	// Send sockets, one per source address. A group whose socket fails
+	// is left out; the others are still scanned.
+	snd, sendErr := openSYNv6([]*v6SendGroup{linkLocal, global})
+	defer snd.close()
+	if len(snd.hosts) == 0 {
+		return result, sendErr
+	}
+	if se, ok := sendErr.(*SYNScanError); ok {
+		for _, ip := range se.Hosts {
+			delete(states, ip)
+		}
 	}
 
 	// Reader: mark open ports until done is closed.
@@ -286,7 +343,7 @@ func SYNScanIPv6(iface *net.Interface, srcGlobal, srcLinkLocal net.IP, hosts []n
 	// Give the reader a moment to attach before flooding.
 	time.Sleep(50 * time.Millisecond)
 
-	sendSYNv6([]*v6SendGroup{linkLocal, global}, ports, stopCh)
+	snd.send(ports, stopCh)
 
 	// Wait for the last responses to arrive, then stop the reader.
 	time.Sleep(timeout)
@@ -294,44 +351,69 @@ func SYNScanIPv6(iface *net.Interface, srcGlobal, srcLinkLocal net.IP, hosts []n
 	wg.Wait()
 
 	collectOpen(states, result)
-	return result
+	return result, sendErr
 }
 
-// sendSYNv6 sends one SYN per (host, port) across the groups, globally
-// rate-limited. Each group's socket is bound to its source address so the
-// source is fixed and the checksum we compute is the one the target will verify.
-func sendSYNv6(groups []*v6SendGroup, ports []int, stopCh <-chan struct{}) {
-	var hosts []net.IP
-	var addrs []syscall.SockaddrInet6
-	var fds []int
-	var srcs []net.IP
+// v6Senders holds, per target, the socket and source address its SYNs go
+// out with.
+type v6Senders struct {
+	hosts   []net.IP
+	addrs   []syscall.SockaddrInet6
+	fds     []int
+	srcs    []net.IP
+	sockets []int
+}
+
+// openSYNv6 opens one send socket per group, bound to the group's source
+// address so the source is fixed and the checksum we compute is the one the
+// target will verify. The targets of a group whose socket cannot be opened
+// are left out and named in the *SYNScanError it returns.
+func openSYNv6(groups []*v6SendGroup) (*v6Senders, error) {
+	snd := &v6Senders{}
+	var failed []string
+	var first error
 	for _, g := range groups {
 		if len(g.hosts) == 0 {
 			continue
 		}
-		fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
-		if err != nil {
-			continue
-		}
-		defer syscall.Close(fd)
-
 		bind := syscall.SockaddrInet6{ZoneId: g.zone}
 		copy(bind.Addr[:], g.src.To16())
-		if err := syscall.Bind(fd, &bind); err != nil {
+		fd, err := openRawSendFn(syscall.AF_INET6, &bind)
+		if err != nil {
+			if first == nil {
+				first = fmt.Errorf("send socket from %s: %w", g.src, err)
+			}
+			for j := range g.hosts {
+				failed = append(failed, net.IP(g.hosts[j][:]).String())
+			}
 			continue
 		}
+		snd.sockets = append(snd.sockets, fd)
 		for j := range g.hosts {
-			hosts = append(hosts, net.IP(g.hosts[j][:]))
-			addrs = append(addrs, syscall.SockaddrInet6{Addr: g.hosts[j], ZoneId: g.zone})
-			fds = append(fds, fd)
-			srcs = append(srcs, g.src)
+			snd.hosts = append(snd.hosts, net.IP(g.hosts[j][:]))
+			snd.addrs = append(snd.addrs, syscall.SockaddrInet6{Addr: g.hosts[j], ZoneId: g.zone})
+			snd.fds = append(snd.fds, fd)
+			snd.srcs = append(snd.srcs, g.src)
 		}
 	}
+	if len(failed) > 0 {
+		return snd, &SYNScanError{Hosts: failed, Err: first}
+	}
+	return snd, nil
+}
 
+func (snd *v6Senders) close() {
+	for _, fd := range snd.sockets {
+		syscall.Close(fd)
+	}
+}
+
+// send sends one SYN per (host, port), globally rate-limited.
+func (snd *v6Senders) send(ports []int, stopCh <-chan struct{}) {
 	var tcp [20]byte
-	sendSYNRounds(hosts, ports, stopCh, func(i, port int) {
-		seg := buildSYN6(srcs[i], hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
-		_ = syscall.Sendto(fds[i], seg, 0, &addrs[i])
+	sendSYNRounds(snd.hosts, ports, stopCh, func(i, port int) {
+		seg := buildSYN6(snd.srcs[i], snd.hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
+		_ = syscall.Sendto(snd.fds[i], seg, 0, &snd.addrs[i])
 	})
 }
 
