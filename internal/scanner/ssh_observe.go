@@ -831,9 +831,16 @@ func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *ssh
 	for i, h := range s.state.Hosts {
 		index[h.IP] = i
 	}
-	conflictAt := func(ip string) int {
-		return slices.IndexFunc(s.state.Conflicts, func(c models.ConflictEntry) bool { return c.IP == ip })
+	// conflicts holds the listed conflicts by address; the ones resolved go
+	// from the list in one pass at the end.
+	conflicts := make(map[string]models.ConflictEntry, len(s.state.Conflicts))
+	for _, c := range s.state.Conflicts {
+		if _, ok := conflicts[c.IP]; !ok {
+			conflicts[c.IP] = c
+		}
 	}
+	ended := make(map[string]bool)
+	conflictAt := func(ip string) bool { _, ok := conflicts[ip]; return ok }
 	var resolvedRaw []models.ConflictResolvedEntry
 	for _, ip := range sortedKeys(check) {
 		var h *models.HostEntry
@@ -844,12 +851,13 @@ func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *ssh
 		devices := macDevices(recent)
 		switch {
 		case devices > 1:
-			if net.ParseIP(ip).To4() != nil && conflictAt(ip) < 0 {
+			if net.ParseIP(ip).To4() != nil && !conflictAt(ip) {
 				c := models.ConflictEntry{IP: ip, MACs: recent, Vendors: recentVendors}
 				if h != nil {
 					c.Hostname, c.Subnet = h.Hostname, h.Subnet
 				}
 				s.state.Conflicts = append(s.state.Conflicts, c)
+				conflicts[ip] = c
 				st.opened[ip] = true
 				if ch.opened == nil {
 					ch.opened = make(map[string]bool)
@@ -860,18 +868,27 @@ func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *ssh
 			if len(recent) > 1 && h != nil {
 				s.sshBondLocked(h, recent, recentVendors)
 			}
-			if e, ok := s.sshResolveLocked(ip, h, now); ok {
-				resolvedRaw = append(resolvedRaw, e)
+			if st.opened[ip] {
+				if e, over, mail := s.sshResolveLocked(conflicts[ip], ip, h, now); over {
+					delete(conflicts, ip)
+					ended[ip] = true
+					if mail {
+						resolvedRaw = append(resolvedRaw, e)
+					}
+				}
 			}
 		}
 
-		if h != nil && devices <= 1 && conflictAt(ip) < 0 && h.MAC != "" && strings.EqualFold(h.MAC, st.macs[ip]) {
+		if h != nil && devices <= 1 && !conflictAt(ip) && h.MAC != "" && strings.EqualFold(h.MAC, st.macs[ip]) {
 			if m, v, ok := s.sshLatestLocked(ip, now); ok && !strings.EqualFold(h.MAC, m) &&
 				!slices.ContainsFunc(h.BondMACs, func(b string) bool { return strings.EqualFold(b, m) }) {
 				s.sshAdoptLocked(h, m, v)
 				ch.adopted = append(ch.adopted, *h)
 			}
 		}
+	}
+	if len(ended) > 0 {
+		s.state.Conflicts = slices.DeleteFunc(slices.Clone(s.state.Conflicts), func(c models.ConflictEntry) bool { return ended[c.IP] })
 	}
 	if len(ch.opened) > 0 {
 		s.classifyLocked(s.state.Conflicts, s.state.Hosts)
@@ -899,29 +916,20 @@ func (s *Scanner) sshReconcileLocked(ips map[string]bool, now time.Time, ch *ssh
 }
 
 // sshResolveLocked ends the conflict SSH sightings opened at ip once the
-// MACs seen there within sshAge are one device's. It returns the resolved
-// entry to mail, or false when it ended none or no MAC is seen any more. h
-// is the host at ip, or nil. The caller holds state.Mu.
-func (s *Scanner) sshResolveLocked(ip string, h *models.HostEntry, now time.Time) (models.ConflictResolvedEntry, bool) {
-	st := &s.ssh
-	if !st.opened[ip] {
-		return models.ConflictResolvedEntry{}, false
-	}
+// MACs seen there within sshAge are one device's: over says it has ended,
+// and the caller takes it off the list. mail says e is to be mailed, which it
+// is not when the list no longer held c or no MAC is seen any more. h is the
+// host at ip, or nil. The caller holds state.Mu.
+func (s *Scanner) sshResolveLocked(c models.ConflictEntry, ip string, h *models.HostEntry, now time.Time) (e models.ConflictResolvedEntry, over, mail bool) {
 	held, heldVendors := s.seenMACsLocked(ip, h, now, sshAge)
 	if macDevices(held) > 1 {
-		return models.ConflictResolvedEntry{}, false
+		return e, false, false
 	}
-	delete(st.opened, ip)
-	k := slices.IndexFunc(s.state.Conflicts, func(c models.ConflictEntry) bool { return c.IP == ip })
-	if k < 0 {
-		return models.ConflictResolvedEntry{}, false
+	delete(s.ssh.opened, ip)
+	if c.IP == "" || len(held) == 0 {
+		return e, true, false
 	}
-	c := s.state.Conflicts[k]
-	s.state.Conflicts = slices.Delete(slices.Clone(s.state.Conflicts), k, k+1)
-	if len(held) == 0 {
-		return models.ConflictResolvedEntry{}, false
-	}
-	e := models.ConflictResolvedEntry{
+	e = models.ConflictResolvedEntry{
 		IP:            c.IP,
 		Hostname:      c.Hostname,
 		PrevMACs:      c.MACs,
@@ -942,7 +950,7 @@ func (s *Scanner) sshResolveLocked(ip string, h *models.HostEntry, now time.Time
 			}
 		}
 	}
-	return e, true
+	return e, true, true
 }
 
 // keepSSHConflictsLocked puts back the conflicts of prev that SSH sightings
@@ -951,8 +959,13 @@ func (s *Scanner) sshResolveLocked(ip string, h *models.HostEntry, now time.Time
 // mailed, again at the next sighting. The caller holds state.Mu.
 func (s *Scanner) keepSSHConflictsLocked(prev []models.ConflictEntry) {
 	carried := false
+	listed := make(map[string]bool, len(s.state.Conflicts))
+	for _, c := range s.state.Conflicts {
+		listed[c.IP] = true
+	}
 	for _, c := range prev {
-		if s.ssh.opened[c.IP] && !slices.ContainsFunc(s.state.Conflicts, func(x models.ConflictEntry) bool { return x.IP == c.IP }) {
+		if s.ssh.opened[c.IP] && !listed[c.IP] {
+			listed[c.IP] = true
 			s.state.Conflicts = append(s.state.Conflicts, c)
 			carried = true
 		}
