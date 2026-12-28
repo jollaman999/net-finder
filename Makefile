@@ -107,8 +107,13 @@ deps:
 	$(GO) mod download
 	$(GO) mod tidy
 
+# update moves every module to its latest version, except modernc.org/libc:
+# modernc.org/sqlite asks for exactly the libc version its own go.mod names.
 update:
 	go get -u ./...
+	v=$$(go list -m -f '{{.Version}}' modernc.org/sqlite); \
+	libc=$$(go mod graph | sed -n "s|^modernc.org/sqlite@$$v modernc.org/libc@||p"); \
+	test -n "$$libc" && go mod edit -require=modernc.org/libc@$$libc
 	go mod tidy
 
 fmt:
