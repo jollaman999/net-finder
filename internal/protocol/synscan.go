@@ -191,6 +191,33 @@ var sendtoFn = syscall.Sendto
 type synSendTally struct {
 	sent, failed int
 	first        error
+	waited       time.Duration // spent waiting to send again
+}
+
+// A SYN the kernel has no buffer for is sent again after a wait that doubles
+// from synResendWait, synResends times at most. One pass waits
+// maxSynResendWait in all; past that a refused SYN is only counted, so an
+// interface that sends nothing does not hold up the scan.
+const (
+	synResends       = 5
+	synResendWait    = time.Millisecond
+	maxSynResendWait = 30 * time.Second
+)
+
+// synSleep waits before a SYN is sent again; tests replace it.
+var synSleep = time.Sleep
+
+// send sends one SYN and counts it.
+func (t *synSendTally) send(fd int, seg []byte, to syscall.Sockaddr) {
+	err := sendtoFn(fd, seg, 0, to)
+	wait := synResendWait
+	for n := 0; n < synResends && err == syscall.ENOBUFS && t.waited+wait <= maxSynResendWait; n++ {
+		synSleep(wait)
+		t.waited += wait
+		wait *= 2
+		err = sendtoFn(fd, seg, 0, to)
+	}
+	t.note(err)
 }
 
 func (t *synSendTally) note(err error) {
@@ -221,7 +248,7 @@ func sendSYNv4(fd int, src4 net.IP, hosts []net.IP, ports []int, stopCh <-chan s
 	var tally synSendTally
 	sendSYNRounds(hosts, ports, stopCh, func(i, port int) {
 		seg := buildSYN(src4, hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
-		tally.note(sendtoFn(fd, seg, 0, &addrs[i]))
+		tally.send(fd, seg, &addrs[i])
 	})
 	tally.warn("IPv4")
 }
@@ -449,7 +476,7 @@ func (snd *v6Senders) send(ports []int, stopCh <-chan struct{}) {
 	var tally synSendTally
 	sendSYNRounds(snd.hosts, ports, stopCh, func(i, port int) {
 		seg := buildSYN6(snd.srcs[i], snd.hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
-		tally.note(sendtoFn(snd.fds[i], seg, 0, &snd.addrs[i]))
+		tally.send(snd.fds[i], seg, &snd.addrs[i])
 	})
 	tally.warn("IPv6")
 }
