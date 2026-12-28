@@ -2340,6 +2340,7 @@ func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[st
 	prefixLen := ipv4PrefixLen(s.iface)
 
 	var newHosts []models.HostEntry
+	var heard []string // listed already
 	var newSubnets []*net.IPNet
 	seenNewSubnet := make(map[string]bool)
 
@@ -2391,7 +2392,11 @@ func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[st
 			baseline[ipStr] = []string{macStr}
 		}
 
-		if known[ipStr] || len(newHosts) >= maxNewHostsWindow {
+		if known[ipStr] {
+			heard = append(heard, ipStr)
+			continue
+		}
+		if len(newHosts) >= maxNewHostsWindow {
 			continue
 		}
 		known[ipStr] = true
@@ -2401,6 +2406,8 @@ func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[st
 			IPVersion: 4,
 		})
 	}
+
+	s.heardHosts(gen, heard)
 
 	// Register and sweep any newly-discovered subnets.
 	if len(newSubnets) > 0 {
@@ -2420,6 +2427,27 @@ func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[st
 			newHosts[i].Subnet = s.findSubnet(net.ParseIP(newHosts[i].IP))
 		}
 		s.addWatchedHosts(gen, newHosts)
+	}
+}
+
+// heardHosts clears the missed re-checks of the hosts at ips, which a watch
+// window has just heard. A re-check cannot reach every host the watch hears
+// (one in a subnet we have no address in, routed out of another interface),
+// and would take it off the list, to be found as a new host in the next
+// window.
+func (s *Scanner) heardHosts(gen uint64, ips []string) {
+	if len(ips) == 0 {
+		return
+	}
+	s.state.Mu.RLock()
+	defer s.state.Mu.RUnlock()
+	if gen != s.dataGen {
+		return
+	}
+	s.hostMissMu.Lock()
+	defer s.hostMissMu.Unlock()
+	for _, ip := range ips {
+		delete(s.hostMissCount, ip)
 	}
 }
 
@@ -2971,6 +2999,7 @@ func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[
 	prefixLen := netutil.InterfaceIPv6PrefixLen(s.iface)
 
 	var newHosts []models.HostEntry
+	var heard []string // listed already
 	var newSubnets []*net.IPNet
 	seenNewSubnet := make(map[string]bool)
 
@@ -3014,7 +3043,11 @@ func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[
 			baseline[ipStr] = []string{macStr}
 		}
 
-		if known[ipStr] || len(newHosts) >= maxNewHostsWindow {
+		if known[ipStr] {
+			heard = append(heard, ipStr)
+			continue
+		}
+		if len(newHosts) >= maxNewHostsWindow {
 			continue
 		}
 		known[ipStr] = true
@@ -3024,6 +3057,8 @@ func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[
 			IPVersion: 6,
 		})
 	}
+
+	s.heardHosts(gen, heard)
 
 	if len(newSubnets) > 0 {
 		s.subnetsV6Mu.Lock()
