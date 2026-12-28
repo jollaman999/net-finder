@@ -2,6 +2,7 @@ package oui
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"net-finder/internal/logx"
 )
 
 type OUIDatabase struct {
@@ -175,10 +178,7 @@ func (db *OUIDatabase) loadIEEE() error {
 	}
 	refreshDone(cachePath)
 
-	dir := filepath.Dir(cachePath)
-	if mkErr := os.MkdirAll(dir, 0755); mkErr == nil {
-		os.WriteFile(cachePath, data, 0644)
-	}
+	writeCache(cachePath, data)
 
 	return db.parseIEEEData(data)
 }
@@ -218,35 +218,93 @@ func (db *OUIDatabase) loadExtendedIEEE() {
 			}
 		}
 
-		req, err := http.NewRequest("GET", ext.url, nil)
-		if err != nil {
-			useStale()
-			continue
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			useStale()
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			useStale()
-			continue
-		}
-		data, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		data, err := fetchOUI(client, ext.url)
 		if err != nil {
 			useStale()
 			continue
 		}
 
 		refreshDone(cachePath)
-		os.MkdirAll(cacheDir, 0755)
-		os.WriteFile(cachePath, data, 0644)
+		writeCache(cachePath, data)
 
 		db.parseIEEEData(data)
+	}
+}
+
+// minOUIEntries is how many assignments a downloaded list has at least; the
+// smallest of them, MA-M, has several thousand. An answer with fewer is no
+// list: a captive portal or a proxy answers 200 with a page of its own.
+const minOUIEntries = 1000
+
+// maxOUIBytes bounds a downloaded list; the largest is about 7 MB.
+const maxOUIBytes = 64 << 20
+
+// fetchOUI downloads the vendor list at url.
+func fetchOUI(client *http.Client, url string) ([]byte, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxOUIBytes))
+	if err != nil {
+		return nil, err
+	}
+	if n := countAssignments(data); n < minOUIEntries {
+		return nil, fmt.Errorf("%s: not a vendor list (%d assignments in %d bytes)", url, n, len(data))
+	}
+	return data, nil
+}
+
+// countAssignments counts the lines of data that assign a prefix, in the
+// IEEE format or in Wireshark's. Many of MA-M and MA-S share one 3-byte
+// prefix, so the prefixes would not tell how long a list is.
+func countAssignments(data []byte) int {
+	n := 0
+	for line := range bytes.Lines(data) {
+		prefix, _, tab := bytes.Cut(line, []byte("\t"))
+		if bytes.Contains(line, []byte("(hex)")) || (tab && len(prefix) >= 8 && prefix[2] == ':' && prefix[5] == ':') {
+			n++
+		}
+	}
+	return n
+}
+
+// writeCache puts data at path in one step, so a full disk or a crash leaves
+// the old copy whole.
+func writeCache(path string, data []byte) {
+	err := func() error {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		_, err = f.Write(data)
+		if err == nil {
+			err = f.Chmod(0644)
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+		return os.Rename(f.Name(), path)
+	}()
+	if err != nil {
+		logx.Warnf("Could not save the vendor list %s: %v", filepath.Base(path), err)
 	}
 }
 
@@ -255,33 +313,11 @@ func downloadOUI() ([]byte, error) {
 
 	var lastErr error
 	for _, url := range ouiURLs {
-		req, err := http.NewRequest("GET", url, nil)
-		if err != nil {
-			lastErr = err
-			continue
+		data, err := fetchOUI(client, url)
+		if err == nil {
+			return data, nil
 		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			lastErr = fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
-			continue
-		}
-
-		data, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		return data, nil
+		lastErr = err
 	}
 
 	return nil, fmt.Errorf("all sources failed: %v", lastErr)
