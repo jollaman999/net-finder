@@ -36,10 +36,20 @@ func TestL3ProbeCallsOnAliveOncePerHost(t *testing.T) {
 
 // An address that answers nothing used to cost the connect timeout once per
 // probe port, fifteen seconds, since the ports were tried one after another.
-// They are tried at once now, so it costs the timeout once. Where the test
-// address is not routed at all the connects fail at once either way.
+// They are tried at once now, so it costs the timeout once.
 func TestL3ProbeTriesThePortsOfAnAddressAtOnce(t *testing.T) {
-	quiet := net.IPv4(192, 0, 2, 1) // TEST-NET-1: nothing answers there
+	quiet := net.IPv4(127, 0, 0, 2)
+	dial, ping := l3Dial, icmpSweep
+	t.Cleanup(func() { l3Dial, icmpSweep = dial, ping })
+	l3Dial = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		select {
+		case <-time.After(timeout):
+			return nil, os.ErrDeadlineExceeded
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	icmpSweep = func(context.Context, []net.IP, map[string]bool, time.Duration, func(string)) {}
 	start := time.Now()
 	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
 	if took := time.Since(start); took > 4*time.Second {

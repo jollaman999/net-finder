@@ -26,6 +26,13 @@ var l3ProbePorts = []int{445, 139, 135, 3389, 22, 80, 443, 3306, 5432, 1433, 152
 // variable so tests can count the tokens taken.
 var probeAcquire = netutil.ProbeAcquireContext
 
+// l3Dial opens the connection of one port probe. A variable so tests can stand
+// in for the network.
+var l3Dial = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	d := net.Dialer{Timeout: timeout}
+	return d.DialContext(ctx, "tcp", addr)
+}
+
 // icmpSweep pings the targets and marks those that reply alive, returning once
 // the replies had time to arrive or ctx is done. A variable so tests can stand
 // in for the raw socket.
@@ -162,8 +169,7 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 						if probeAcquire(p.ctx) != nil || isAlive(ipStr) || netutil.Excluded(ip) {
 							return
 						}
-						d := net.Dialer{Timeout: tcpTimeout}
-						conn, err := d.DialContext(p.ctx, "tcp", net.JoinHostPort(ipStr, strconv.Itoa(port)))
+						conn, err := l3Dial(p.ctx, net.JoinHostPort(ipStr, strconv.Itoa(port)), tcpTimeout)
 						if err == nil {
 							conn.Close()
 							markAlive(ipStr)
