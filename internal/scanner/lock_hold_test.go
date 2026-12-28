@@ -110,7 +110,7 @@ func slowLookups(t *testing.T) (entered <-chan struct{}, release func()) {
 	gate := make(chan struct{})
 	var once sync.Once
 	old := resolveHostnamesFn
-	resolveHostnamesFn = func([]string) []models.HostnameEntry {
+	resolveHostnamesFn = func(context.Context, []string) []models.HostnameEntry {
 		select {
 		case in <- struct{}{}:
 		default:
@@ -292,7 +292,7 @@ func TestWatchNamesOneLookupAtATime(t *testing.T) {
 	var once sync.Once
 	release := func() { once.Do(func() { close(gate) }) }
 	old := resolveHostnamesFn
-	resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+	resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 		mu.Lock()
 		running++
 		calls++

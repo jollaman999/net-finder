@@ -95,7 +95,7 @@ func blockingLookups(t *testing.T, name string) (entered, release chan struct{})
 	var mu sync.Mutex
 	calls := 0
 	old := resolveHostnamesFn
-	resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+	resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 		mu.Lock()
 		calls++
 		first := calls == 1
@@ -178,7 +178,7 @@ func TestNameGenBounded(t *testing.T) {
 		ip := fmt.Sprintf("2001:db8::%x", i+1)
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		resolveHostnamesFn = func([]string) []models.HostnameEntry {
+		resolveHostnamesFn = func(context.Context, []string) []models.HostnameEntry {
 			close(entered)
 			<-release
 			return nil

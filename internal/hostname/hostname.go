@@ -85,6 +85,22 @@ func dialTarget(ip, port string) string {
 	return net.JoinHostPort(ip, port)
 }
 
+// nameMethods are the lookups ResolveHostnames asks of an address, in order,
+// until one gives a name. A variable so tests can send nothing.
+var nameMethods = []func(ctx context.Context, ip string) string{
+	resolveDNSPTR,
+	func(_ context.Context, ip string) string {
+		// NetBIOS is the first packet to the host itself.
+		firstContact(ip)
+		return resolveNetBIOS(ip)
+	},
+	func(_ context.Context, ip string) string { return resolveMDNS(ip) },
+	func(_ context.Context, ip string) string { return smbName(ip, "445") },
+	func(_ context.Context, ip string) string { return rdpName(ip, "3389") },
+	func(_ context.Context, ip string) string { return resolveTLS(ip) },
+	func(_ context.Context, ip string) string { return resolveSMTP(ip) },
+}
+
 // ResolveHostnames resolves hostnames for a list of IPs using multiple methods:
 // 1. DNS PTR (reverse DNS)
 // 2. NetBIOS Name Service (UDP 137) - Windows/Samba hosts
@@ -97,7 +113,10 @@ func dialTarget(ip, port string) string {
 // Network infrastructure (switches/routers/APs) is named from LLDP SysName /
 // CDP DeviceID collected passively by the scanner - see scanner.resolveHostnames
 // - which replaces the old, noisy SNMP "public" probing.
-func ResolveHostnames(ips []string) []models.HostnameEntry {
+//
+// Once ctx is done no further address or method is asked; the names found by
+// then are returned.
+func ResolveHostnames(ctx context.Context, ips []string) []models.HostnameEntry {
 	if len(ips) == 0 {
 		return nil
 	}
@@ -117,35 +136,20 @@ func ResolveHostnames(ips []string) []models.HostnameEntry {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resolver := &net.Resolver{}
 			for ip := range ch {
+				if ctx.Err() != nil {
+					return
+				}
 				// Nothing is asked about an address on the scan exclusion
 				// list, not even its PTR record.
 				if netutil.ExcludedString(ip) {
 					continue
 				}
 				hostname := ""
-
-				hostname = resolveDNSPTR(resolver, ip)
-				if hostname == "" {
-					// NetBIOS is the first packet to the host itself.
-					firstContact(ip)
-					hostname = resolveNetBIOS(ip)
-				}
-				if hostname == "" {
-					hostname = resolveMDNS(ip)
-				}
-				if hostname == "" {
-					hostname = smbName(ip, "445")
-				}
-				if hostname == "" {
-					hostname = rdpName(ip, "3389")
-				}
-				if hostname == "" {
-					hostname = resolveTLS(ip)
-				}
-				if hostname == "" {
-					hostname = resolveSMTP(ip)
+				for _, ask := range nameMethods {
+					if hostname = ask(ctx, ip); hostname != "" || ctx.Err() != nil {
+						break
+					}
 				}
 
 				if hostname != "" {
@@ -236,11 +240,11 @@ func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, 
 }
 
 // resolveDNSPTR performs a reverse DNS lookup
-func resolveDNSPTR(resolver *net.Resolver, ip string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func resolveDNSPTR(ctx context.Context, ip string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	names, err := resolver.LookupAddr(ctx, ip)
+	names, err := (&net.Resolver{}).LookupAddr(ctx, ip)
 	if err != nil || len(names) == 0 {
 		return ""
 	}

@@ -40,7 +40,7 @@ func (c *fakeClock) add(d time.Duration) {
 // a vendor table that holds every global MAC the tests use, so no lookup
 // goes online, a clock the test moves, and name lookups that find only the
 // names in names.
-func sshScanner(t *testing.T, am *alert.AlertManager, names map[string]string) (*Scanner, *fakeClock) {
+func sshScanner(t testing.TB, am *alert.AlertManager, names map[string]string) (*Scanner, *fakeClock) {
 	t.Helper()
 	_, v4, _ := net.ParseCIDR("192.0.2.0/24")
 	_, v6, _ := net.ParseCIDR("2001:db8::/64")
@@ -55,7 +55,7 @@ func sshScanner(t *testing.T, am *alert.AlertManager, names map[string]string) (
 	s.ssh.now = clk.now
 
 	old := resolveHostnamesFn
-	resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+	resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 		var out []models.HostnameEntry
 		for _, ip := range ips {
 			if n, ok := names[ip]; ok {
@@ -72,7 +72,7 @@ func sshScanner(t *testing.T, am *alert.AlertManager, names map[string]string) (
 }
 
 // waitSSHNames waits for the background name lookup to end.
-func waitSSHNames(t *testing.T, s *Scanner) {
+func waitSSHNames(t testing.TB, s *Scanner) {
 	t.Helper()
 	for i := 0; i < 400; i++ {
 		s.ssh.resolveMu.Lock()

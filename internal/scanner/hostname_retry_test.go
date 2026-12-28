@@ -12,8 +12,8 @@ import (
 // only after hostnameRetry.
 func TestResolveHostnamesSkipsRecentMisses(t *testing.T) {
 	var asked []string
-	defer func(f func([]string) []models.HostnameEntry) { resolveHostnamesFn = f }(resolveHostnamesFn)
-	resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+	defer func(f func(context.Context, []string) []models.HostnameEntry) { resolveHostnamesFn = f }(resolveHostnamesFn)
+	resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 		asked = append(asked, ips...)
 		var out []models.HostnameEntry
 		for _, ip := range ips {
@@ -56,8 +56,8 @@ func TestResolveHostnamesSkipsRecentMisses(t *testing.T) {
 // A name the TLS certificate of a port gave names a host no lookup named, and
 // gives way to the name a lookup finds.
 func TestCertNameNamesOnlyUnnamedHosts(t *testing.T) {
-	defer func(f func([]string) []models.HostnameEntry) { resolveHostnamesFn = f }(resolveHostnamesFn)
-	resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+	defer func(f func(context.Context, []string) []models.HostnameEntry) { resolveHostnamesFn = f }(resolveHostnamesFn)
+	resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 		var out []models.HostnameEntry
 		for _, ip := range ips {
 			if ip == "192.0.2.1" {

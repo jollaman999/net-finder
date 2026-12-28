@@ -14,7 +14,7 @@ import (
 func fakeLookups(t *testing.T) <-chan struct{} {
 	asked := make(chan struct{}, 16)
 	old := resolveHostnamesFn
-	resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+	resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 		select {
 		case asked <- struct{}{}:
 		default:
@@ -106,7 +106,7 @@ func TestLookupBeforeForgetDropped(t *testing.T) {
 	second := make(chan struct{}, 1)
 	calls := 0
 	old := resolveHostnamesFn
-	resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+	resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 		calls++
 		if calls == 1 {
 			close(entered)

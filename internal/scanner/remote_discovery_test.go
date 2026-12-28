@@ -192,7 +192,7 @@ func TestStoppedARPScanAddsToTheHostList(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := loopbackScanner(t)
 			old := resolveHostnamesFn
-			resolveHostnamesFn = func([]string) []models.HostnameEntry { return nil }
+			resolveHostnamesFn = func(context.Context, []string) []models.HostnameEntry { return nil }
 			t.Cleanup(func() { resolveHostnamesFn = old })
 			s.addHosts(0, []models.HostEntry{{IP: listed, MAC: "02:00:00:00:00:30", IPVersion: 4}})
 			res := protocol.NewARPResult()

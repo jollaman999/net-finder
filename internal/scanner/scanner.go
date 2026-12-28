@@ -1402,7 +1402,8 @@ func (s *Scanner) resolveHostnames(ctx context.Context) {
 	s.hostnameMu.RUnlock()
 
 	if len(ips) > 0 {
-		entries := resolveHostnamesFn(ips)
+		entries := resolveHostnamesFn(ctx, ips)
+		cut := ctx.Err() != nil
 
 		// Merge into hostname map, leaving out addresses forgotten while
 		// the lookup was out: it named the device that was there before.
@@ -1422,7 +1423,7 @@ func (s *Scanner) resolveHostnames(ctx context.Context) {
 			}
 			if found[ip] {
 				delete(s.hostnameMiss, ip)
-			} else {
+			} else if !cut { // a lookup cut short may not have asked it
 				s.hostnameMiss[ip] = now
 			}
 		}

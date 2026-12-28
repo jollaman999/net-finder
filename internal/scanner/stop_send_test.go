@@ -86,7 +86,7 @@ func fakeARPForNames(t *testing.T, s *Scanner, f *fakeSender) {
 	t.Helper()
 	oldNames, oldARP := resolveHostnamesFn, arpScanFn
 	t.Cleanup(func() { resolveHostnamesFn, arpScanFn = oldNames, oldARP })
-	resolveHostnamesFn = func([]string) []models.HostnameEntry { return nil }
+	resolveHostnamesFn = func(context.Context, []string) []models.HostnameEntry { return nil }
 	arpScanFn = func(ctx context.Context, _ *net.Interface, _ net.IP, _ net.HardwareAddr, _ []*net.IPNet, _ time.Duration) (*protocol.ARPResult, error) {
 		f.run(ctx)
 		return protocol.NewARPResult(), nil
@@ -158,7 +158,7 @@ func TestSSHHostNamedFromIPv4OutsideAScan(t *testing.T) {
 			var scans atomic.Int64
 			oldNames, oldARP := resolveHostnamesFn, arpScanFn
 			t.Cleanup(func() { resolveHostnamesFn, arpScanFn = oldNames, oldARP })
-			resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+			resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 				var out []models.HostnameEntry
 				for _, ip := range ips {
 					if ip == v4 {
@@ -211,7 +211,7 @@ func TestNoARPScanForHostnamesOfAnEndedGeneration(t *testing.T) {
 			fakeARPForNames(t, s, f)
 			var mu sync.Mutex
 			var asked []string
-			resolveHostnamesFn = func(ips []string) []models.HostnameEntry {
+			resolveHostnamesFn = func(_ context.Context, ips []string) []models.HostnameEntry {
 				mu.Lock()
 				asked = append(asked, ips...)
 				mu.Unlock()
@@ -310,7 +310,7 @@ func TestStoppedReverifyCountsNoMisses(t *testing.T) {
 				// find nothing and send nothing.
 				oldNames, oldARP := resolveHostnamesFn, arpScanFn
 				t.Cleanup(func() { resolveHostnamesFn, arpScanFn = oldNames, oldARP })
-				resolveHostnamesFn = func([]string) []models.HostnameEntry { return nil }
+				resolveHostnamesFn = func(context.Context, []string) []models.HostnameEntry { return nil }
 				arpScanFn = func(context.Context, *net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, time.Duration) (*protocol.ARPResult, error) {
 					return protocol.NewARPResult(), nil
 				}
