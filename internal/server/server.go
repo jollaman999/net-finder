@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
 	"sync"
@@ -84,11 +83,11 @@ func StartWebServer(cfg Config) error {
 	}
 
 	// Serve SPA
-	webSub, err := fs.Sub(webFS, "web")
+	page, err := pageHandler()
 	if err != nil {
 		return fmt.Errorf("embed FS error: %v", err)
 	}
-	mux.Handle("/", noCacheHandler(http.FileServer(http.FS(webSub))))
+	mux.Handle("/", page)
 	mux.HandleFunc("/favicon.ico", favicon)
 
 	// API endpoints
