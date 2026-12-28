@@ -61,6 +61,20 @@ func (am *AlertManager) GetConfigs() []models.AlertConfig {
 	return result
 }
 
+// activeConfigs returns the rules that are switched on, the ones alerts are
+// sent for.
+func (am *AlertManager) activeConfigs() []models.AlertConfig {
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+	result := make([]models.AlertConfig, 0, len(am.configs))
+	for _, c := range am.configs {
+		if c.On() {
+			result = append(result, c)
+		}
+	}
+	return result
+}
+
 // AddConfig adds a new alert configuration and saves it. On an error nothing
 // is added.
 func (am *AlertManager) AddConfig(cfg models.AlertConfig) error {
@@ -94,8 +108,8 @@ var ErrPassNeeded = errors.New("the SMTP server, port or user changed, so the sa
 var errPassLost = fmt.Errorf("the saved SMTP password does not decrypt with the encryption key in use: %w", ErrPassNeeded)
 
 // UpdateConfig updates an existing alert configuration by ID and saves it.
-// It returns ErrRuleNotFound, ErrPassNeeded or a database error and changes
-// nothing then.
+// A cfg that leaves Enabled out keeps the switch as it is stored. It returns
+// ErrRuleNotFound, ErrPassNeeded or a database error and changes nothing then.
 func (am *AlertManager) UpdateConfig(cfg models.AlertConfig) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
@@ -104,6 +118,9 @@ func (am *AlertManager) UpdateConfig(cfg models.AlertConfig) error {
 			next, err := am.withStoredPass(c, cfg)
 			if err != nil {
 				return err
+			}
+			if next.Enabled == nil {
+				next.Enabled = c.Enabled
 			}
 			row, err := am.sealRow(next)
 			if err != nil {
@@ -121,6 +138,36 @@ func (am *AlertManager) UpdateConfig(cfg models.AlertConfig) error {
 			delete(am.lostPass, cfg.ID)
 			return nil
 		}
+	}
+	return ErrRuleNotFound
+}
+
+// SetEnabled switches the rule with the given ID on or off and saves it. The
+// rest of the rule, its password included, stays as it is stored, so a rule
+// whose password no longer opens can be switched too. It returns
+// ErrRuleNotFound or a database error and changes nothing then.
+func (am *AlertManager) SetEnabled(id string, on bool) error {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	for i, c := range am.configs {
+		if c.ID != id {
+			continue
+		}
+		c.Enabled = &on
+		data, err := ruleData(c)
+		if err != nil {
+			return err
+		}
+		res := am.store.DB.Model(&ruleRow{}).Where("id = ?", id).
+			Updates(map[string]any{"data": data, "updated_at": time.Now().UTC()})
+		if res.Error != nil {
+			return fmt.Errorf("failed to save alert rule %s: %w", id, res.Error)
+		}
+		if res.RowsAffected == 0 {
+			return ErrRuleNotFound
+		}
+		am.configs[i] = c
+		return nil
 	}
 	return ErrRuleNotFound
 }
@@ -258,11 +305,7 @@ func (am *AlertManager) SendConflictAlerts(conflicts []models.ConflictEntry) {
 	if len(conflicts) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -301,11 +344,7 @@ func (am *AlertManager) SendConflictResolvedAlerts(resolved []models.ConflictRes
 	if len(resolved) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -864,11 +903,7 @@ func (am *AlertManager) SendSecurityAlerts(arpAlerts []models.ARPSpoofAlert, dns
 	if len(arpAlerts) == 0 && len(dnsAlerts) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -911,11 +946,7 @@ func (am *AlertManager) SendHostAlerts(hosts []models.HostEntry) {
 	if len(hosts) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -957,11 +988,7 @@ func (am *AlertManager) SendDHCPAlerts(servers []models.DHCPServerJSON) {
 	if len(servers) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -983,11 +1010,7 @@ func (am *AlertManager) SendProtocolAlerts(hsrp []models.HSRPEntry, vrrp []model
 	if len(hsrp) == 0 && len(vrrp) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -1016,11 +1039,7 @@ func (am *AlertManager) SendDiscoveryAlerts(lldp []models.LLDPNeighbor, cdp []mo
 	if len(lldp) == 0 && len(cdp) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -1049,11 +1068,7 @@ func (am *AlertManager) SendNDPAlerts(alerts []models.NDPSpoofAlert) {
 	if len(alerts) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}
@@ -1075,11 +1090,7 @@ func (am *AlertManager) SendDHCPv6Alerts(servers []models.DHCPv6ServerJSON) {
 	if len(servers) == 0 {
 		return
 	}
-	am.mu.RLock()
-	configs := make([]models.AlertConfig, len(am.configs))
-	copy(configs, am.configs)
-	am.mu.RUnlock()
-
+	configs := am.activeConfigs()
 	if len(configs) == 0 {
 		return
 	}

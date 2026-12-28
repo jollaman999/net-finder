@@ -126,15 +126,24 @@ func (am *AlertManager) unclaimHosts(ruleID string, entries []models.HostEntry) 
 	}
 }
 
-// sealRow returns the row cfg is stored as.
-func (am *AlertManager) sealRow(cfg models.AlertConfig) (ruleRow, error) {
-	pass := cfg.SmtpPass
+// ruleData returns the Data column of cfg: the rule without its password.
+func ruleData(cfg models.AlertConfig) (string, error) {
 	cfg.SmtpPass = ""
 	data, err := json.Marshal(cfg)
 	if err != nil {
-		return ruleRow{}, fmt.Errorf("failed to encode alert rule %s: %w", cfg.ID, err)
+		return "", fmt.Errorf("failed to encode alert rule %s: %w", cfg.ID, err)
 	}
-	row := ruleRow{ID: cfg.ID, Data: string(data)}
+	return string(data), nil
+}
+
+// sealRow returns the row cfg is stored as.
+func (am *AlertManager) sealRow(cfg models.AlertConfig) (ruleRow, error) {
+	pass := cfg.SmtpPass
+	data, err := ruleData(cfg)
+	if err != nil {
+		return ruleRow{}, err
+	}
+	row := ruleRow{ID: cfg.ID, Data: data}
 	if pass != "" {
 		if am.store.Cipher == nil {
 			return ruleRow{}, errors.New("the SMTP password is sealed with the encryption key, and no key was given")

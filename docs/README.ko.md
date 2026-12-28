@@ -26,7 +26,7 @@
   - **ARP 스푸핑 탐지** - 호스트마다 목록에 있는 MAC 과 ARP 트래픽을 지속 비교하며, 게이트웨이 스푸핑 시 긴급 알림 발생. 주소가 다른 장비로 옮겨 가면(새 DHCP 임대, 노트북이 무선에서 유선으로) 한 번 알리고 충돌로 올립니다. 다시 확인할 때 새 MAC 만 응답하면 충돌을 해소하고 호스트를 새 MAC 으로 바꿉니다. 게이트웨이는 MAC 을 바꾸지 않아 사칭이 이어지는 동안 계속 알립니다
   - **NDP 스푸핑 탐지** - IPv6 NDP 트래픽을 감시하여 의심스러운 Neighbor Advertisement를 감지. 주소가 다른 장비로 옮겨 가면 한 번 알리고, 다시 확인할 때 새 MAC 만 응답하면 경보를 내리고 호스트를 새 MAC 으로 바꿉니다. 게이트웨이는 MAC 을 바꾸지 않아 사칭이 이어지는 동안 계속 알립니다
   - **DNS 스푸핑 탐지** - 여러 DNS 서버의 응답을 비교하여 불일치 및 비정상적으로 빠른 응답을 감지
-- **이메일 알림** - 서브넷별 이메일 알림 설정 (IPv4/IPv6 이벤트 별도 선택), 암호화된 설정 저장 (AES-256-GCM). 규칙 하나는 같은 IP 와 MAC 을 새 호스트로 24시간에 한 번까지만 메일로 알립니다. 보낸 기록은 데이터베이스에 남아 재시작한 뒤에도 이어지고, 메일을 보내지 못한 호스트는 다음에 새로 보일 때 다시 알립니다
+- **이메일 알림** - 서브넷별 이메일 알림 설정 (IPv4/IPv6 이벤트 별도 선택), 규칙마다 켜기/끄기 스위치, 암호화된 설정 저장 (AES-256-GCM). 규칙 하나는 같은 IP 와 MAC 을 새 호스트로 24시간에 한 번까지만 메일로 알립니다. 보낸 기록은 데이터베이스에 남아 재시작한 뒤에도 이어지고, 메일을 보내지 못한 호스트는 다음에 새로 보일 때 다시 알립니다
 - **웹 대시보드** - 실시간 스캔 진행률, 호스트 목록, 충돌 알림, 프로토콜 정보를 표시하는 싱글 페이지 웹 UI, 다국어 지원 (한국어, 영어, 일본어, 중국어). 대시보드는 브라우저 탭이 보이는 동안 2초마다 결과를 읽고, 탭이 숨은 동안에는 멈춥니다
 - **설정 화면** - 상단 메뉴의 설정으로 엽니다. 일반(아래 명령줄 옵션과 같은 값), 로그, 알림(이메일), SSH 수집, HTTPS, 계정(내 계정), 사용자, 백업(설정 내보내기와 가져오기), 업데이트, 서비스(그 자리에서 재시작) 탭이 있고, 재시작해야 반영되는 저장값은 탭 위에 따로 보여 줍니다. 역할마다 쓸 수 있는 탭만 보입니다
 - **HTTPS** - 웹 UI 는 기본으로 HTTPS 로 제공되고, 처음 시작할 때 자체 서명 인증서를 만듭니다. 같은 포트의 `http://` 는 https 로 넘어갑니다. 인증서는 설정 화면에서 재시작 없이 재발급하거나 내 인증서로 교체할 수 있습니다
@@ -433,7 +433,7 @@ aa:bb:cc              # 제조사 접두 (MAC 앞 3바이트)
 | `/api/certificate` | GET | 지금 쓰는 HTTPS 인증서: `{fingerprintSha256, subject, issuer, selfSigned, hosts, notBefore, notAfter, daysRemaining, certPem, httpsEnabled, httpsRunning}`. 개인 키는 주지 않음 |
 | `/api/certificate` | PUT | `{certPem, keyPem, keyPassphrase, currentPassword}` 로 인증서 교체. 응답은 `{certificate, previousFingerprintSha256, warning, httpsRunning}` |
 | `/api/certificate/renew` | POST | `{currentPassword}` 로 새 자체 서명 인증서를 만듦. 응답은 `{certificate, previousFingerprintSha256, httpsRunning}` |
-| `/api/alerts` | GET/POST/PUT/DELETE | 이메일 알림 설정 관리 |
+| `/api/alerts` | GET/POST/PUT/PATCH/DELETE | 이메일 알림 설정 관리. `{id, enabled}` 로 PATCH 하면 규칙을 켜거나 끄고, `enabled` 없는 PUT 은 그대로 둠 |
 | `/api/alerts/test` | POST | 테스트 알림 이메일 발송. 실패하면 `{status: "error", message}`: 관리자는 오류 원문을, 다른 역할은 실패한 단계(`connection failed`, `STARTTLS failed`, `authentication failed`, `sending failed`)만 받고, 원문은 로그에 남음 |
 | `/api/users` | GET | 사용자 목록: `[{username, role, self}]`. `self` 는 내 계정 표시 |
 | `/api/users` | POST | `{current, username, password, role}` 로 사용자 추가 |

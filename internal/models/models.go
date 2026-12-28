@@ -298,4 +298,10 @@ type AlertConfig struct {
 	SmtpAuth  bool     `json:"smtpAuth,omitempty"`
 	SmtpUser  string   `json:"smtpUser,omitempty"` // auth credentials
 	SmtpPass  string   `json:"smtpPass,omitempty"`
+	// Enabled is the rule's on/off switch. Left out, as in every rule saved
+	// before there was one, it stands for on; ask On.
+	Enabled *bool `json:"enabled,omitempty"`
 }
+
+// On reports whether the rule sends its alerts.
+func (c AlertConfig) On() bool { return c.Enabled == nil || *c.Enabled }

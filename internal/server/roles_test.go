@@ -23,6 +23,7 @@ func TestPermitted(t *testing.T) {
 		{"POST", "/api/scan/stop", true, true, false},
 		{"GET", "/api/alerts", true, true, false},
 		{"PUT", "/api/alerts", true, true, false},
+		{"PATCH", "/api/alerts", true, true, false},
 		{"POST", "/api/alerts/test", true, true, false},
 		{"GET", "/api/settings", true, false, false},
 		{"PUT", "/api/settings", true, false, false},

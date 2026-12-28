@@ -328,8 +328,8 @@ func registerAlertTest(mux *http.ServeMux, alertMgr *alert.AlertManager) {
 	})
 }
 
-// registerAlertRules serves /api/alerts, which lists, adds, changes and
-// deletes the email alert rules. A change holds writeMu, the settings API's,
+// registerAlertRules serves /api/alerts, which lists, adds, changes, switches
+// on or off and deletes the email alert rules. A change holds writeMu, the settings API's,
 // so a failed settings import does not put back the rules over it.
 func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager, writeMu *sync.Mutex) {
 	mux.HandleFunc("/api/alerts", func(w http.ResponseWriter, r *http.Request) {
@@ -385,6 +385,32 @@ func registerAlertRules(mux *http.ServeMux, alertMgr *alert.AlertManager, writeM
 				logx.Errorf("Saving an alert rule: %v", err)
 				http.Error(w, "could not save the alert rule", http.StatusInternalServerError)
 			}
+		case http.MethodPatch:
+			// The on/off switch of a rule, without sending the rest of it.
+			var b struct {
+				ID      string `json:"id"`
+				Enabled *bool  `json:"enabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+				http.Error(w, "Invalid JSON", http.StatusBadRequest)
+				return
+			}
+			if b.ID == "" || b.Enabled == nil {
+				http.Error(w, "id and enabled required", http.StatusBadRequest)
+				return
+			}
+			writeMu.Lock()
+			err := alertMgr.SetEnabled(b.ID, *b.Enabled)
+			writeMu.Unlock()
+			switch {
+			case err == nil:
+				writeJSON(w, map[string]any{"status": "ok", "enabled": *b.Enabled})
+			case errors.Is(err, alert.ErrRuleNotFound):
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				logx.Errorf("Switching an alert rule on or off: %v", err)
+				http.Error(w, "could not save the alert rule", http.StatusInternalServerError)
+			}
 		case http.MethodDelete:
 			id := r.URL.Query().Get("id")
 			if id == "" {
@@ -435,7 +461,7 @@ func passNeeded(w http.ResponseWriter) {
 }
 
 // alertView is an alert rule as the API hands it out: the SMTP password is
-// left out and only whether one is stored is told.
+// left out and only whether one is stored is told. Enabled is always there.
 type alertView struct {
 	models.AlertConfig
 	SmtpPassSet bool `json:"smtpPassSet,omitempty"`
@@ -446,6 +472,8 @@ func alertViews(cfgs []models.AlertConfig) []alertView {
 	for i, c := range cfgs {
 		out[i].SmtpPassSet = c.SmtpPass != ""
 		c.SmtpPass = ""
+		on := c.On()
+		c.Enabled = &on
 		out[i].AlertConfig = c
 	}
 	return out

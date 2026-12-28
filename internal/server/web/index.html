@@ -909,6 +909,45 @@ tr.subnet-header:hover { background: var(--control-hover); }
 }
 .alert-list-item .alert-info { flex: 1; }
 .alert-list-item .alert-info strong { color: var(--accent); }
+.alert-list-item.rule-off .alert-info { opacity: 0.55; }
+.rule-actions { display: flex; align-items: center; gap: 4px; margin-left: 12px; }
+.rule-switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.rule-switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.rule-switch .rule-track {
+  position: relative;
+  flex-shrink: 0;
+  width: 34px;
+  height: 19px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.rule-switch .rule-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  background: var(--text-muted);
+  border-radius: 50%;
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+.rule-switch input:checked + .rule-track { background: var(--accent); border-color: var(--accent); }
+.rule-switch input:checked + .rule-track::after { background: #fff; transform: translateX(15px); }
+.rule-switch input:focus-visible + .rule-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.rule-switch input:disabled ~ * { opacity: 0.5; }
 .alert-msg {
   padding: 8px 12px;
   border: 1px solid;
@@ -2447,6 +2486,11 @@ const i18n = {
     alert_test_fail: 'Test failed: {0}',
     alert_saved: 'Alert saved',
     alert_updated: 'Alert updated',
+    alert_on: 'On',
+    alert_off: 'Off',
+    alert_switch: 'Alert rule on or off',
+    alert_switched_on: 'Alert rule turned on',
+    alert_switched_off: 'Alert rule turned off. It sends nothing until it is turned on again',
     alert_no_configs: 'No alert rules configured.',
   },
   ko: {
@@ -2999,6 +3043,11 @@ const i18n = {
     alert_test_fail: '테스트 실패: {0}',
     alert_saved: '알림 저장 완료',
     alert_updated: '알림 수정 완료',
+    alert_on: '켜짐',
+    alert_off: '꺼짐',
+    alert_switch: '알림 규칙 켜기/끄기',
+    alert_switched_on: '알림 규칙을 켰습니다',
+    alert_switched_off: '알림 규칙을 껐습니다. 다시 켤 때까지 메일을 보내지 않습니다',
     alert_no_configs: '설정된 알림 규칙이 없습니다.',
   },
   ja: {
@@ -3551,6 +3600,11 @@ const i18n = {
     alert_test_fail: 'テスト失敗: {0}',
     alert_saved: 'アラート保存完了',
     alert_updated: 'アラート更新完了',
+    alert_on: 'オン',
+    alert_off: 'オフ',
+    alert_switch: 'アラートルールのオン/オフ',
+    alert_switched_on: 'アラートルールをオンにしました',
+    alert_switched_off: 'アラートルールをオフにしました。再びオンにするまでメールは送信されません',
     alert_no_configs: 'アラートルールが設定されていません。',
   },
   zh: {
@@ -4103,6 +4157,11 @@ const i18n = {
     alert_test_fail: '测试失败: {0}',
     alert_saved: '告警保存成功',
     alert_updated: '告警更新成功',
+    alert_on: '已启用',
+    alert_off: '已停用',
+    alert_switch: '启用或停用告警规则',
+    alert_switched_on: '告警规则已启用',
+    alert_switched_off: '告警规则已停用，重新启用前不会发送邮件',
     alert_no_configs: '尚未配置告警规则。',
   }
 };
@@ -7699,6 +7758,24 @@ async function testAlert() {
   }
 }
 
+// switchAlert turns a rule on or off as soon as its switch is flipped. The
+// list is read again either way, so the switch shows what the server holds.
+async function switchAlert(id, input) {
+  const enabled = input.checked;
+  input.disabled = true;
+  try {
+    const resp = await api('/api/alerts', { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id, enabled }) });
+    if (!resp.ok) throw new Error((await resp.text()).trim() || 'HTTP ' + resp.status);
+    showAlertMsg(true, t(enabled ? 'alert_switched_on' : 'alert_switched_off'));
+  } catch(e) {
+    input.checked = !enabled;
+    showAlertMsg(false, e.message);
+  } finally {
+    input.disabled = false;
+  }
+  await loadAlertConfigs();
+}
+
 async function deleteAlert(id) {
   try {
     await api('/api/alerts?id=' + encodeURIComponent(id), { method: 'DELETE' });
@@ -7728,12 +7805,15 @@ function renderAlertList(configs) {
     const v6Ev = listText(c.eventsV6, 'alert_events_all', e => t(alertEventI18n[e] || e));
     const fromTo = esc(c.smtpFrom || '?') + ' &rarr; ' + esc(c.smtpTo || '?');
     const flags = [c.smtpHost + ':' + (c.smtpPort||465), c.smtpSSL ? 'SSL' : 'STARTTLS', c.smtpAuth ? 'AUTH' : ''].filter(Boolean).join(' | ');
-    html += '<div class="alert-list-item"><div class="alert-info"><strong>EMAIL</strong> &mdash; ' + fromTo
+    const on = c.enabled !== false;
+    html += '<div class="alert-list-item' + (on ? '' : ' rule-off') + '"><div class="alert-info"><strong>EMAIL</strong> &mdash; ' + fromTo
       + '<br><span style="font-size:12px;color:var(--text-muted)">' + esc(flags)
       + '<br><b>IPv4</b> ' + esc(v4Sub) + ' | ' + esc(v4Ev)
       + '<br><b>IPv6</b> ' + esc(v6Sub) + ' | ' + esc(v6Ev)
       + '</span></div>'
-      + '<div style="display:flex;gap:4px">'
+      + '<div class="rule-actions">'
+      + '<label class="rule-switch"><input type="checkbox" role="switch"' + (on ? ' checked' : '') + ' aria-label="' + escAttr(t('alert_switch') + ': ' + (c.smtpTo || '')) + '" onchange="switchAlert(\'' + escJs(c.id) + '\', this)">'
+      + '<span class="rule-track"></span><span class="rule-state" data-i18n="' + (on ? 'alert_on' : 'alert_off') + '">' + esc(t(on ? 'alert_on' : 'alert_off')) + '</span></label>'
       + '<button class="btn-sm btn-primary" onclick="editAlert(\'' + escJs(c.id) + '\')" data-i18n="btn_edit">' + esc(t('btn_edit')) + '</button>'
       + '<button class="btn-sm btn-danger" onclick="deleteAlert(\'' + escJs(c.id) + '\')" data-i18n="btn_delete">' + esc(t('btn_delete')) + '</button>'
       + '</div></div>';
