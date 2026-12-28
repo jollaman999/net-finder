@@ -18,7 +18,12 @@ import (
 )
 
 type OUIDatabase struct {
-	Vendors  map[string]string
+	Vendors map[string]string
+	// custom holds the 3-byte prefixes custom-oui.conf names; they win over
+	// the blocks of the prefix. shared holds the prefixes the IEEE has split
+	// into blocks of several companies.
+	custom   map[string]bool
+	shared   map[string]bool
 	prefix2  map[[2]byte]string
 	apiCache map[string]string
 	apiMu    sync.Mutex
@@ -143,6 +148,8 @@ AC:DE:48	Private/KVM
 func LoadOUI() (*OUIDatabase, error) {
 	db := &OUIDatabase{
 		Vendors:  make(map[string]string),
+		custom:   make(map[string]bool),
+		shared:   make(map[string]bool),
 		prefix2:  make(map[[2]byte]string),
 		apiCache: make(map[string]string),
 	}
@@ -331,10 +338,52 @@ func (db *OUIDatabase) parseIEEEFile(path string) error {
 	return db.parseIEEEData(data)
 }
 
+// blockKey returns the Vendors key of a block of the 3-byte prefix, given
+// the line of an IEEE list that names its range ("700000-7FFFFF (base 16)"):
+// the prefix and one digit for MA-M, three for MA-S. It returns "" for any
+// other line; the one in the MA-L list has no range.
+func blockKey(prefix, line string) string {
+	rng, _, ok := strings.Cut(line, "(base 16)")
+	first, last, isRange := strings.Cut(strings.ToUpper(strings.TrimSpace(rng)), "-")
+	if !ok || !isRange || len(first) != 6 || len(last) != 6 {
+		return ""
+	}
+	switch {
+	case first[1:] == "00000" && last == first[:1]+"FFFFF":
+		return prefix + ":" + first[:1]
+	case first[3:] == "000" && last == first[:3]+"FFF":
+		return prefix + ":" + first[:2] + ":" + first[2:3]
+	}
+	return ""
+}
+
 func (db *OUIDatabase) parseIEEEData(data []byte) error {
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	// The prefix and vendor of the last "(hex)" line. Whether they are for
+	// the whole prefix or one block of it is told by the line after it.
+	var hexPrefix, hexVendor string
+	flush := func() {
+		if hexVendor != "" {
+			db.Vendors[hexPrefix] = hexVendor
+		}
+		hexVendor = ""
+	}
+	defer flush()
 	for scanner.Scan() {
 		line := scanner.Text()
+
+		if hexVendor != "" {
+			if key := blockKey(hexPrefix, line); key != "" {
+				db.Vendors[key] = hexVendor
+				if db.shared == nil {
+					db.shared = make(map[string]bool)
+				}
+				db.shared[hexPrefix] = true
+				hexVendor = ""
+				continue
+			}
+			flush()
+		}
 
 		if strings.Contains(line, "(hex)") {
 			parts := strings.SplitN(line, "(hex)", 2)
@@ -344,10 +393,7 @@ func (db *OUIDatabase) parseIEEEData(data []byte) error {
 			prefix := strings.TrimSpace(parts[0])
 			prefix = strings.ReplaceAll(prefix, "-", ":")
 			prefix = strings.ToUpper(prefix)
-			vendor := strings.TrimSpace(parts[1])
-			if vendor != "" {
-				db.Vendors[prefix] = vendor
-			}
+			hexPrefix, hexVendor = prefix, strings.TrimSpace(parts[1])
 			continue
 		}
 
@@ -445,6 +491,7 @@ func (db *OUIDatabase) loadCustomConfig() {
 		switch len(prefix) {
 		case 8:
 			db.Vendors[prefix] = vendor
+			db.custom[prefix] = true
 		case 5:
 			var key [2]byte
 			_, err := fmt.Sscanf(prefix, "%02X:%02X", &key[0], &key[1])
@@ -754,6 +801,11 @@ func (db *OUIDatabase) LookupCached(mac net.HardwareAddr) (vendor string, final 
 		return "Unknown", true
 	}
 
+	prefix := fmt.Sprintf("%02X:%02X:%02X", mac[0], mac[1], mac[2])
+	if db.custom[prefix] {
+		return db.Vendors[prefix], true
+	}
+
 	// 36-bit MA-S (most specific)
 	if len(mac) >= 5 {
 		key36 := fmt.Sprintf("%02X:%02X:%02X:%02X:%X", mac[0], mac[1], mac[2], mac[3], mac[4]>>4)
@@ -771,7 +823,6 @@ func (db *OUIDatabase) LookupCached(mac net.HardwareAddr) (vendor string, final 
 	}
 
 	// 24-bit OUI
-	prefix := fmt.Sprintf("%02X:%02X:%02X", mac[0], mac[1], mac[2])
 	if vendor, ok := db.Vendors[prefix]; ok {
 		if vendor != "IEEE Registration Authority" {
 			return vendor, true
@@ -782,6 +833,12 @@ func (db *OUIDatabase) LookupCached(mac net.HardwareAddr) (vendor string, final 
 	key2 := [2]byte{mac[0], mac[1]}
 	if vendor, ok := db.prefix2[key2]; ok {
 		return vendor, true
+	}
+
+	// In a block of a shared prefix that no list names. The online lookup
+	// asks by the prefix alone, so its answer could be any of the companies.
+	if db.shared[prefix] {
+		return "Unknown", true
 	}
 
 	// Check API cache
