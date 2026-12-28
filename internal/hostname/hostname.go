@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"html"
+	"io"
 	"net"
 	"slices"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
@@ -526,7 +528,7 @@ func certHostOf(certs []*x509.Certificate, ip string) string {
 func certHostName(name, ip string) bool {
 	lower := strings.ToLower(name)
 	switch {
-	case name == "", name == ip, strings.HasPrefix(name, "*"), strings.ContainsAny(name, " \t"):
+	case name == "", len(name) > maxHostName, name == ip, strings.HasPrefix(name, "*"), strings.ContainsAny(name, " \t"):
 		return false
 	case strings.HasSuffix(lower, ".traefik.default"), lower == "ingress.local",
 		lower == "localhost", lower == "localhost.localdomain":
@@ -544,8 +546,21 @@ func resolveSMTP(ip string) string {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
 
-	reader := bufio.NewReader(conn)
-	line, err := reader.ReadString('\n')
+	return smtpHostName(conn, ip)
+}
+
+// maxBannerLine is how much of an SMTP greeting line is read: RFC 5321 gives
+// a reply line 512 bytes.
+const maxBannerLine = 1024
+
+// maxHostName is the longest host name taken from a device, in bytes: the
+// longest a DNS name can be. A longer one is not a host name.
+const maxHostName = 255
+
+// smtpHostName reads the greeting of the mail server at ip from r and returns
+// the host name in it, or "".
+func smtpHostName(r io.Reader, ip string) string {
+	line, err := bufio.NewReader(io.LimitReader(r, maxBannerLine)).ReadString('\n')
 	if err != nil {
 		return ""
 	}
@@ -570,7 +585,7 @@ func resolveSMTP(ip string) string {
 
 	hostname := fields[0]
 	// Validate it looks like a hostname (contains a dot or is a simple name)
-	if hostname == "" || hostname == ip || hostname == "localhost" {
+	if hostname == "" || hostname == ip || hostname == "localhost" || len(hostname) > maxHostName {
 		return ""
 	}
 
@@ -871,14 +886,14 @@ func buildServiceNote(httpResults, httpsResults []webProbeResult, dbResults []db
 	if len(dbResults) > 0 {
 		var items []string
 		for _, d := range dbResults {
-			items = append(items, fmt.Sprintf("%s (%s)", d.name, d.port))
+			items = append(items, fmt.Sprintf("%s (%s)", cutText(d.name, maxServiceName), d.port))
 		}
 		lines = append(lines, "DB\t"+strings.Join(items, ", "))
 	}
 	if len(lines) == 0 {
 		return ""
 	}
-	return strings.Join(lines, "\n")
+	return cutText(strings.Join(lines, "\n"), maxNote)
 }
 
 // webProbeResult holds the result of probing a single port
@@ -1408,7 +1423,34 @@ func extractRedirectLocation(response string) string {
 // 2. X-*-Version / X-*-Build headers (auto-detected)
 // 3. Server header (non-generic)
 // 4. JSON body (name/version/product keys)
+//
+// What it returns is cut to maxServiceName, since the device picks its length.
 func identifyService(response, ip string) string {
+	return cutText(serviceName(response, ip), maxServiceName)
+}
+
+// maxServiceName is the longest name of one service kept in a host's note, in
+// bytes, and maxNote the longest note. A host may have thousands of open
+// ports, and every note goes out with each read of the host list.
+const (
+	maxServiceName = 256
+	maxNote        = 32 << 10
+)
+
+// cutText returns s cut to at most n bytes, on a character boundary and with
+// "..." at the end when something was cut off.
+func cutText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	n -= len("...")
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
+}
+
+func serviceName(response, ip string) string {
 	headerEnd := strings.Index(response, "\r\n\r\n")
 	var headers, body string
 	if headerEnd != -1 {
