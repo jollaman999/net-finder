@@ -594,6 +594,7 @@ var fastTiming = timing{
 	batchMax:        100,
 	test:            10 * time.Second,
 	hostWindow:      30 * time.Minute,
+	silent:          time.Minute,
 }
 
 // rig is a Manager on a database of its own, with the switches a test turns.

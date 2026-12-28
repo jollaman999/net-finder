@@ -112,6 +112,7 @@ type timing struct {
 	batchMax        int           // how many nf-agent hosts go out at once at most
 	test            time.Duration // bound on a whole connection test
 	hostWindow      time.Duration // how long a host counts in Status.Hosts after it was last seen
+	silent          time.Duration // how long nf-agent, which says it is alive every 30 s, may say nothing
 }
 
 var defaultTiming = timing{
@@ -133,6 +134,7 @@ var defaultTiming = timing{
 	batchMax:        100,
 	test:            time.Minute,
 	hostWindow:      30 * time.Minute,
+	silent:          2 * time.Minute,
 }
 
 // Manager runs the collection from every enabled target.
@@ -474,12 +476,18 @@ func (m *Manager) observe(w *worker, obs []models.SSHObservation) {
 	e.status.LastSeen = now
 }
 
+// maxRecent is how many addresses of one target countRecent keeps: as many as
+// the scanner lists from one.
+const maxRecent = 65536
+
 // countRecent notes the addresses of obs as seen at now, drops the ones not
 // seen within window, and returns how many are left: the hosts the scanner
 // still lists from the target, which it keeps as long.
 func countRecent(recent map[string]time.Time, obs []models.SSHObservation, now time.Time, window time.Duration) int {
 	for _, o := range obs {
-		recent[o.IP] = now
+		if _, ok := recent[o.IP]; ok || len(recent) < maxRecent {
+			recent[o.IP] = now
+		}
 	}
 	for ip, t := range recent {
 		if now.Sub(t) > window {

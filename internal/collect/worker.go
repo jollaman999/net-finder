@@ -600,10 +600,17 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 	}
 	tick := time.NewTicker(tm.batch)
 	defer tick.Stop()
+	// A target behind a jump host that loses power closes nothing: the jump
+	// host keeps the channel open and no more events come.
+	silent := time.NewTimer(tm.silent)
+	defer silent.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-silent.C:
+			flush()
+			return fmt.Errorf("the collector said nothing for %v", tm.silent)
 		case <-tick.C:
 			flush()
 		case lines := <-w.tick:
@@ -628,6 +635,7 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 				flush()
 				return end()
 			}
+			silent.Reset(tm.silent)
 			if !said {
 				said = true
 				m.setState(w, StateCollecting, "")
