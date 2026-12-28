@@ -1291,13 +1291,14 @@ func newHostProbe(ip string) func(openPorts []int, bg <-chan struct{}) (note, na
 // The captures and probes of the ARP and NDP watches and the re-check;
 // tests replace them so they capture and send nothing.
 var (
-	monitorARPFn  = protocol.MonitorARP
-	monitorNDPFn  = protocol.MonitorNDP
-	probeIPsFn    = protocol.ProbeIPs
-	l3ProbeIPsFn  = protocol.L3ProbeIPs
-	ndpScanFromFn = protocol.NDPScanFrom
-	ndpScanFn     = protocol.NDPScan
-	arpScanFn     = protocol.ARPScan
+	monitorARPFn    = protocol.MonitorARP
+	monitorNDPFn    = protocol.MonitorNDP
+	probeIPsFn      = protocol.ProbeIPs
+	l3ProbeIPsFn    = protocol.L3ProbeIPs
+	reprobeRemoteFn = protocol.ReprobeRemoteIPs
+	ndpScanFromFn   = protocol.NDPScanFrom
+	ndpScanFn       = protocol.NDPScan
+	arpScanFn       = protocol.ARPScan
 )
 
 // clearNames drops every cached name, so a new scan names every host anew:
@@ -3812,21 +3813,28 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 		logx.Errorf("reverify error: %v", err)
 		return
 	}
-	cut := ctx.Err() != nil
 
-	result.Mu.Lock()
 	currentMACs := make(map[string]map[string]bool)
-	for ipStr, macs := range result.Entries {
-		set := make(map[string]bool)
-		for _, m := range macs {
-			set[strings.ToLower(m.String())] = true
+	addAnswers := func(result *protocol.ARPResult) {
+		result.Mu.Lock()
+		defer result.Mu.Unlock()
+		for ipStr, macs := range result.Entries {
+			set := make(map[string]bool)
+			for _, m := range macs {
+				set[strings.ToLower(m.String())] = true
+			}
+			currentMACs[ipStr] = set
 		}
-		currentMACs[ipStr] = set
 	}
-	result.Mu.Unlock()
+	addAnswers(result)
 
-	// Remote (routed) hosts have no MAC and can't be ARP-probed; re-check their
-	// liveness with L3 probes so they aren't wrongly aged out.
+	// ProbeIPs asks only in the subnets we have an address in. The hosts of
+	// other subnets on this link are asked as the scan found them, over ARP
+	// from the subnet's synthetic identity: they are often routed out of
+	// another interface, where the L3 probe sends nothing, and were taken
+	// off the list without having been asked. Routed hosts have no MAC and
+	// can't be ARP-probed; the L3 probe re-checks those and the ones that did
+	// not answer.
 	subs := s.snapshotSubnets()
 	isAttached := func(ip net.IP) bool {
 		for _, sn := range subs {
@@ -3842,6 +3850,14 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 			remoteIPs = append(remoteIPs, ip)
 		}
 	}
+	if len(remoteIPs) > 0 && ctx.Err() == nil {
+		_, onLink := splitRemote(subs, s.localIP, routedSubnets(s.iface.Name))
+		if res := reprobeRemoteFn(ctx, s.iface, onLink, remoteIPs, s.subnetIDs, 2*time.Second); res != nil {
+			addAnswers(res)
+		}
+		remoteIPs = slices.DeleteFunc(remoteIPs, func(ip net.IP) bool { return currentMACs[ip.String()] != nil })
+	}
+	cut := ctx.Err() != nil
 	var aliveL3 map[string]bool
 	if !cut {
 		aliveL3 = l3ProbeIPsFn(remoteIPs, 2*time.Second)

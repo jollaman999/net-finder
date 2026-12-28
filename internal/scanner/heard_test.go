@@ -19,8 +19,12 @@ func TestHeardHostStaysListed(t *testing.T) {
 	_, attached, _ := net.ParseCIDR("192.0.2.0/24")
 	_, remote, _ := net.ParseCIDR("198.51.100.0/24")
 	s.subnets = []*net.IPNet{attached, remote}
-	oldProbe, oldL3 := probeIPsFn, l3ProbeIPsFn
-	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
+	s.iface = &net.Interface{Name: "lo"}
+	oldProbe, oldL3, oldRemote := probeIPsFn, l3ProbeIPsFn, reprobeRemoteFn
+	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn, reprobeRemoteFn = oldProbe, oldL3, oldRemote })
+	reprobeRemoteFn = func(context.Context, *net.Interface, []*net.IPNet, []net.IP, *protocol.SubnetIdentityStore, time.Duration) *protocol.ARPResult {
+		return nil
+	}
 	probeIPsFn = func(context.Context, *net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, []net.IP, time.Duration) (*protocol.ARPResult, error) {
 		return protocol.NewARPResult(), nil
 	}
