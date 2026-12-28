@@ -1064,11 +1064,20 @@ func (s *Scanner) scanSawLocked(h models.HostEntry) {
 	s.scanAnsweredLocked(h.IP, append([]string{h.MAC}, h.BondMACs...))
 }
 
-// scanAnsweredSetLocked records the answers of a re-check (IP -> MACs).
-// The caller holds state.Mu.
+// scanAnsweredSetLocked records the answers of a re-check (IP -> MACs) for
+// the addresses listed as a host or a conflict. A re-check hears others too,
+// and forged ones without end. The caller holds state.Mu.
 func (s *Scanner) scanAnsweredSetLocked(current map[string]map[string]bool) {
-	for ip, set := range current {
-		s.scanAnsweredLocked(ip, slices.Collect(maps.Keys(set)))
+	record := func(ip string) {
+		if set := current[ip]; len(set) > 0 {
+			s.scanAnsweredLocked(ip, slices.Collect(maps.Keys(set)))
+		}
+	}
+	for _, h := range s.state.Hosts {
+		record(h.IP)
+	}
+	for _, c := range s.state.Conflicts {
+		record(c.IP)
 	}
 }
 
