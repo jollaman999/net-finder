@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -17,6 +18,45 @@ import (
 type ARPResult struct {
 	Entries map[string][]net.HardwareAddr // IP string -> list of MACs
 	Mu      sync.Mutex
+	// within, when not nil, holds the subnets the sweep covers: a sender
+	// outside of them is not recorded. Any device on the link can send ARP
+	// from any address, and each one recorded becomes a host that is probed.
+	within []*net.IPNet
+}
+
+// Bounds on what one sweep records of the frames it hears, so a flood of
+// forged senders cannot exhaust memory or fill the host list. maxARPAddrs is
+// more than the widest subnet that is swept (a /16) holds.
+const (
+	maxARPAddrs    = 1 << 17
+	maxNDPAddrs    = 4096
+	maxMACsPerAddr = 32
+)
+
+// addAnswer records mac for ip in entries, unless it is there already or a
+// bound is reached.
+func addAnswer(entries map[string][]net.HardwareAddr, ip net.IP, mac net.HardwareAddr, maxAddrs int) {
+	ipStr := ip.String()
+	macs, known := entries[ipStr]
+	if (!known && len(entries) >= maxAddrs) || len(macs) >= maxMACsPerAddr {
+		return
+	}
+	for _, m := range macs {
+		if bytes.Equal(m, mac) {
+			return
+		}
+	}
+	netutil.NoteMAC(ip, mac) // for the MAC rules of the scan exclusion list
+	entries[ipStr] = append(macs, bytes.Clone(mac))
+}
+
+func inSubnets(subnets []*net.IPNet, ip net.IP) bool {
+	for _, sn := range subnets {
+		if sn.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func NewARPResult() *ARPResult {
@@ -26,22 +66,12 @@ func NewARPResult() *ARPResult {
 }
 
 func (r *ARPResult) Add(ip net.IP, mac net.HardwareAddr) {
-	netutil.NoteMAC(ip, mac) // for the MAC rules of the scan exclusion list
+	if r.within != nil && !inSubnets(r.within, ip) {
+		return
+	}
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
-
-	ipStr := ip.String()
-	macStr := mac.String()
-
-	for _, existing := range r.Entries[ipStr] {
-		if existing.String() == macStr {
-			return
-		}
-	}
-
-	macCopy := make(net.HardwareAddr, len(mac))
-	copy(macCopy, mac)
-	r.Entries[ipStr] = append(r.Entries[ipStr], macCopy)
+	addAnswer(r.Entries, ip, mac, maxARPAddrs)
 }
 
 func DiscoverSubnets(iface *net.Interface, duration time.Duration) ([]*net.IPNet, error) {
@@ -115,6 +145,7 @@ func ARPScan(ctx context.Context, iface *net.Interface, localIP net.IP, localMAC
 	}
 
 	result := NewARPResult()
+	result.within = subnets
 	done := make(chan struct{})
 
 	var wg sync.WaitGroup
@@ -232,6 +263,7 @@ func ProbeIPs(ctx context.Context, iface *net.Interface, localIP net.IP, localMA
 	}
 
 	result := NewARPResult()
+	result.within = subnets
 	done := make(chan struct{})
 
 	var wg sync.WaitGroup

@@ -153,6 +153,7 @@ func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net
 	}
 
 	result := NewARPResult()
+	result.within = remote
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)

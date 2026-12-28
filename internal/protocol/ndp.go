@@ -19,6 +19,9 @@ import (
 type NDPResult struct {
 	Entries map[string][]net.HardwareAddr
 	Mu      sync.Mutex
+	// within, when not nil, holds the prefixes the sweep covers: an address
+	// that is neither in them nor link-local is not recorded.
+	within []*net.IPNet
 }
 
 func NewNDPResult() *NDPResult {
@@ -28,22 +31,12 @@ func NewNDPResult() *NDPResult {
 }
 
 func (r *NDPResult) Add(ip net.IP, mac net.HardwareAddr) {
-	netutil.NoteMAC(ip, mac) // for the MAC rules of the scan exclusion list
+	if r.within != nil && !ip.IsLinkLocalUnicast() && !inSubnets(r.within, ip) {
+		return
+	}
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
-
-	ipStr := ip.String()
-	macStr := mac.String()
-
-	for _, existing := range r.Entries[ipStr] {
-		if existing.String() == macStr {
-			return
-		}
-	}
-
-	macCopy := make(net.HardwareAddr, len(mac))
-	copy(macCopy, mac)
-	r.Entries[ipStr] = append(r.Entries[ipStr], macCopy)
+	addAnswer(r.Entries, ip, mac, maxNDPAddrs)
 }
 
 // NDPScan discovers IPv6 hosts by sending ICMPv6 Echo Request to ff02::1
@@ -73,6 +66,7 @@ func NDPScanFrom(ctx context.Context, iface *net.Interface, sources []net.IP, lo
 	}
 
 	result := NewNDPResult()
+	result.within = subnets
 	done := make(chan struct{})
 
 	var wg sync.WaitGroup

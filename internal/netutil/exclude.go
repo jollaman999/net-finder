@@ -147,8 +147,14 @@ var (
 	excludeRules atomic.Pointer[ExcludeRules]
 	// excludeMACs holds the MAC the scanner learned for each address, so a
 	// MAC or vendor prefix rule can tell which addresses it covers.
-	excludeMACs sync.Map // string(ip) -> net.HardwareAddr
+	excludeMACs   = map[string]net.HardwareAddr{} // by address in text form
+	excludeMACsMu sync.RWMutex
 )
+
+// maxExcludeMACs bounds excludeMACs, which is kept until the program ends:
+// past it no further address is noted, so forged senders cannot grow it
+// without end. It is more than one sweep can record.
+const maxExcludeMACs = 1 << 18
 
 // SetExcludeRules puts a parsed list in effect.
 func SetExcludeRules(r *ExcludeRules) { excludeRules.Store(r) }
@@ -158,7 +164,14 @@ func NoteMAC(ip net.IP, mac net.HardwareAddr) {
 	if ip == nil || len(mac) != 6 {
 		return
 	}
-	excludeMACs.Store(ip.String(), append(net.HardwareAddr(nil), mac...))
+	key := ip.String()
+	excludeMACsMu.Lock()
+	defer excludeMACsMu.Unlock()
+	old, known := excludeMACs[key]
+	if bytes.Equal(old, mac) || (!known && len(excludeMACs) >= maxExcludeMACs) {
+		return
+	}
+	excludeMACs[key] = bytes.Clone(mac)
 }
 
 // Excluded reports whether no probe may be aimed at ip: it is in an address
@@ -174,10 +187,10 @@ func Excluded(ip net.IP) bool {
 	if len(r.macs) == 0 {
 		return false
 	}
-	if v, ok := excludeMACs.Load(ip.String()); ok {
-		return r.MatchMAC(v.(net.HardwareAddr))
-	}
-	return false
+	excludeMACsMu.RLock()
+	mac, ok := excludeMACs[ip.String()]
+	excludeMACsMu.RUnlock()
+	return ok && r.MatchMAC(mac)
 }
 
 // ExcludedString is Excluded for an address in text form.
