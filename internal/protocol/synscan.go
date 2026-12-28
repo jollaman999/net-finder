@@ -80,6 +80,10 @@ var openRawSendFn = openRawSend
 
 // openRawSend opens a raw TCP socket of family bound to src, so the kernel
 // builds the IP header with src as its source and routes the segment.
+//
+// Without IP_RECVERR the kernel reports an IPv4 segment as sent though the
+// interface's queue was full and it was dropped; with it the send fails with
+// ENOBUFS, as it does for IPv6 anyway.
 func openRawSend(family int, src syscall.Sockaddr) (int, error) {
 	fd, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
 	if err != nil {
@@ -88,6 +92,12 @@ func openRawSend(family int, src syscall.Sockaddr) (int, error) {
 	if err := syscall.Bind(fd, src); err != nil {
 		syscall.Close(fd)
 		return -1, err
+	}
+	if family == syscall.AF_INET {
+		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_RECVERR, 1); err != nil {
+			syscall.Close(fd)
+			return -1, err
+		}
 	}
 	return fd, nil
 }
