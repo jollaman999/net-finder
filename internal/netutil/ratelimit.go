@@ -10,11 +10,20 @@ import (
 
 // Limiter is a simple token-bucket rate limiter. It caps the rate of outbound
 // probes so the scanner never bursts hard enough to trip switch storm-control
-// or Dynamic ARP Inspection (DAI) thresholds.
+// or Dynamic ARP Inspection (DAI) thresholds. The tokens are counted from the
+// time passed when one is asked for, so a limiter nobody uses costs nothing.
 type Limiter struct {
-	tokens chan struct{}
-	stop   chan struct{}
-	rateCh chan int // requests to change the refill rate at runtime
+	burst    int
+	turn     chan struct{} // held by the one caller that waits for the next token
+	stop     chan struct{}
+	stopOnce sync.Once
+	changed  chan struct{} // wakes the caller holding turn after SetRate
+
+	mu     sync.Mutex
+	perSec int
+	tokens int
+	last   time.Time // up to when tokens are credited
+	credit refill
 }
 
 // NewLimiter creates a limiter permitting perSec operations per second with a
@@ -24,50 +33,35 @@ func NewLimiter(perSec int) *Limiter {
 	if perSec <= 0 {
 		return nil
 	}
-	burst := perSec / 5
-	if burst < 1 {
-		burst = 1
-	}
-	l := &Limiter{
-		tokens: make(chan struct{}, burst),
-		stop:   make(chan struct{}),
-		rateCh: make(chan int, 1),
-	}
-	go l.run(perSec)
-	return l
-}
-
-func (l *Limiter) run(perSec int) {
-	t := time.NewTicker(tickInterval(perSec))
-	defer t.Stop()
-	var credit refill
-	last := time.Now()
-	for {
-		select {
-		case <-l.stop:
-			return
-		case n := <-l.rateCh:
-			now := time.Now()
-			l.release(credit.add(now.Sub(last), perSec, cap(l.tokens)))
-			last = now
-			perSec = n
-			t.Reset(tickInterval(perSec))
-		case <-t.C:
-			now := time.Now()
-			l.release(credit.add(now.Sub(last), perSec, cap(l.tokens)))
-			last = now
-		}
+	return &Limiter{
+		burst:   max(perSec/5, 1),
+		turn:    make(chan struct{}, 1),
+		stop:    make(chan struct{}),
+		changed: make(chan struct{}, 1),
+		perSec:  perSec,
+		last:    time.Now(),
 	}
 }
 
-// release offers n tokens to the bucket, dropping those that do not fit.
-func (l *Limiter) release(n int) {
-	for i := 0; i < n; i++ {
-		select {
-		case l.tokens <- struct{}{}:
-		default:
-		}
+// refillLocked credits the tokens of the time passed since the last call. The
+// caller holds mu.
+func (l *Limiter) refillLocked() {
+	now := time.Now()
+	l.tokens = min(l.tokens+l.credit.add(now.Sub(l.last), l.perSec, l.burst), l.burst)
+	l.last = now
+}
+
+// take takes a token and returns 0, or returns how long to wait before one
+// can be there.
+func (l *Limiter) take() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.refillLocked()
+	if l.tokens > 0 {
+		l.tokens--
+		return 0
 	}
+	return waitInterval(l.perSec)
 }
 
 // refill turns elapsed time into whole tokens at a rate, carrying the fraction
@@ -87,8 +81,10 @@ func (r *refill) add(elapsed time.Duration, perSec, limit int) int {
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	if elapsed > time.Second {
-		elapsed = time.Second
+	// More than fills the bucket, and would overflow below for a long one.
+	if elapsed > time.Duration(limit/perSec+1)*time.Second {
+		r.frac = 0
+		return limit
 	}
 	owed := r.frac + int64(elapsed)*int64(perSec)
 	n := owed / int64(time.Second)
@@ -100,48 +96,33 @@ func (r *refill) add(elapsed time.Duration, perSec, limit int) int {
 	return int(n)
 }
 
-// tickInterval picks how often to refill for a target rate: once per token, but
-// no more often than every 1ms, since a finer tick would be throttled by timer
-// resolution. A 1ms tick then releases however many tokens the time it covered
-// is worth.
-func tickInterval(perSec int) time.Duration {
-	if perSec < 1 {
-		perSec = 1
-	}
-	interval := time.Second / time.Duration(perSec)
-	if interval < time.Millisecond {
-		return time.Millisecond
-	}
-	return interval
+// waitInterval is how long to wait for the next token at a rate: the time one
+// takes, but no less than 1ms, since a finer wait would be throttled by timer
+// resolution. A 1ms wait then brings however many tokens that time is worth.
+func waitInterval(perSec int) time.Duration {
+	return max(time.Second/time.Duration(max(perSec, 1)), time.Millisecond)
 }
 
-// SetRate changes the refill rate (operations/sec) of a running limiter in
-// place. A nil limiter is a no-op.
+// SetRate changes the refill rate (operations/sec) of a limiter in place. A
+// nil limiter is a no-op.
 func (l *Limiter) SetRate(perSec int) {
 	if l == nil {
 		return
 	}
-	// Coalesce: keep only the most recent request.
+	l.mu.Lock()
+	l.refillLocked()
+	l.perSec = max(perSec, 1)
+	l.mu.Unlock()
 	select {
-	case <-l.rateCh:
+	case l.changed <- struct{}{}:
 	default:
-	}
-	select {
-	case l.rateCh <- perSec:
-	case <-l.stop:
 	}
 }
 
 // Acquire blocks until the limiter permits one operation. A nil limiter is a
 // no-op (unlimited).
 func (l *Limiter) Acquire() {
-	if l == nil {
-		return
-	}
-	select {
-	case <-l.tokens:
-	case <-l.stop:
-	}
+	_ = l.AcquireContext(context.Background())
 }
 
 // AcquireContext blocks until the limiter permits one operation or ctx is done,
@@ -154,33 +135,42 @@ func (l *Limiter) AcquireContext(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
+	// The callers take turns, so one timer runs however many wait.
 	select {
-	case <-l.tokens:
-		if err := ctx.Err(); err != nil {
-			select {
-			case l.tokens <- struct{}{}:
-			default:
-			}
-			return err
-		}
-		return nil
+	case l.turn <- struct{}{}:
 	case <-l.stop:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	defer func() { <-l.turn }()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wait := l.take()
+		if wait == 0 {
+			return nil
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-l.changed:
+		case <-l.stop:
+			t.Stop()
+			return nil
+		case <-ctx.Done():
+		}
+		t.Stop()
+	}
 }
 
-// Stop halts the limiter's refill goroutine.
+// Stop lets every waiting and later caller through without a token.
 func (l *Limiter) Stop() {
 	if l == nil {
 		return
 	}
-	select {
-	case <-l.stop:
-	default:
-		close(l.stop)
-	}
+	l.stopOnce.Do(func() { close(l.stop) })
 }
 
 // Process-wide limiters shared by every send path. Two classes because their

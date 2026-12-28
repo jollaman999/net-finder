@@ -3,20 +3,30 @@ package netutil
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sort"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// bucket returns a limiter with no refill goroutine holding n tokens of its
+// bucket returns a limiter that gains no token within a test, holding n of its
 // capacity, so a test sees exactly which tokens are taken.
 func bucket(capacity, n int) *Limiter {
-	l := &Limiter{tokens: make(chan struct{}, capacity), stop: make(chan struct{})}
-	for i := 0; i < n; i++ {
-		l.tokens <- struct{}{}
-	}
+	l := NewLimiter(1)
+	l.burst, l.tokens = capacity, n
+	l.last = time.Now().Add(time.Hour)
 	return l
+}
+
+// left returns the tokens l holds now.
+func (l *Limiter) left() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.refillLocked()
+	return l.tokens
 }
 
 func TestAcquireContextTakesAToken(t *testing.T) {
@@ -24,7 +34,7 @@ func TestAcquireContextTakesAToken(t *testing.T) {
 	if err := l.AcquireContext(context.Background()); err != nil {
 		t.Fatalf("AcquireContext = %v, want nil", err)
 	}
-	if got := len(l.tokens); got != 1 {
+	if got := l.left(); got != 1 {
 		t.Fatalf("tokens left = %d, want 1", got)
 	}
 }
@@ -36,7 +46,7 @@ func TestAcquireContextDoneTakesNoToken(t *testing.T) {
 	if err := l.AcquireContext(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("AcquireContext = %v, want context.Canceled", err)
 	}
-	if got := len(l.tokens); got != 1 {
+	if got := l.left(); got != 1 {
 		t.Fatalf("tokens left = %d, want the token kept", got)
 	}
 }
@@ -62,8 +72,10 @@ func TestAcquireContextWaiterLeavesOnCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("AcquireContext still waiting after cancel")
 	}
-	l.tokens <- struct{}{}
-	if got := len(l.tokens); got != 1 {
+	l.mu.Lock()
+	l.tokens++
+	l.mu.Unlock()
+	if got := l.left(); got != 1 {
 		t.Fatalf("tokens left = %d, want the late token kept", got)
 	}
 }
@@ -116,16 +128,16 @@ func TestARPAcquireContextLeavesOnCancel(t *testing.T) {
 	l := arpLimiter
 	limiterMu.RUnlock()
 	deadline := time.Now().Add(3 * time.Second)
-	for len(l.tokens) == 0 && time.Now().Before(deadline) {
+	for l.left() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(l.tokens) != 1 {
+	if l.left() != 1 {
 		t.Fatal("the limiter refilled no token")
 	}
 	if err := ARPAcquireContext(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ARPAcquireContext on a done ctx = %v, want context.Canceled", err)
 	}
-	if got := len(l.tokens); got != 1 {
+	if got := l.left(); got != 1 {
 		t.Fatalf("tokens left = %d, want the token kept for a live caller", got)
 	}
 }
@@ -219,5 +231,76 @@ func TestRefillCapsAtBucketSize(t *testing.T) {
 	}
 	if got := r.add(-time.Millisecond, 1000, 200); got != 0 {
 		t.Fatalf("refill over negative time = %d tokens, want 0", got)
+	}
+}
+
+// A limiter nobody asks runs nothing, and after an idle time holds its burst
+// and no more.
+func TestLimiterIdle(t *testing.T) {
+	before := runtime.NumGoroutine()
+	l := NewLimiter(50000)
+	if n := runtime.NumGoroutine(); n > before {
+		t.Errorf("a new limiter started %d goroutines", n-before)
+	}
+	l.last = l.last.Add(-100 * time.Hour)
+	if got := l.left(); got != 10000 {
+		t.Errorf("%d tokens after a long idle time, want the burst of 10000", got)
+	}
+	// Dialled down after creation, the burst still fills in time.
+	l = NewLimiter(300)
+	l.SetRate(10)
+	l.last = l.last.Add(-7 * time.Second)
+	if got := l.left(); got != 60 {
+		t.Errorf("%d tokens at 10/s after 7 s, want the burst of 60", got)
+	}
+}
+
+// After an idle time one burst goes at once, not a second one behind it.
+func TestLimiterIdleGivesOneBurst(t *testing.T) {
+	l := NewLimiter(10)
+	l.tokens = 2
+	l.last = l.last.Add(-10 * time.Second)
+	n := 0
+	for l.take() == 0 {
+		n++
+	}
+	if n != 2 {
+		t.Errorf("%d went at once after an idle time, want the burst of 2", n)
+	}
+}
+
+// Many callers waiting at once share the rate, a raised rate reaches the ones
+// already waiting, and Stop lets them all go.
+func TestLimiterManyWaiters(t *testing.T) {
+	l := NewLimiter(1)
+	var passed atomic.Int32
+	var wg sync.WaitGroup
+	for range 200 {
+		wg.Go(func() { l.Acquire(); passed.Add(1) })
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := passed.Load(); n != 0 {
+		t.Fatalf("%d passed within 100 ms at 1/s", n)
+	}
+	l.SetRate(1000)
+	time.Sleep(100 * time.Millisecond)
+	if n := passed.Load(); n < 50 || n > 150 {
+		t.Errorf("%d passed 100 ms after the rate was set to 1000/s, want about 100", n)
+	}
+	l.SetRate(1)
+	time.Sleep(50 * time.Millisecond)
+	held := passed.Load()
+	l.Stop()
+	l.Stop()
+	wg.Wait()
+	if held == 200 {
+		t.Error("nobody was left waiting at 1/s")
+	}
+}
+
+func BenchmarkAcquireUncontended(b *testing.B) {
+	l := NewLimiter(1 << 30)
+	for b.Loop() {
+		l.Acquire()
 	}
 }
