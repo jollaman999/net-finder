@@ -64,38 +64,141 @@ var extendedOUIURLs = []struct {
 
 const ouiMaxAge = 7 * 24 * time.Hour
 
-// ouiRetryDelay is how long a stale cache is used as it is after its
-// download failed, before the download is tried again.
-const ouiRetryDelay = 6 * time.Hour
-
-var (
-	ouiNow       = time.Now
-	ouiRetryMu   sync.Mutex
-	ouiRetryNext = map[string]time.Time{}
+// ouiRetryDelay is how long an old list is used on after its download failed,
+// before the download is tried again. ouiNoListRetryDelay is the same for a
+// list there is no copy of: a first start without internet should not stay
+// without vendors for hours.
+const (
+	ouiRetryDelay       = 6 * time.Hour
+	ouiNoListRetryDelay = 10 * time.Minute
 )
 
-// refreshDue reports whether the stale cache at path may be downloaded
-// again, that is no failed download of it is waiting out ouiRetryDelay.
-func refreshDue(path string) bool {
-	ouiRetryMu.Lock()
-	defer ouiRetryMu.Unlock()
-	next, ok := ouiRetryNext[path]
-	return !ok || !ouiNow().Before(next)
+// ouiList is a vendor list and when it was downloaded.
+type ouiList struct {
+	data []byte
+	at   time.Time
 }
 
-// refreshFailed records that the download for the stale cache at path
-// failed, so it is not tried again before ouiRetryDelay has passed.
+// ouiFailedAt holds when the download of a list last failed, and ouiUnsaved
+// the downloaded lists that could not be saved, both by cache path and
+// guarded by ouiListMu.
+var (
+	ouiNow      = time.Now
+	ouiListMu   sync.Mutex
+	ouiFailedAt = map[string]time.Time{}
+	ouiUnsaved  = map[string]ouiList{}
+)
+
+// refreshDue reports whether the list cached at path may be downloaded, that
+// is no failed download of it is being waited out. have is whether there is
+// an old copy to use until then.
+func refreshDue(path string, have bool) bool {
+	delay := ouiNoListRetryDelay
+	if have {
+		delay = ouiRetryDelay
+	}
+	ouiListMu.Lock()
+	defer ouiListMu.Unlock()
+	failed, ok := ouiFailedAt[path]
+	return !ok || ouiNow().Sub(failed) >= delay
+}
+
+// refreshFailed records that the download of the list cached at path failed.
 func refreshFailed(path string) {
-	ouiRetryMu.Lock()
-	ouiRetryNext[path] = ouiNow().Add(ouiRetryDelay)
-	ouiRetryMu.Unlock()
+	ouiListMu.Lock()
+	ouiFailedAt[path] = ouiNow()
+	ouiListMu.Unlock()
 }
 
 // refreshDone forgets a failed download for the cache at path.
 func refreshDone(path string) {
-	ouiRetryMu.Lock()
-	delete(ouiRetryNext, path)
-	ouiRetryMu.Unlock()
+	ouiListMu.Lock()
+	delete(ouiFailedAt, path)
+	ouiListMu.Unlock()
+}
+
+// keepUnsaved keeps list, which could not be saved at path, in memory unless
+// a newer one is there.
+func keepUnsaved(path string, list ouiList) {
+	ouiListMu.Lock()
+	defer ouiListMu.Unlock()
+	if old, ok := ouiUnsaved[path]; !ok || list.at.After(old.at) {
+		ouiUnsaved[path] = list
+	}
+}
+
+// dropUnsaved drops the list kept in memory for path unless it is newer than
+// saved, the time of the one in the file.
+func dropUnsaved(path string, saved time.Time) {
+	ouiListMu.Lock()
+	defer ouiListMu.Unlock()
+	if old, ok := ouiUnsaved[path]; ok && !old.at.After(saved) {
+		delete(ouiUnsaved, path)
+	}
+}
+
+// cachedList returns the newer of the list saved at path and the one kept in
+// memory for it. unsaved is whether it is the latter, have whether there is
+// any.
+func cachedList(path string) (list ouiList, unsaved, have bool) {
+	if info, err := os.Stat(path); err == nil {
+		if data, err := os.ReadFile(path); err == nil {
+			list, have = ouiList{data, info.ModTime()}, true
+		}
+	}
+	ouiListMu.Lock()
+	kept, ok := ouiUnsaved[path]
+	ouiListMu.Unlock()
+	if ok && (!have || kept.at.After(list.at)) {
+		return kept, true, true
+	}
+	if ok {
+		dropUnsaved(path, list.at)
+	}
+	return list, false, have
+}
+
+// loadList returns the vendor list cached at path. One that is missing or
+// older than ouiMaxAge is downloaded; an old copy beats none, so it is used
+// when the download fails or has to wait.
+func loadList(path string, download func() ([]byte, error)) ([]byte, error) {
+	list, unsaved, have := cachedList(path)
+	if have && ouiNow().Sub(list.at) < ouiMaxAge {
+		if unsaved {
+			saveList(path, list)
+		}
+		return list.data, nil
+	}
+	if !refreshDue(path, have) {
+		if have {
+			return list.data, nil
+		}
+		return nil, fmt.Errorf("no vendor list: its download failed less than %v ago", ouiNoListRetryDelay)
+	}
+
+	data, err := download()
+	if err != nil {
+		refreshFailed(path)
+		// Another scan may have got one meanwhile.
+		if list, _, have := cachedList(path); have {
+			return list.data, nil
+		}
+		return nil, err
+	}
+	refreshDone(path)
+	saveList(path, ouiList{data, ouiNow()})
+	return data, nil
+}
+
+// saveList saves list at path, or keeps it in memory when that fails, so the
+// next scan does not download it again.
+func saveList(path string, list ouiList) {
+	if err := writeCache(path, list); err != nil {
+		logx.Warnf("Could not save the vendor list %s: %v", filepath.Base(path), err)
+		keepUnsaved(path, list)
+		return
+	}
+	dropUnsaved(path, list.at)
 }
 
 func ouiCachePath() string {
@@ -167,26 +270,10 @@ func LoadOUI() (*OUIDatabase, error) {
 }
 
 func (db *OUIDatabase) loadIEEE() error {
-	cachePath := ouiCachePath()
-
-	if info, err := os.Stat(cachePath); err == nil {
-		if time.Since(info.ModTime()) < ouiMaxAge || !refreshDue(cachePath) {
-			return db.parseIEEEFile(cachePath)
-		}
-	}
-
-	data, err := downloadOUI()
+	data, err := loadList(ouiCachePath(), downloadOUI)
 	if err != nil {
-		if _, statErr := os.Stat(cachePath); statErr == nil {
-			refreshFailed(cachePath)
-			return db.parseIEEEFile(cachePath)
-		}
 		return err
 	}
-	refreshDone(cachePath)
-
-	writeCache(cachePath, data)
-
 	return db.parseIEEEData(data)
 }
 
@@ -200,40 +287,12 @@ func (db *OUIDatabase) loadExtendedIEEE() {
 	client := &http.Client{Timeout: 60 * time.Second}
 
 	for _, ext := range extendedOUIURLs {
-		cachePath := filepath.Join(cacheDir, ext.cache)
-
-		if info, err := os.Stat(cachePath); err == nil {
-			if time.Since(info.ModTime()) < ouiMaxAge {
-				if data, err := os.ReadFile(cachePath); err == nil {
-					db.parseIEEEData(data)
-					continue
-				}
-			}
-		}
-		// An old copy beats none: like loadIEEE, fall back to the stale
-		// cache when the download below does not work out.
-		useStale := func() {
-			if data, err := os.ReadFile(cachePath); err == nil {
-				refreshFailed(cachePath)
-				db.parseIEEEData(data)
-			}
-		}
-		if !refreshDue(cachePath) {
-			if data, err := os.ReadFile(cachePath); err == nil {
-				db.parseIEEEData(data)
-				continue
-			}
-		}
-
-		data, err := fetchOUI(client, ext.url)
+		data, err := loadList(filepath.Join(cacheDir, ext.cache), func() ([]byte, error) {
+			return fetchOUI(client, ext.url)
+		})
 		if err != nil {
-			useStale()
 			continue
 		}
-
-		refreshDone(cachePath)
-		writeCache(cachePath, data)
-
 		db.parseIEEEData(data)
 	}
 }
@@ -286,33 +345,31 @@ func countAssignments(data []byte) int {
 	return n
 }
 
-// writeCache puts data at path in one step, so a full disk or a crash leaves
-// the old copy whole.
-func writeCache(path string, data []byte) {
-	err := func() error {
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return err
-		}
-		f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		_, err = f.Write(data)
-		if err == nil {
-			err = f.Chmod(0644)
-		}
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			return err
-		}
-		return os.Rename(f.Name(), path)
-	}()
-	if err != nil {
-		logx.Warnf("Could not save the vendor list %s: %v", filepath.Base(path), err)
+// writeCache puts list at path in one step, so a full disk or a crash leaves
+// the old copy whole. The file is dated when the list was downloaded.
+func writeCache(path string, list ouiList) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
 	}
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(list.data)
+	if err == nil {
+		err = f.Chmod(0644)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chtimes(f.Name(), list.at, list.at)
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func downloadOUI() ([]byte, error) {
@@ -328,14 +385,6 @@ func downloadOUI() ([]byte, error) {
 	}
 
 	return nil, fmt.Errorf("all sources failed: %v", lastErr)
-}
-
-func (db *OUIDatabase) parseIEEEFile(path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	return db.parseIEEEData(data)
 }
 
 // blockKey returns the Vendors key of a block of the 3-byte prefix, given

@@ -110,7 +110,7 @@ func TestLoadOUIStaleCacheRetriedAfterDelay(t *testing.T) {
 	}
 }
 
-func TestLoadOUINoCacheTriesEachLoad(t *testing.T) {
+func TestLoadOUINoCacheFailedDownloadNotRetriedEachLoad(t *testing.T) {
 	calls, _ := failingSources(t)
 
 	var got []int32
@@ -120,7 +120,7 @@ func TestLoadOUINoCacheTriesEachLoad(t *testing.T) {
 		}
 		got = append(got, calls.Load())
 	}
-	if got[0] != 5 || got[1] != 10 || got[2] != 15 {
-		t.Fatalf("requests after each LoadOUI = %v, want [5 10 15]", got)
+	if got[0] != 5 || got[1] != 5 || got[2] != 5 {
+		t.Fatalf("requests after each LoadOUI = %v, want [5 5 5]", got)
 	}
 }
