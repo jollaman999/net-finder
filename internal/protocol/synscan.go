@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"net-finder/internal/logx"
 	"net-finder/internal/netutil"
 )
@@ -201,33 +203,95 @@ var sendtoFn = syscall.Sendto
 type synSendTally struct {
 	sent, failed int
 	first        error
-	waited       time.Duration // spent waiting to send again
+	waited       time.Duration // spent waiting while no SYN went out
 }
 
-// A SYN the kernel has no buffer for is sent again after a wait that doubles
-// from synResendWait, synResends times at most. One pass waits
-// maxSynResendWait in all; past that a refused SYN is only counted, so an
-// interface that sends nothing does not hold up the scan.
+// A SYN the kernel has no buffer for is sent again, synResends times at
+// most, each time after a wait for the SYNs before it to go out. One pass
+// waits maxSynResendWait in all while none goes out; past that a refused SYN
+// is only counted, so an interface that sends nothing does not hold up the
+// scan.
 const (
 	synResends       = 5
 	synResendWait    = time.Millisecond
+	synStallWait     = 8 * time.Millisecond
 	maxSynResendWait = 30 * time.Second
 )
 
-// synSleep waits before a SYN is sent again; tests replace it.
-var synSleep = time.Sleep
+// The kernel holds up to net.ipv4.neigh.<dev>.unres_qlen_bytes (212992) for
+// a host that does not answer ARP and counts it against the send buffer, so
+// the SYNs to a few such hosts take all of the default one and those to every
+// other host are refused. The buffer then grows by synBufferStep at a time.
+// It is not made large from the start: what it allows beyond the SYNs held
+// lies in the interface's queue, and on a link slower than the scan a queue
+// that is let grow drops SYNs without a word.
+const (
+	synBufferStep = 212992 // net.core.wmem_default
+	maxSynBuffer  = 256 << 20
+)
+
+// Replaced in tests: the wait before a SYN is sent again, how many bytes a
+// socket has sent that have not left the machine, and the growth of its send
+// buffer.
+var (
+	synSleep    = time.Sleep
+	synQueuedFn = func(fd int) (int, error) { return unix.IoctlGetInt(fd, unix.SIOCOUTQ) }
+	synGrowFn   = growSendBuffer
+)
+
+// growSendBuffer adds synBufferStep to the send buffer of fd. Without
+// CAP_NET_ADMIN it grows no further than net.core.wmem_max.
+func growSendBuffer(fd int) {
+	size, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+	if err != nil || size >= maxSynBuffer {
+		return
+	}
+	// The kernel doubles the size it is given, and reports it doubled.
+	_ = netutil.SetSendBuffer(fd, (size+synBufferStep)/2)
+}
 
 // send sends one SYN and counts it.
 func (t *synSendTally) send(fd int, seg []byte, to syscall.Sockaddr) {
 	err := sendtoFn(fd, seg, 0, to)
-	wait := synResendWait
-	for n := 0; n < synResends && err == syscall.ENOBUFS && t.waited+wait <= maxSynResendWait; n++ {
-		synSleep(wait)
-		t.waited += wait
-		wait *= 2
+	for n := 0; n < synResends && err == syscall.ENOBUFS; n++ {
+		idle := synResendWait << n
+		if t.waited+idle > maxSynResendWait {
+			break
+		}
+		t.waitBuffer(fd, idle)
 		err = sendtoFn(fd, seg, 0, to)
 	}
 	t.note(err)
+}
+
+// waitBuffer waits until a good part of what fd has sent is gone. When that
+// stops going out before, the rest is held for hosts that do not answer, and
+// the send buffer grows. With nothing of its own in the way it waits idle.
+func (t *synSendTally) waitBuffer(fd int, idle time.Duration) {
+	first, err := synQueuedFn(fd)
+	if err != nil || first == 0 {
+		synSleep(idle)
+		t.waited += idle
+		return
+	}
+	last := first
+	for wait := synResendWait; t.waited+wait <= maxSynResendWait; {
+		synSleep(wait)
+		queued, err := synQueuedFn(fd)
+		if err != nil || queued == 0 || first-queued >= synBufferStep/2 {
+			return
+		}
+		if queued < last {
+			last, wait = queued, synResendWait
+			continue
+		}
+		t.waited += wait
+		if wait >= synStallWait {
+			synGrowFn(fd)
+			return
+		}
+		wait *= 2
+	}
 }
 
 func (t *synSendTally) note(err error) {
@@ -256,11 +320,89 @@ func sendSYNv4(fd int, src4 net.IP, hosts []net.IP, ports []int, stopCh <-chan s
 		copy(addrs[i].Addr[:], ip4.To4())
 	}
 	var tally synSendTally
-	sendSYNRounds(hosts, ports, stopCh, func(i, port int) {
+	send := func(i, port int) {
 		seg := buildSYN(src4, hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
 		tally.send(fd, seg, &addrs[i])
-	})
+	}
+	hops := func() []string { return nextHopsFn(hosts, src4, 0) }
+	sendSYNRounds(hosts, ports, stopCh, resolveFirst(syscall.AF_INET, hosts, hops, ports, stopCh, send))
 	tally.warn("IPv4")
+}
+
+// synHeldMin is how many SYNs the kernel holds at least for a next hop it is
+// still resolving (unres_qlen_bytes, 212992, at up to 1KiB of buffer each).
+const synHeldMin = 200
+
+// How long the SYNs to a next hop wait for it to be resolved. The kernel
+// gives up on one after 3 seconds; one that hosts share is waited for that
+// long, since without it none of them is reached. A single host that does
+// not answer is not to hold the others up.
+var (
+	sharedHopWait = 3 * time.Second
+	singleHopWait = 200 * time.Millisecond
+	hopPoll       = 2 * time.Millisecond
+)
+
+// Replaced in tests.
+var (
+	nextHopsFn   = netutil.NextHops
+	unresolvedFn = netutil.UnresolvedNeighbors
+)
+
+// resolveFirst gets the kernel to resolve the next hops that are to take
+// more SYNs than it holds for one it is still resolving: it drops the ones
+// past that without an error, and the first SYNs of a scan go out far faster
+// than a next hop answers. It sends one SYN by each such next hop, waits for
+// them to be resolved, and returns the send that leaves those SYNs out.
+func resolveFirst(family byte, hosts []net.IP, nextHops func() []string, ports []int, stopCh <-chan struct{}, send func(host, port int)) func(host, port int) {
+	if len(hosts)*len(ports) <= synHeldMin {
+		return send
+	}
+	via := nextHops()
+	users := make(map[string]int)
+	for _, hop := range via {
+		users[hop]++
+	}
+	sent := make(map[int]bool)
+	shared := make(map[string]bool) // next hop: do several hosts use it
+	for i, hop := range via {
+		if _, ok := shared[hop]; ok || users[hop]*len(ports) <= synHeldMin || netutil.Excluded(hosts[i]) {
+			continue
+		}
+		select {
+		case <-stopCh:
+			return send
+		default:
+		}
+		netutil.SYNScanAcquire()
+		send(i, ports[0])
+		sent[i] = true
+		shared[hop] = users[hop] > 1
+	}
+	for begin := time.Now(); len(shared) > 0; {
+		waiting := false
+		unresolved := unresolvedFn(family)
+		for hop, many := range shared {
+			took := time.Since(begin)
+			if unresolved[hop] && (took < singleHopWait || many && took < sharedHopWait) {
+				waiting = true
+			}
+		}
+		if !waiting {
+			break
+		}
+		select {
+		case <-stopCh:
+			return send
+		case <-time.After(hopPoll):
+		}
+	}
+	return func(i, port int) {
+		if port == ports[0] && sent[i] {
+			return
+		}
+		send(i, port)
+	}
 }
 
 // sendSYNRounds calls send once per (host, port), each call waiting on the
@@ -484,10 +626,21 @@ func (snd *v6Senders) close() {
 func (snd *v6Senders) send(ports []int, stopCh <-chan struct{}) {
 	var tcp [20]byte
 	var tally synSendTally
-	sendSYNRounds(snd.hosts, ports, stopCh, func(i, port int) {
+	send := func(i, port int) {
 		seg := buildSYN6(snd.srcs[i], snd.hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
 		tally.send(snd.fds[i], seg, &snd.addrs[i])
-	})
+	}
+	hops := func() []string {
+		var via []string
+		// The hosts of one source address follow each other (openSYNv6).
+		for start, end := 0, 0; start < len(snd.hosts); start = end {
+			for end = start; end < len(snd.hosts) && snd.fds[end] == snd.fds[start]; end++ {
+			}
+			via = append(via, nextHopsFn(snd.hosts[start:end], snd.srcs[start], int(snd.addrs[start].ZoneId))...)
+		}
+		return via
+	}
+	sendSYNRounds(snd.hosts, ports, stopCh, resolveFirst(syscall.AF_INET6, snd.hosts, hops, ports, stopCh, send))
 	tally.warn("IPv6")
 }
 

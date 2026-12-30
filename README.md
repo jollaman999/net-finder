@@ -45,7 +45,7 @@ A real-time network scanner and monitoring dashboard with a built-in web UI. Net
 
 No external C libraries are needed. Net Finder uses Linux AF_PACKET raw sockets directly, producing a fully static binary with no runtime dependencies.
 
-The `nft` command is used once at startup, to keep the port scan's own traffic out of connection tracking (see [How It Works](#how-it-works)). It is optional: if `nft` is missing or the process lacks `NET_ADMIN`, Net Finder logs a warning and keeps scanning, with the SYN rate lowered so the scan's conntrack entries stay within a quarter of `nf_conntrack_max` (for example 546 packets/sec at the common 262144).
+The `nft` command is used once at startup, to keep the port scan's own traffic out of connection tracking (see [How It Works](#how-it-works)). It is optional: if `nft` is missing or the process lacks `NET_ADMIN`, Net Finder logs a warning and keeps scanning, with the SYN rate lowered so the scan's conntrack entries stay within a quarter of `nf_conntrack_max` (for example 546 packets/sec at the common 262144). Without `NET_ADMIN` the SYN scan's send buffer also cannot grow past `net.core.wmem_max`: at the usual 212992, a handful of listed hosts that have gone silent are enough to make it miss open ports on the others, and a warning says how many SYNs failed to send.
 
 ## Build
 
