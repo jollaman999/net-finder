@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"io/fs"
 	"net/http"
+	"path"
 	"strconv"
 	"sync"
 	"time"
@@ -44,8 +45,16 @@ func pageHandler() (http.Handler, error) {
 	files := http.FileServer(http.FS(web))
 	return noCacheHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(pageWriteTimeout))
+		// The file server answers any method with the page, which
+		// gzipResponses would then compress anew for each request.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		zipped := gzippedPage()
-		if r.URL.Path != "/" || r.Method != http.MethodGet || r.Header.Get("Range") != "" || zipped == nil || !acceptsGzip(r) {
+		// A Range is left unread here: the whole page is a valid answer to it.
+		if path.Clean("/"+r.URL.Path) != "/" || r.Method != http.MethodGet || zipped == nil || !acceptsGzip(r) {
 			files.ServeHTTP(w, r)
 			return
 		}

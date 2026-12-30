@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -100,5 +101,44 @@ func BenchmarkPageGzip(b *testing.B) {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.Header.Set("Accept-Encoding", "gzip")
 		gzipResponses(h).ServeHTTP(httptest.NewRecorder(), r)
+	}
+}
+
+// No request shape gets the page compressed anew: only the bytes made once
+// go out gzipped, and a method other than GET and HEAD gets no page.
+func TestPageIsNotCompressedPerRequest(t *testing.T) {
+	h, err := pageHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h = gzipResponses(h)
+	for _, c := range []struct {
+		method, path string
+		header       map[string]string
+		status       int
+	}{
+		{"GET", "/", nil, 200},
+		{"GET", "/", map[string]string{"Range": "bytes=0-"}, 200},
+		{"GET", "/", map[string]string{"Range": "bytes=0-", "If-Range": `"x"`}, 200},
+		{"GET", "//", nil, 200},
+		{"HEAD", "/", nil, 200},
+		{"POST", "/", nil, 405},
+		{"PUT", "/", map[string]string{"Range": "bytes=0-"}, 405},
+		{"FOO", "/", nil, 405},
+	} {
+		r := httptest.NewRequest(c.method, c.path, nil)
+		r.URL.Path = c.path
+		r.Header.Set("Accept-Encoding", "gzip")
+		for k, v := range c.header {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != c.status {
+			t.Fatalf("%s %s %v: status %d, want %d", c.method, c.path, c.header, w.Code, c.status)
+		}
+		if w.Header().Get("Content-Encoding") == "gzip" && !bytes.Equal(w.Body.Bytes(), gzippedPage()) {
+			t.Fatalf("%s %s %v: compressed for this request", c.method, c.path, c.header)
+		}
 	}
 }
