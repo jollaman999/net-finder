@@ -77,7 +77,11 @@ func (r *ARPResult) Add(ip net.IP, mac net.HardwareAddr) {
 
 // maxStartSubnets bounds the subnets DiscoverSubnets returns. It is what the
 // ARP watch learns in all later on (maxLearnedSubnets in the scanner).
-const maxStartSubnets = 64
+var maxStartSubnets = 64
+
+// SetMaxStartSubnets sets the most subnets DiscoverSubnets returns. Call it
+// before DiscoverSubnets.
+func SetMaxStartSubnets(n int) { maxStartSubnets = n }
 
 // maxLeftOutNamed bounds the left-out subnets the log line names.
 const maxLeftOutNamed = 3

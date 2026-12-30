@@ -54,7 +54,7 @@ func TestDefaultsWithoutFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := General{Port: 9090, Interface: "", Subnets: "", Mode: "both", AutoScan: true,
-		ARPRate: 10, ProbeRate: 300, PortscanRate: 500, SYNRate: 50000}
+		ARPRate: 10, ProbeRate: 300, PortscanRate: 500, SYNRate: 50000, LearnedSubnets: 64}
 	if got := st.Get().General; got != want {
 		t.Fatalf("defaults %+v, want %+v", got, want)
 	}
@@ -276,6 +276,8 @@ func TestValidateRejects(t *testing.T) {
 		{"probeRate", func(s *Settings) { s.ProbeRate = -1 }},
 		{"portscanRate", func(s *Settings) { s.PortscanRate = 0 }},
 		{"synRate", func(s *Settings) { s.SYNRate = 0 }},
+		{"learnedSubnets", func(s *Settings) { s.LearnedSubnets = 0 }},
+		{"learnedSubnets", func(s *Settings) { s.LearnedSubnets = 1025 }},
 	}
 	for _, c := range cases {
 		s := Defaults()
@@ -299,7 +301,7 @@ func TestValidateRejects(t *testing.T) {
 	if err := Validate(ok, exists); err != nil {
 		t.Fatalf("port 1 refused: %v", err)
 	}
-	if err := Validate(Settings{General: General{Port: 9090, Interface: "nope0", Mode: "both", ARPRate: 1, ProbeRate: 1, PortscanRate: 1, SYNRate: 1}, Log: Defaults().Log, Update: Defaults().Update}, nil); err != nil {
+	if err := Validate(Settings{General: General{Port: 9090, Interface: "nope0", Mode: "both", ARPRate: 1, ProbeRate: 1, PortscanRate: 1, SYNRate: 1, LearnedSubnets: 1}, Log: Defaults().Log, Update: Defaults().Update}, nil); err != nil {
 		t.Fatalf("nil ifaceExists should skip the interface check: %v", err)
 	}
 }
@@ -761,5 +763,75 @@ func TestRateMaximum(t *testing.T) {
 	ok.SYNRate = ptr(MaxSYNRate)
 	if _, _, err := st.Update(ok, nil, nil); err != nil {
 		t.Fatalf("saving synRate at its maximum: %v", err)
+	}
+}
+
+// Settings stored before learnedSubnets existed read as the 64 that was fixed
+// in the code until then, from the database and from a settings.json alike.
+func TestLearnedSubnetsMissingFromOldSettings(t *testing.T) {
+	const old = `{"port": 8443, "synRate": 5000}`
+	for _, from := range []string{"database", "settings.json"} {
+		t.Run(from, func(t *testing.T) {
+			dir := t.TempDir()
+			d := openDB(t, dir)
+			if from == "database" {
+				if err := d.DB.AutoMigrate(&row{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.DB.Create(&row{ID: rowID, Data: old}).Error; err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(filepath.Join(dir, FileName), []byte(old), 0600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := Load(d, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := st.Get(); got.LearnedSubnets != 64 || got.Port != 8443 || got.SYNRate != 5000 {
+				t.Fatalf("loaded %+v, want learnedSubnets 64 beside the stored values", got.General)
+			}
+		})
+	}
+}
+
+func TestLearnedSubnetsSave(t *testing.T) {
+	dir := t.TempDir()
+	d := openDB(t, dir)
+	st, err := Load(d, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := st.Get()
+	save := func(v int) error {
+		var p Patch
+		p.LearnedSubnets = ptr(v)
+		_, _, err := st.Update(p, nil, nil)
+		return err
+	}
+	for _, v := range []int{1, 1024, 200} {
+		if err := save(v); err != nil {
+			t.Fatalf("saving %d: %v", v, err)
+		}
+	}
+	for _, v := range []int{-1, 0, 1025} {
+		var fe *FieldError
+		if err := save(v); !errors.As(err, &fe) || fe.Field != "learnedSubnets" || !strings.Contains(fe.Msg, "1-1024") {
+			t.Errorf("saving %d: %v, want a learnedSubnets error naming 1-1024", v, err)
+		}
+	}
+	again, err := Load(d, dir)
+	if err != nil || again.Get().LearnedSubnets != 200 {
+		t.Fatalf("loaded again: %d, %v; want 200", again.Get().LearnedSubnets, err)
+	}
+	want := []Pending{{Name: "learnedSubnets", Running: 64, Stored: 200}}
+	if got := PendingRestart(started, again.Get(), nil); !reflect.DeepEqual(got, want) {
+		t.Errorf("pending restart %v, want %v", got, want)
+	}
+	flags := Defaults()
+	flags.LearnedSubnets = 7
+	run, locked := Resolve(again.Get(), flags, map[string]bool{"learned-subnets": true})
+	if run.LearnedSubnets != 7 || !reflect.DeepEqual(locked, []string{"learnedSubnets"}) {
+		t.Errorf("with -learned-subnets 7: runs with %d, locked %v", run.LearnedSubnets, locked)
 	}
 }

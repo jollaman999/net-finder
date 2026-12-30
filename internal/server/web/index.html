@@ -1480,6 +1480,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
           <div class="form-group"><label class="form-label" for="set-probeRate" data-i18n="set_probeRate">L3 probe rate</label><input class="form-input" id="set-probeRate" inputmode="numeric"><div class="field-hint" data-i18n="set_probeRate_hint"></div><div class="field-locked" id="lock-probeRate"></div></div>
           <div class="form-group"><label class="form-label" for="set-synRate" data-i18n="set_synRate">SYN scan rate</label><input class="form-input" id="set-synRate" inputmode="numeric"><div class="field-hint" data-i18n="set_synRate_hint"></div><div class="field-locked" id="lock-synRate"></div></div>
           <div class="form-group"><label class="form-label" for="set-portscanRate" data-i18n="set_portscanRate">Connect scan rate</label><input class="form-input" id="set-portscanRate" inputmode="numeric"><div class="field-hint" data-i18n="set_portscanRate_hint"></div><div class="field-locked" id="lock-portscanRate"></div></div>
+          <div class="form-group"><label class="form-label" for="set-learnedSubnets" data-i18n="set_learnedSubnets">Learned subnets</label><input class="form-input" id="set-learnedSubnets" inputmode="numeric"><div class="field-hint" data-i18n="set_learnedSubnets_hint"></div><div class="field-locked" id="lock-learnedSubnets"></div></div>
         </div>
         <div class="form-group">
           <label class="form-label" for="set-scanExclude" data-i18n="set_scanExclude">Scan exclusion list</label>
@@ -2421,6 +2422,8 @@ const i18n = {
     set_synRate_hint: 'Packets per second of the background SYN port scan (-syn-rate).',
     set_portscanRate: 'Connect scan rate',
     set_portscanRate_hint: 'Ceiling of the connect scan in connections per second, used when the interface has no address of the family being scanned (-portscan-rate).',
+    set_learnedSubnets: 'Learned subnets',
+    set_learnedSubnets_hint: 'Most subnets heard on the link to scan: at the start, then again for IPv4 (ARP) and for IPv6 (NDP) (-learned-subnets). One can take about a minute, and the limit keeps forged ARP from making the scan endless. For more, name them all in Subnets (-s).',
     set_scanExclude: 'Scan exclusion list',
     set_scanExclude_hint: 'One a line: an IPv4 or IPv6 address, a subnet such as 192.0.2.0/28 or 2001:db8::/64, a MAC, or a vendor prefix (the first 3 bytes of a MAC). Anything after # is a note. No ARP request, L3 probe, port scan or name and service query is aimed at what it covers; a host it covers stays listed as it was found before, and one never found is listed once it sends something on its own. A MAC rule takes effect once the host has answered once. Applies at once.',
     host_excluded: 'Scan excluded',
@@ -2978,6 +2981,8 @@ const i18n = {
     set_synRate_hint: '백그라운드 SYN 포트 스캔의 초당 패킷 수 (-syn-rate).',
     set_portscanRate: '연결 스캔 속도',
     set_portscanRate_hint: '인터페이스에 스캔할 주소 계열의 주소가 없을 때 쓰는 연결 스캔의 초당 연결 수 상한 (-portscan-rate).',
+    set_learnedSubnets: '배우는 대역 수',
+    set_learnedSubnets_hint: '링크에서 듣고 스캔할 대역의 최대 수. 시작할 때, 그 뒤 IPv4(ARP)와 IPv6(NDP)에 각각 적용합니다 (-learned-subnets). 하나에 1분쯤 걸릴 수 있고, 위조 ARP 로 끝없이 스캔하는 것을 막는 상한입니다. 더 많으면 서브넷(-s)에 모두 적습니다.',
     set_scanExclude: '스캔 제외 목록',
     set_scanExclude_hint: '한 줄에 하나: IPv4·IPv6 주소, 192.0.2.0/28 이나 2001:db8::/64 같은 대역, MAC, 제조사 접두(MAC 앞 3바이트). # 뒤는 메모입니다. 여기에 걸린 곳으로는 ARP 요청, L3 탐색, 포트 스캔, 이름·서비스 조회를 보내지 않고, 전에 찾은 호스트는 찾은 그대로 목록에 남고, 찾은 적이 없는 호스트는 스스로 보낸 패킷으로 알게 되면 목록에 나옵니다. MAC 규칙은 그 호스트가 한 번 응답한 뒤부터 걸립니다. 저장하면 바로 적용됩니다.',
     host_excluded: '스캔 제외',
@@ -3535,6 +3540,8 @@ const i18n = {
     set_synRate_hint: 'バックグラウンド SYN ポートスキャンの 1 秒あたりのパケット数 (-syn-rate)。',
     set_portscanRate: '接続スキャンレート',
     set_portscanRate_hint: 'スキャン対象のアドレスファミリーのアドレスがインターフェースにないときに使う接続スキャンの 1 秒あたりの接続数の上限 (-portscan-rate)。',
+    set_learnedSubnets: '学習するサブネット数',
+    set_learnedSubnets_hint: 'リンク上で検知してスキャンするサブネットの最大数。起動時と、その後の IPv4 (ARP)・IPv6 (NDP) にそれぞれ適用します (-learned-subnets)。1 つに 1 分ほどかかることがあり、偽造 ARP で際限なくスキャンするのを防ぐ上限です。それより多い場合はサブネット (-s) にすべて指定します。',
     set_scanExclude: 'スキャン除外リスト',
     set_scanExclude_hint: '1 行に 1 つ: IPv4・IPv6 アドレス、192.0.2.0/28 や 2001:db8::/64 のようなサブネット、MAC、ベンダープレフィックス (MAC の先頭 3 バイト)。# 以降はメモです。対象には ARP 要求、L3 プローブ、ポートスキャン、名前・サービスの問い合わせを送りません。以前に見つかったホストは見つかったままリストに残り、見つかったことのないホストは自分から送ったパケットで分かればリストに表示されます。MAC ルールはそのホストが一度応答してから有効になります。保存するとすぐに適用されます。',
     host_excluded: 'スキャン除外',
@@ -4092,6 +4099,8 @@ const i18n = {
     set_synRate_hint: '后台 SYN 端口扫描每秒发送的包数 (-syn-rate)。',
     set_portscanRate: '连接扫描速率',
     set_portscanRate_hint: '网络接口没有所扫描地址族的地址时使用的连接扫描每秒连接数上限 (-portscan-rate)。',
+    set_learnedSubnets: '学习的子网数',
+    set_learnedSubnets_hint: '在链路上发现并扫描的子网的最大数量，启动时以及之后的 IPv4 (ARP) 和 IPv6 (NDP) 分别适用 (-learned-subnets)。每个子网可能需要约一分钟，此上限防止伪造的 ARP 导致无休止的扫描。若需更多，请在子网 (-s) 中全部列出。',
     set_scanExclude: '扫描排除列表',
     set_scanExclude_hint: '每行一项: IPv4 或 IPv6 地址、192.0.2.0/28 或 2001:db8::/64 这样的子网、MAC、厂商前缀 (MAC 的前 3 个字节)。# 之后为备注。不会向其中的对象发送 ARP 请求、L3 探测、端口扫描或名称与服务查询；之前发现的主机按发现时的样子保留在列表中，从未发现的主机在它自己发送数据包后显示在列表中。MAC 规则在该主机应答一次之后生效。保存后立即生效。',
     host_excluded: '扫描排除',
@@ -5894,8 +5903,8 @@ function visibleSettingsTabs() {
   return settingsTabs.filter(tab => roleAtLeast(tab.role));
 }
 
-const generalFields = ['port', 'interface', 'subnets', 'mode', 'autoScan', 'arpRate', 'probeRate', 'synRate', 'portscanRate', 'scanExclude'];
-const intFields = ['port', 'arpRate', 'probeRate', 'synRate', 'portscanRate'];
+const generalFields = ['port', 'interface', 'subnets', 'mode', 'autoScan', 'arpRate', 'probeRate', 'synRate', 'portscanRate', 'learnedSubnets', 'scanExclude'];
+const intFields = ['port', 'arpRate', 'probeRate', 'synRate', 'portscanRate', 'learnedSubnets'];
 let settingsState = null;
 let settingsTabOpen = '';
 

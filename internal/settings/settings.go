@@ -40,6 +40,10 @@ type General struct {
 	ProbeRate    int    `json:"probeRate"`
 	PortscanRate int    `json:"portscanRate"`
 	SYNRate      int    `json:"synRate"`
+	// LearnedSubnets is the most subnets taken from the ARP heard at the
+	// start, and then again the most IPv4 and the most IPv6 ones learned
+	// from ARP and NDP while running.
+	LearnedSubnets int `json:"learnedSubnets"`
 	// ScanExclude is the scan exclusion list, one rule a line (see
 	// netutil.ParseExcludeRules).
 	ScanExclude string `json:"scanExclude"`
@@ -86,16 +90,17 @@ type Settings struct {
 
 // GeneralPatch is a partial update of General: a nil field is left alone.
 type GeneralPatch struct {
-	Port         *int    `json:"port,omitempty"`
-	Interface    *string `json:"interface,omitempty"`
-	Subnets      *string `json:"subnets,omitempty"`
-	Mode         *string `json:"mode,omitempty"`
-	AutoScan     *bool   `json:"autoScan,omitempty"`
-	ARPRate      *int    `json:"arpRate,omitempty"`
-	ProbeRate    *int    `json:"probeRate,omitempty"`
-	PortscanRate *int    `json:"portscanRate,omitempty"`
-	SYNRate      *int    `json:"synRate,omitempty"`
-	ScanExclude  *string `json:"scanExclude,omitempty"`
+	Port           *int    `json:"port,omitempty"`
+	Interface      *string `json:"interface,omitempty"`
+	Subnets        *string `json:"subnets,omitempty"`
+	Mode           *string `json:"mode,omitempty"`
+	AutoScan       *bool   `json:"autoScan,omitempty"`
+	ARPRate        *int    `json:"arpRate,omitempty"`
+	ProbeRate      *int    `json:"probeRate,omitempty"`
+	PortscanRate   *int    `json:"portscanRate,omitempty"`
+	SYNRate        *int    `json:"synRate,omitempty"`
+	LearnedSubnets *int    `json:"learnedSubnets,omitempty"`
+	ScanExclude    *string `json:"scanExclude,omitempty"`
 }
 
 // LogFilePatch is a partial update of LogFile.
@@ -138,13 +143,14 @@ type Patch struct {
 // sets one. The command-line flags take their defaults from here too.
 func Defaults() Settings {
 	return Settings{General: General{
-		Port:         9090,
-		Mode:         string(models.IPModeBoth),
-		AutoScan:     true,
-		ARPRate:      10,
-		ProbeRate:    300,
-		PortscanRate: 500,
-		SYNRate:      50000,
+		Port:           9090,
+		Mode:           string(models.IPModeBoth),
+		AutoScan:       true,
+		ARPRate:        10,
+		ProbeRate:      300,
+		PortscanRate:   500,
+		SYNRate:        50000,
+		LearnedSubnets: 64,
 	}, Log: Log{
 		Level: "info",
 		File: LogFile{
@@ -247,6 +253,10 @@ var fields = []field{
 		func(s *Settings) any { return s.SYNRate },
 		func(d, s *Settings) { d.SYNRate = s.SYNRate },
 		func(p *Patch, s *Settings) bool { return patchOne(p.SYNRate, &s.SYNRate) }},
+	{"learnedSubnets", "learned-subnets", AppliedRestart,
+		func(s *Settings) any { return s.LearnedSubnets },
+		func(d, s *Settings) { d.LearnedSubnets = s.LearnedSubnets },
+		func(p *Patch, s *Settings) bool { return patchOne(p.LearnedSubnets, &s.LearnedSubnets) }},
 	{"scanExclude", "", AppliedNow,
 		func(s *Settings) any { return s.ScanExclude },
 		func(d, s *Settings) { d.ScanExclude = s.ScanExclude },
@@ -323,6 +333,10 @@ const (
 	MaxSYNRate      = 100000
 )
 
+// MaxLearnedSubnets is the most subnets learned from ARP and NDP that may be
+// asked for. Each is swept, which can take a minute.
+const MaxLearnedSubnets = 1024
+
 // Range is the smallest and the largest value a numeric setting takes.
 type Range struct {
 	Min int `json:"min"`
@@ -338,6 +352,7 @@ var Ranges = map[string]Range{
 	"probeRate":                 {1, MaxProbeRate},
 	"portscanRate":              {1, MaxPortscanRate},
 	"synRate":                   {1, MaxSYNRate},
+	"learnedSubnets":            {1, MaxLearnedSubnets},
 	"log.file.maxSizeMB":        {minLogSizeMB, MaxLogSizeMB},
 	"log.file.maxBackups":       {0, MaxLogBackups},
 	"log.file.maxAgeDays":       {0, MaxLogAgeDays},
@@ -434,6 +449,9 @@ func Validate(s Settings, ifaceExists func(string) bool) error {
 		if err := CheckRange(name, *rates(&s)[name]); err != nil {
 			return err
 		}
+	}
+	if err := CheckRange("learnedSubnets", s.LearnedSubnets); err != nil {
+		return err
 	}
 	if _, err := logx.ParseLevel(s.Log.Level); err != nil {
 		return &FieldError{Field: "log.level", Msg: fmt.Sprintf("must be debug, info, warn or error (got %q)", s.Log.Level)}

@@ -82,6 +82,41 @@ func TestPassiveLearningIsBounded(t *testing.T) {
 	}
 }
 
+// Over many watch windows, passive ARP and passive NDP each add as many
+// subnets as SetMaxLearnedSubnets says, 64 when it was not called.
+func TestLearnedSubnetsLimit(t *testing.T) {
+	defer func(f func(*net.Interface) int) { ipv4PrefixLen = f }(ipv4PrefixLen)
+	ipv4PrefixLen = func(*net.Interface) int { return 24 }
+	oldRouted, oldProbe := routedSubnets, l3ProbeStream
+	t.Cleanup(func() { routedSubnets, l3ProbeStream = oldRouted, oldProbe })
+	routedSubnets = func(string) []*net.IPNet {
+		return []*net.IPNet{{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}}
+	}
+	l3ProbeStream = func(context.Context, []*net.IPNet, net.IP, time.Duration, func(string)) map[string]bool { return nil }
+
+	_, known, _ := net.ParseCIDR("192.0.2.0/24")
+	for _, limit := range []int{0, 1, 6, 70} { // 0: not set
+		s := passiveScanner(t, known)
+		want := 64
+		if limit > 0 {
+			s.SetMaxLearnedSubnets(limit)
+			want = limit
+		}
+		for i := range 100 {
+			v4 := net.IPv4(10, 77, byte(i), 9).String()
+			v6 := net.IP{0x20, 0x01, 0x0d, 0xb8, 0, byte(i), 15: 9}.String()
+			s.ingestObserved(0, nil, map[string]string{v4: senderMAC(i)}, map[string][]string{})
+			s.ingestObservedV6(0, nil, map[string]string{v6: senderMAC(i)}, map[string][]string{})
+		}
+		if !waitUntil(5*time.Second, func() bool { return !s.bgScanning() }) {
+			t.Fatal("the sweep of the learned subnets did not end")
+		}
+		if v4, v6 := len(s.snapshotSubnets())-1, len(s.snapshotSubnetsV6()); v4 != want || v6 != want {
+			t.Errorf("limit %d: learned %d IPv4 and %d IPv6 subnets, want %d of each", limit, v4, v6, want)
+		}
+	}
+}
+
 // Inside a known subnet, a watch window lists at most maxNewHostsWindow new
 // hosts; the rest are taken in later windows.
 func TestPassiveHostsPerWindowBounded(t *testing.T) {

@@ -32,6 +32,9 @@ type Scanner struct {
 	localMAC  net.HardwareAddr
 	subnets   []*net.IPNet
 	subnetsMu sync.RWMutex // guards subnets (dynamically extended at runtime)
+	// maxLearnedSubnets is per IP version, for as long as the process runs.
+	// Set before Start and only read after it.
+	maxLearnedSubnets int
 	// learnedV4/learnedV6: subnets learned from passive ARP/NDP, guarded by
 	// subnetsMu/subnetsV6Mu, bounded by maxLearnedSubnets.
 	learnedV4, learnedV6 int
@@ -213,6 +216,8 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 		subnetsV6:     subnetsV6,
 		ipMode:        ipMode,
 		alertMgr:      alertMgr,
+
+		maxLearnedSubnets: 64,
 		state: models.ScanState{
 			Status: "idle",
 			IPMode: ipMode,
@@ -240,6 +245,10 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 	}
 	return s
 }
+
+// SetMaxLearnedSubnets sets the most subnets passive ARP adds, and the most
+// passive NDP adds, while the process runs. Call it before Start.
+func (s *Scanner) SetMaxLearnedSubnets(n int) { s.maxLearnedSubnets = n }
 
 // Start begins a new scan. A scan phase already in progress is left alone; a
 // finished scan's background work is stopped and replaced by the new scan.
@@ -2310,9 +2319,9 @@ func (s *Scanner) snapshotSubnetsV6() []*net.IPNet {
 // Bounds on what passive ARP/NDP watching adds. Any device on the link can
 // send ARP or NDP from whatever address it likes: without bounds one burst of
 // forged senders made the scanner learn and sweep thousands of subnets, list
-// thousands of hosts and mail an alert per subnet.
+// thousands of hosts and mail an alert per subnet. How many subnets are
+// learned in all is Scanner.maxLearnedSubnets.
 const (
-	maxLearnedSubnets   = 64  // per IP version, for as long as the process runs
 	maxNewSubnetsWindow = 4   // per watch window (5 s)
 	maxNewHostsWindow   = 256 // per watch window (5 s)
 )
@@ -2340,7 +2349,7 @@ func (s *Scanner) mayLearnSubnet(version, pending int) bool {
 		learned = s.learnedV6
 		s.subnetsV6Mu.RUnlock()
 	}
-	return learned+pending < maxLearnedSubnets
+	return learned+pending < s.maxLearnedSubnets
 }
 
 // ingestObserved processes passively-observed ARP traffic (IP->MAC) to:

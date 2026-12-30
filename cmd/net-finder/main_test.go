@@ -22,6 +22,9 @@ func TestCheckFlagRanges(t *testing.T) {
 		{[]flagRange{{"p", "port", 65535}}, ""},
 		{[]flagRange{{"p", "port", 19090}, {"syn-rate", "synRate", 0}}, "-syn-rate must be 1-"},
 		{[]flagRange{{"p", "port", 0}, {"syn-rate", "synRate", 0}}, "-p must be 1-65535 (got 0)"},
+		{[]flagRange{{"learned-subnets", "learnedSubnets", 0}}, "-learned-subnets must be 1-1024 (got 0)"},
+		{[]flagRange{{"learned-subnets", "learnedSubnets", 1025}}, "-learned-subnets must be 1-1024 (got 1025)"},
+		{[]flagRange{{"learned-subnets", "learnedSubnets", 1024}}, ""},
 	} {
 		err := checkFlagRanges(tc.flags)
 		got := ""

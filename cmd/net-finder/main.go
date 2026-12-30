@@ -47,6 +47,7 @@ func main() {
 	probeRate := flag.Int("probe-rate", d.ProbeRate, "max routed L3 liveness probes per sec")
 	portScanRate := flag.Int("portscan-rate", d.PortscanRate, "ceiling for the adaptive connect-scan rate in conns/sec (fallback service scan)")
 	synRate := flag.Int("syn-rate", d.SYNRate, "SYN-scan send rate in packets/sec (full 1-65535 sweep)")
+	learnedSubnets := flag.Int("learned-subnets", d.LearnedSubnets, "max subnets taken from the ARP heard at the start, and again max learned from ARP (IPv4) and from NDP (IPv6) while running")
 	httpsOn := flag.Bool("https", d.HTTPS.Enabled, "serve the web UI over HTTPS (-https=false serves plain HTTP, e.g. when the certificate cannot be used)")
 	resetPassword := flag.Bool("reset-password", false, "write a new initial password file to set up a web UI administrator (other users are kept) and exit")
 	installFlag := flag.Bool("install", false, "put this executable in place as the net-finder systemd service and start it,\n"+
@@ -81,6 +82,7 @@ func main() {
 		{"probe-rate", "probeRate", *probeRate},
 		{"portscan-rate", "portscanRate", *portScanRate},
 		{"syn-rate", "synRate", *synRate},
+		{"learned-subnets", "learnedSubnets", *learnedSubnets},
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -128,15 +130,16 @@ func main() {
 	given := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	fromFlags := settings.Settings{General: settings.General{
-		Port:         *port,
-		Interface:    *ifaceName,
-		Subnets:      *subnetStr,
-		Mode:         string(models.ParseIPMode(*ipModeStr)),
-		AutoScan:     *autoScan,
-		ARPRate:      *arpRate,
-		ProbeRate:    *probeRate,
-		PortscanRate: *portScanRate,
-		SYNRate:      *synRate,
+		Port:           *port,
+		Interface:      *ifaceName,
+		Subnets:        *subnetStr,
+		Mode:           string(models.ParseIPMode(*ipModeStr)),
+		AutoScan:       *autoScan,
+		ARPRate:        *arpRate,
+		ProbeRate:      *probeRate,
+		PortscanRate:   *portScanRate,
+		SYNRate:        *synRate,
+		LearnedSubnets: *learnedSubnets,
 	}, HTTPS: settings.HTTPS{Enabled: *httpsOn}}
 	run, locked := settings.Resolve(store.Get(), fromFlags, given)
 	if lv, err := logx.ParseLevel(run.Log.Level); err == nil {
@@ -239,6 +242,7 @@ func main() {
 	}
 	netutil.EnablePortScanAdaptive(50, run.PortscanRate, portScanStart)
 	netutil.SetSYNScanRate(run.SYNRate)
+	protocol.SetMaxStartSubnets(run.LearnedSubnets)
 
 	// The exemption below is keyed on the scan's source port alone, so pick one
 	// nothing else on the host can be using and hold it for the run.
@@ -407,6 +411,7 @@ func main() {
 	})
 	// Conflicts off our link are checked by the SSH targets that see them.
 	sc.SetSSHSameHost(collector)
+	sc.SetMaxLearnedSubnets(run.LearnedSubnets)
 	go collector.Run(context.Background())
 
 	if run.AutoScan {

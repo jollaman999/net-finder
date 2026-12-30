@@ -329,3 +329,55 @@ func TestImportSSHTargetFailures(t *testing.T) {
 		t.Errorf("alert rules after a failed import: %+v, want none as before", got)
 	}
 }
+
+// learnedSubnets goes out and comes back with the other settings. A file
+// written before it existed leaves it as it is, 64 where it was never set,
+// and one with a value out of range is refused.
+func TestImportLearnedSubnets(t *testing.T) {
+	a, st, _ := newTransferServer(t, nil)
+	set := func(v int) {
+		t.Helper()
+		if _, _, err := st.Update(settings.Patch{GeneralPatch: settings.GeneralPatch{LearnedSubnets: &v}}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	importSettings := func(stored map[string]any) (int, map[string]any) {
+		t.Helper()
+		content, _ := json.Marshal(settingsContent{Settings: mustJSON(stored), Alerts: []models.AlertConfig{}})
+		plain, _ := json.Marshal(transferFile{Kind: transferKindSettings, FormatVersion: transferFormatVersion, Content: content})
+		sealed, err := crypto.EncryptWithPassword(string(plain), "file pass") // hook:allow (a fake test password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.do("POST", "/api/import/settings", `{"password":"file pass","file":"`+sealed+`","accountPassword":"correct horse"}`, true) // hook:allow (a fake test password)
+	}
+
+	if code, out := importSettings(map[string]any{"arpRate": 33}); code != 200 {
+		t.Fatalf("import of an old file: %d %v", code, out)
+	}
+	if got := st.Get(); got.LearnedSubnets != 64 || got.ARPRate != 33 {
+		t.Fatalf("after an old file: learnedSubnets %d, arpRate %d; want 64 and 33", got.LearnedSubnets, got.ARPRate)
+	}
+	set(200)
+	if code, out := importSettings(map[string]any{"arpRate": 34}); code != 200 {
+		t.Fatalf("import of an old file: %d %v", code, out)
+	}
+	if got := st.Get(); got.LearnedSubnets != 200 || got.ARPRate != 34 {
+		t.Fatalf("after an old file: learnedSubnets %d, arpRate %d; want 200 kept and 34", got.LearnedSubnets, got.ARPRate)
+	}
+	for _, v := range []int{0, 1025} {
+		if code, out := importSettings(map[string]any{"learnedSubnets": v}); code != 400 || st.Get().LearnedSubnets != 200 {
+			t.Errorf("import of learnedSubnets %d: %d %v, stored %d; want 400 and 200 kept", v, code, out, st.Get().LearnedSubnets)
+		}
+	}
+
+	_, out := a.do("POST", "/api/export/settings", `{"password":"file pass","accountPassword":"correct horse"}`, true) // hook:allow (a fake test password)
+	file, _ := out["file"].(string)
+	set(5)
+	if code, out := a.do("POST", "/api/import/settings", `{"password":"file pass","file":"`+file+`","accountPassword":"correct horse"}`, true); code != 200 { // hook:allow (a fake test password)
+		t.Fatalf("import: %d %v", code, out)
+	}
+	if got := st.Get().LearnedSubnets; got != 200 {
+		t.Errorf("learnedSubnets after import = %d, want the exported 200", got)
+	}
+}
