@@ -131,6 +131,7 @@ func TestSilentLearnedHostsDoNotDelayTheScan(t *testing.T) {
 	var once sync.Once
 	monitorNDPFn = func(_ string, _ map[string][]string, _ string, _ time.Duration, stop <-chan struct{}) ([]models.NDPSpoofAlert, map[string]string, error) {
 		called.Lock()
+		//lint:ignore SA2001 the lock only orders this call before the fake is taken away
 		called.Unlock()
 		once.Do(func() { close(watching) })
 		<-stop

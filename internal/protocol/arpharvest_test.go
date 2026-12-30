@@ -281,8 +281,10 @@ func TestHarvestEachStopsWithItsContext(t *testing.T) {
 func TestSourceAddressBelongsToOneSubnet(t *testing.T) {
 	s := NewSubnetIdentityStore()
 	a, b := net.IPv4(198, 51, 100, 253), net.IPv4(198, 51, 100, 252)
-	if !s.claimSrcIP("198.51.100.0/24", a) || !s.claimSrcIP("198.51.100.0/24", a) {
-		t.Error("a free address was not given to the subnet that asked")
+	for _, when := range []string{"free", "its own already"} {
+		if !s.claimSrcIP("198.51.100.0/24", a) {
+			t.Errorf("an address that is %s was not given to the subnet that asked", when)
+		}
 	}
 	if s.claimSrcIP("198.51.100.128/25", a) {
 		t.Error("an address was given to two subnets")
