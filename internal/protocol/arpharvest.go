@@ -434,18 +434,13 @@ func ReprobeRemoteIPs(ctx context.Context, iface *net.Interface, subnets []*net.
 			// nil when all are taken: the next call picks another.
 			store.SetSrcIP(g.key, src[g])
 		}
-		for range 2 {
+		for round := range 2 {
 			sent := false
 			for _, g := range groups {
 				if src[g] == nil {
 					continue
 				}
-				var to []net.IP
-				for _, ip := range g.ips {
-					if !ip.Equal(src[g]) && !answered(ip, g.mac) {
-						to = append(to, ip)
-					}
-				}
+				to := reprobeTargets(round, g.ips, src[g], func(ip net.IP) bool { return answered(ip, g.mac) })
 				sent = sent || len(to) > 0
 				if !sendEach(ctx, to, func(ip net.IP) { sendARPRequest(sock, iface, src[g], g.mac, ip) }) {
 					return
@@ -483,6 +478,20 @@ func freeSource(cands, listed []net.IP, answered func(net.IP) bool) net.IP {
 		}
 	}
 	return nil
+}
+
+// reprobeTargets returns those of ips that round asks from src. The first asks
+// them all: one heard before it was asked may have spoken for itself, and
+// another device at its address answers only when asked. The next asks those
+// that have not answered.
+func reprobeTargets(round int, ips []net.IP, src net.IP, answered func(net.IP) bool) []net.IP {
+	var to []net.IP
+	for _, ip := range ips {
+		if !ip.Equal(src) && (round == 0 || !answered(ip)) {
+			to = append(to, ip)
+		}
+	}
+	return to
 }
 
 // harvestRetryTargets returns the targets of one subnet, other than srcIP,

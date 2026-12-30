@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -337,5 +338,19 @@ func TestForgottenIdentityIsStillOurs(t *testing.T) {
 	s.Forget(sn)
 	if s.IsSyntheticMAC(mac.String()) || len(s.retired) != 1 {
 		t.Errorf("an old MAC is kept: %v", s.retired)
+	}
+}
+
+// Two devices share an address, and one of them is heard before the re-check
+// asks: the address is asked all the same, or the other is missed and the
+// conflict looks resolved.
+func TestReprobeAsksEveryAddressOnce(t *testing.T) {
+	ips := ipList("198.51.100.5", "198.51.100.6", "198.51.100.254")
+	src := net.ParseIP("198.51.100.254")
+	heard := func(ip net.IP) bool { return ip.String() == "198.51.100.5" }
+	for round, want := range [][]string{{"198.51.100.5", "198.51.100.6"}, {"198.51.100.6"}} {
+		if got := ipStrings(reprobeTargets(round, ips, src, heard)); !slices.Equal(got, want) {
+			t.Errorf("round %d asks %v, want %v", round, got, want)
+		}
 	}
 }
