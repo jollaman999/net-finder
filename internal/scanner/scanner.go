@@ -1928,11 +1928,13 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		return n
 	}
 	var missed4, missed6 int
+	var neighWait neighWaiter
 
 	// synSteps service-scans the hosts of one IP version in two SYN scan
-	// steps. The common ports of every host go first, in one scan, and the
-	// hosts are probed on what it found, so the first notes show up after a
-	// short scan rather than after every port of a batch. The other ports
+	// steps. The common ports of every host go first, and the hosts are
+	// probed on what it found, so the first notes show up after a short scan
+	// rather than after every port of a batch. They go in one scan, or in as
+	// many as the kernel's neighbour table has room for. The other ports
 	// then go batch by batch, and a host is probed only on the ports that
 	// step newly found. Every port of every host is sent once. Only the
 	// hosts the first step reached go on to the second. The open ports of
@@ -1952,27 +1954,44 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 			s.noteOpenPorts(kept, open)
 			s.hostnameMu.RUnlock()
 		}
-		synBegin := time.Now()
-		topOpen, err := syn(parseIPs(ips), hostname.TopPorts())
-		synTook := time.Since(synBegin)
-		reached, missed := synScanMissed(ips, err)
-		if len(missed) > 0 {
-			synFailed(missed, err, false)
-			pass.batches -= noteBatches(len(ips)) - noteBatches(len(reached))
-		}
-		record(reached, topOpen)
-		probes := make(map[string]func([]int, <-chan struct{}) (string, string), len(reached))
-		for _, ip := range reached {
-			probes[ip] = newHostProbe(ip)
-		}
+		var reached []string
+		topOpen := make(map[string][]int)
+		probes := make(map[string]func([]int, <-chan struct{}) (string, string), len(ips))
 		probe := func(ip string, ports []int) (string, string) { return probes[ip](ports, bg) }
-		probeBegin := time.Now()
-		probeHosts(reached, topOpen, bgStopped, probe, setNote, incCommon)
-		pass.commonDone(version, reached, topOpen, synTook, time.Since(probeBegin))
+		var synTook, probeTook time.Duration
+		for start := 0; start < len(ips) && !bgStopped(); {
+			n := neighWait.room(ips[start:], bg)
+			if n == 0 {
+				break
+			}
+			step := ips[start : start+n]
+			start += len(step)
+			synBegin := time.Now()
+			open, err := syn(parseIPs(step), hostname.TopPorts())
+			synTook += time.Since(synBegin)
+			covered, missed := synScanMissed(step, err)
+			if len(missed) > 0 {
+				synFailed(missed, err, false)
+			}
+			record(covered, open)
+			for _, ip := range covered {
+				probes[ip] = newHostProbe(ip)
+			}
+			maps.Copy(topOpen, open)
+			reached = append(reached, covered...)
+			probeBegin := time.Now()
+			probeHosts(covered, open, bgStopped, probe, setNote, incCommon)
+			probeTook += time.Since(probeBegin)
+		}
+		pass.batches -= noteBatches(len(ips)) - noteBatches(len(reached))
+		pass.commonDone(version, reached, topOpen, synTook, probeTook)
 
 		rest := hostname.RemainingPorts()
 		for start := 0; start < len(reached) && !bgStopped(); start += noteBatchSize {
 			batch := reached[start:min(start+noteBatchSize, len(reached))]
+			if neighWait.room(batch, bg) == 0 {
+				break
+			}
 			synBegin := time.Now()
 			openMap, err := syn(parseIPs(batch), rest)
 			synTook := time.Since(synBegin)
@@ -2045,6 +2064,59 @@ const noteBatchSize = 128
 // each for at info. A pass with more logs its batches at debug, and only
 // its total at info. Replaced in tests.
 var noteBatchInfoMax = 8
+
+// neighborRoomFn is replaced in tests.
+var neighborRoomFn = netutil.NeighborRoom
+
+// The kernel keeps an entry of its neighbour table for up to 45 seconds
+// after the host last answered (1.5 times base_reachable_time) and 5 more,
+// and a connection to the host that is still closing renews it once. A wait
+// for room that takes longer waits for something else than the hosts scanned
+// before.
+var (
+	neighWaitMax  = 2 * time.Minute
+	neighWaitPoll = time.Second
+)
+
+// neighWaiter holds the hosts of one service scan pass back until the
+// kernel's neighbour table has room for them: a SYN to a host the full table
+// cannot take in is dropped.
+type neighWaiter struct {
+	gaveUp bool
+}
+
+// room returns how many of ips, from the front, to scan now: those there is
+// room for, once that is a batch (noteBatchSize) or all of them. When no such
+// room comes within neighWaitMax it is a batch anyway, and the pass does not
+// wait again until there has been room. It returns 0 when bg closes.
+func (w *neighWaiter) room(ips []string, bg <-chan struct{}) int {
+	enough := min(noteBatchSize, len(ips))
+	addrs := parseIPs(ips)
+	begin := time.Now()
+	for {
+		n := neighborRoomFn(addrs)
+		if n >= enough || n >= len(addrs) {
+			w.gaveUp = false
+			if n >= len(addrs) {
+				return len(ips)
+			}
+			return n
+		}
+		if w.gaveUp {
+			return enough
+		}
+		if time.Since(begin) >= neighWaitMax {
+			w.gaveUp = true
+			logx.Warnf("service scan: the kernel's neighbour table is still full after %v, scanning on; hosts may be missed (net.ipv4/ipv6.neigh.default.gc_thresh3)", neighWaitMax)
+			return enough
+		}
+		select {
+		case <-bg:
+			return 0
+		case <-time.After(neighWaitPoll):
+		}
+	}
+}
 
 func noteBatches(hosts int) int {
 	return (hosts + noteBatchSize - 1) / noteBatchSize

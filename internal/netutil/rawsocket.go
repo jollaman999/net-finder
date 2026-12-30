@@ -1,8 +1,12 @@
 package netutil
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -12,6 +16,28 @@ import (
 )
 
 const ethPAll = 0x0003 // ETH_P_ALL
+
+// recvBufferSize is the receive buffer asked for on every RawSocket.
+const recvBufferSize = 4 * 1024 * 1024
+
+// SetRecvBuffer sets the receive buffer of fd to size bytes. The plain
+// option is silently cut to net.core.rmem_max; the forced one is not but
+// needs CAP_NET_ADMIN, so the plain one is what a process without it gets.
+func SetRecvBuffer(fd, size int) error {
+	return setSocketBuffer(fd, syscall.SO_RCVBUFFORCE, syscall.SO_RCVBUF, size)
+}
+
+// SetSendBuffer is SetRecvBuffer for the send buffer (net.core.wmem_max).
+func SetSendBuffer(fd, size int) error {
+	return setSocketBuffer(fd, syscall.SO_SNDBUFFORCE, syscall.SO_SNDBUF, size)
+}
+
+func setSocketBuffer(fd, forced, plain, size int) error {
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, forced, size); err == nil {
+		return nil
+	}
+	return syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, plain, size)
+}
 
 // htons converts a uint16 from host to network byte order.
 func htons(v uint16) uint16 {
@@ -58,7 +84,7 @@ func NewRawSocket(ifaceName string) (*RawSocket, error) {
 	}
 
 	// Increase receive buffer to 4MB to prevent packet drops during large scans
-	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)
+	_ = SetRecvBuffer(fd, recvBufferSize)
 
 	// Set receive timeout (500ms, matching pcap behaviour)
 	tv := syscall.Timeval{Sec: 0, Usec: 500000}
@@ -136,4 +162,225 @@ func (r *RawSocket) WritePacket(data []byte) error {
 // Close closes the underlying file descriptor.
 func (r *RawSocket) Close() {
 	syscall.Close(r.fd)
+}
+
+// neighborLimit is how many entries the kernel's neighbour table of family
+// takes, or the kernel's default when that cannot be read.
+func neighborLimit(family byte) int {
+	const def = 1024
+	version := "ipv4"
+	if family == unix.AF_INET6 {
+		version = "ipv6"
+	}
+	b, err := os.ReadFile("/proc/sys/net/" + version + "/neigh/default/gc_thresh3")
+	if err != nil {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+// neighborTTL is how long the kernel keeps an entry it has just updated even
+// when the table is full (neigh_forced_gc), in the units of nda_cacheinfo
+// (USER_HZ, 1/100s).
+const neighborTTL = 5 * 100
+
+// NeighborRoom returns how many hosts of ips, from the front, the kernel's
+// neighbour table can take in now. A full table (net.ipv4.neigh.default.
+// gc_thresh3, 1024 unless set) takes no new host, and packets to one are
+// dropped. A host that has an entry takes no room. Beside the entries that
+// are there, an eighth of the table is left to the rest of the machine when
+// all of ips fit in what remains, and a quarter when they do not and have to
+// wait for each other anyway. When the table cannot be read there is room
+// for all.
+func NeighborRoom(ips []net.IP) int {
+	if len(ips) == 0 {
+		return 0
+	}
+	family := byte(unix.AF_INET)
+	if ips[0].To4() == nil {
+		family = unix.AF_INET6
+	}
+	msgs, err := neighborDump(family)
+	if err != nil {
+		return len(ips)
+	}
+	return neighborRoom(ips, heldNeighbors(msgs), neighborLimit(family))
+}
+
+func neighborRoom(ips []net.IP, held map[string]bool, limit int) int {
+	need := 0
+	for _, ip := range ips {
+		if !held[ip.String()] {
+			need++
+		}
+	}
+	if need <= limit-limit/8-len(held) {
+		return len(ips)
+	}
+	room := limit - limit/4 - len(held)
+	for i, ip := range ips {
+		if held[ip.String()] {
+			continue
+		}
+		if room <= 0 {
+			return i
+		}
+		room--
+	}
+	return len(ips)
+}
+
+// heldNeighbors returns the addresses of the entries in a neighbour dump
+// that count against gc_thresh3 and that the kernel would not drop to make
+// room for a new one.
+func heldNeighbors(msgs []syscall.NetlinkMessage) map[string]bool {
+	held := make(map[string]bool)
+	for _, m := range msgs {
+		// struct ndmsg: family, pad (3), ifindex (4), state (2), flags, type.
+		if m.Header.Type != unix.RTM_NEWNEIGH || len(m.Data) < unix.SizeofNdMsg {
+			continue
+		}
+		state := binary.NativeEndian.Uint16(m.Data[8:])
+		if state&unix.NUD_PERMANENT != 0 || m.Data[10]&unix.NTF_EXT_LEARNED != 0 {
+			continue
+		}
+		var ip string
+		var updated, refs uint32
+		for _, a := range parseAttrs(m.Data[unix.SizeofNdMsg:]) {
+			switch {
+			case a.typ == unix.NDA_DST:
+				ip = gatewayIP(a.val)
+			case a.typ == unix.NDA_CACHEINFO && len(a.val) >= 16:
+				// struct nda_cacheinfo: confirmed, used, updated, refcnt.
+				updated = binary.NativeEndian.Uint32(a.val[8:])
+				refs = binary.NativeEndian.Uint32(a.val[12:])
+			}
+		}
+		dead := state&(unix.NUD_FAILED|unix.NUD_NOARP) != 0
+		if ip != "" && (refs > 0 || !dead && updated <= neighborTTL) {
+			held[ip] = true
+		}
+	}
+	return held
+}
+
+func neighborDump(family byte) ([]syscall.NetlinkMessage, error) {
+	b, err := syscall.NetlinkRIB(unix.RTM_GETNEIGH, int(family))
+	if err != nil {
+		return nil, err
+	}
+	return syscall.ParseNetlinkMessage(b)
+}
+
+// UnresolvedNeighbors returns the addresses of family the kernel is asking
+// for by ARP or neighbour discovery now, without an answer so far. It holds
+// a few hundred small packets for such a host and drops the oldest past that
+// without an error to the sender.
+func UnresolvedNeighbors(family byte) map[string]bool {
+	msgs, err := neighborDump(family)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, m := range msgs {
+		if m.Header.Type != unix.RTM_NEWNEIGH || len(m.Data) < unix.SizeofNdMsg ||
+			binary.NativeEndian.Uint16(m.Data[8:])&unix.NUD_INCOMPLETE == 0 {
+			continue
+		}
+		for _, a := range parseAttrs(m.Data[unix.SizeofNdMsg:]) {
+			if a.typ == unix.NDA_DST {
+				out[gatewayIP(a.val)] = true
+			}
+		}
+	}
+	return out
+}
+
+// NextHops returns, for each of ips, the address the kernel resolves to send
+// to it from src: the gateway of its route, or its own on the link. ifindex
+// is the interface of the link-local ones. It is the address itself where
+// the route cannot be told. All of ips are of one family.
+func NextHops(ips []net.IP, src net.IP, ifindex int) []string {
+	out := make([]string, len(ips))
+	for i, ip := range ips {
+		out[i] = ip.String()
+	}
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+	if err != nil {
+		return out
+	}
+	defer unix.Close(fd)
+	tv := unix.Timeval{Sec: 1}
+	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
+	buf := make([]byte, 1<<13)
+	for i, ip := range ips {
+		if err := unix.Sendto(fd, routeRequest(uint32(i+1), ip, src, ifindex), 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+			return out
+		}
+		n, _, err := unix.Recvfrom(fd, buf, 0)
+		if err != nil {
+			return out
+		}
+		msgs, err := syscall.ParseNetlinkMessage(buf[:n])
+		if err != nil {
+			return out
+		}
+		for _, m := range msgs {
+			if gw := routeGateway(m); gw != "" && m.Header.Seq == uint32(i+1) {
+				out[i] = gw
+			}
+		}
+	}
+	return out
+}
+
+// routeRequest is the RTM_GETROUTE message that asks for the route to ip.
+func routeRequest(seq uint32, ip, src net.IP, ifindex int) []byte {
+	family, dst, from := byte(unix.AF_INET), ip.To4(), src.To4()
+	if dst == nil {
+		family, dst, from = unix.AF_INET6, ip.To16(), src.To16()
+	}
+	b := make([]byte, unix.NLMSG_HDRLEN+unix.SizeofRtMsg)
+	attr := func(typ uint16, val []byte) {
+		b = binary.NativeEndian.AppendUint16(b, uint16(unix.SizeofRtAttr+len(val)))
+		b = binary.NativeEndian.AppendUint16(b, typ)
+		b = append(b, val...)
+	}
+	rt := b[unix.NLMSG_HDRLEN:]
+	rt[0], rt[1] = family, byte(8*len(dst))
+	if from != nil {
+		rt[2] = byte(8 * len(from))
+	}
+	attr(unix.RTA_DST, dst)
+	if from != nil {
+		attr(unix.RTA_SRC, from)
+	}
+	if ip.IsLinkLocalUnicast() {
+		attr(unix.RTA_OIF, binary.NativeEndian.AppendUint32(nil, uint32(ifindex)))
+	}
+	binary.NativeEndian.PutUint32(b[0:], uint32(len(b)))
+	binary.NativeEndian.PutUint16(b[4:], unix.RTM_GETROUTE)
+	binary.NativeEndian.PutUint16(b[6:], unix.NLM_F_REQUEST)
+	binary.NativeEndian.PutUint32(b[8:], seq)
+	return b
+}
+
+// routeGateway returns the gateway in an answer to routeRequest, or "".
+func routeGateway(m syscall.NetlinkMessage) string {
+	if m.Header.Type != unix.RTM_NEWROUTE || len(m.Data) < unix.SizeofRtMsg {
+		return ""
+	}
+	for _, a := range parseAttrs(m.Data[unix.SizeofRtMsg:]) {
+		switch {
+		case a.typ == unix.RTA_GATEWAY:
+			return gatewayIP(a.val)
+		case a.typ == unix.RTA_VIA && len(a.val) > 2: // struct rtvia: family, address
+			return gatewayIP(a.val[2:])
+		}
+	}
+	return ""
 }
