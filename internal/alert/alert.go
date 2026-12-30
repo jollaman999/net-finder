@@ -2,6 +2,7 @@ package alert
 
 import (
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"gorm.io/gorm"
@@ -825,13 +826,31 @@ func sendEmailHTML(cfg models.AlertConfig, subject, htmlBody string) error {
 		from = "netfinder@localhost"
 	}
 
-	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n%s",
-		from, cfg.SmtpTo, subject, htmlBody)
+	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n%s",
+		from, cfg.SmtpTo, subject, base64Lines(htmlBody))
 
 	if cfg.SmtpSSL {
 		return sendEmailSSL(cfg, addr, from, msg)
 	}
 	return sendEmailStartTLS(cfg, addr, from, msg)
+}
+
+// base64Line is the length of an encoded line, the longest MIME allows.
+const base64Line = 76
+
+// base64Lines encodes s for the body of a mail. The reports are one line of
+// thousands of bytes, and a mail line may have 998 (RFC 5322 2.1.1).
+func base64Lines(s string) string {
+	enc := base64.StdEncoding.EncodeToString([]byte(s))
+	var b strings.Builder
+	b.Grow(len(enc) + 2*(len(enc)/base64Line+1))
+	for len(enc) > base64Line {
+		b.WriteString(enc[:base64Line])
+		b.WriteString("\r\n")
+		enc = enc[base64Line:]
+	}
+	b.WriteString(enc)
+	return b.String()
 }
 
 // smtpPort is the port cfg connects to: its own, or 465 with SSL and 25

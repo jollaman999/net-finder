@@ -3,6 +3,7 @@ package scanner
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"maps"
 	"net"
 	"slices"
@@ -452,8 +453,22 @@ func TestObserveSSHMailsNewHostAndConflict(t *testing.T) {
 	}
 }
 
+// decodeMail returns a mail with its base64 body decoded, the headers as
+// they are.
+func decodeMail(m string) string {
+	head, body, _ := strings.Cut(m, "\r\n\r\n")
+	if !strings.Contains(head, "Content-Transfer-Encoding: base64") {
+		return m
+	}
+	text, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		return m
+	}
+	return head + "\r\n\r\n" + string(text)
+}
+
 // fakeMailServer is an SMTP server without STARTTLS that keeps the text of
-// each message.
+// each message, its body decoded.
 func fakeMailServer(t *testing.T) (int, func() []string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -482,7 +497,7 @@ func fakeMailServer(t *testing.T) (int, func() []string) {
 					if body != nil {
 						if strings.TrimRight(line, "\r\n") == "." {
 							mu.Lock()
-							msgs = append(msgs, body.String())
+							msgs = append(msgs, decodeMail(body.String()))
 							mu.Unlock()
 							body = nil
 							c.Write([]byte("250 queued\r\n"))
