@@ -292,11 +292,7 @@ func (s *Scanner) startLocked() {
 	// Checks queued by an earlier generation are dropped with it; the
 	// conflicts found anew queue theirs again. Done here rather than in run:
 	// the run of a replaced generation may start after this one's.
-	s.sameHost.mu.Lock()
-	s.sameHost.queue = nil
-	s.sameHost.queued = make(map[string]bool)
-	s.sameHost.gen = s.gen
-	s.sameHost.mu.Unlock()
+	s.sameHost.begin(s.gen)
 	s.noteScanMu.Lock()
 	s.noteScanTotal, s.noteScanDone, s.noteScanCommon = 0, 0, 0
 	s.noteScanRunning = false
@@ -1127,7 +1123,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 	s.state.Mu.RLock()
 	seenBy := s.sshSeenByLocked(conflicts)
 	s.state.Mu.RUnlock()
-	s.sameHostSync(conflicts, nil, seenBy)
+	unchecked := s.sameHostSync(conflicts, nil, seenBy)
 	classifyConflicts(conflicts, sorted)
 	// Send alerts for discovered hosts (the scanner itself is not one), and
 	// only for genuine conflicts, not VIP/bond/SDN patterns.
@@ -1151,6 +1147,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		prev := s.state.Conflicts
 		s.state.Conflicts = conflicts
 		s.keepSSHConflictsLocked(prev)
+		s.sameHostQueue(unchecked)
 		m = s.queueSSHMailLocked(mail)
 	}) {
 		return

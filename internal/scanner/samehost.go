@@ -51,7 +51,9 @@ type sameHostState struct {
 	// openPorts are the TCP ports the service scan found open per address,
 	// tried first.
 	openPorts map[string][]int
-	sig       chan struct{}
+	// sig wakes the worker of generation gen. Each generation has its own,
+	// so that a worker of an earlier one cannot take the signal.
+	sig chan struct{}
 	// checkMu lets one check run at a time, also across generations.
 	checkMu sync.Mutex
 	// check asks the MACs of an address; tests replace it.
@@ -73,11 +75,20 @@ type sameHostFound struct {
 
 func (sh *sameHostState) init() {
 	sh.found = make(map[string]sameHostFound)
-	sh.queued = make(map[string]bool)
 	sh.openPorts = make(map[string][]int)
-	sh.sig = make(chan struct{}, 1)
+	sh.begin(0)
 	sh.pending = make(map[string]chan [2]string)
 	sh.remoteWait = sshSameHostWait
+}
+
+// begin drops the queue and hands it over to generation gen.
+func (sh *sameHostState) begin(gen uint64) {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	sh.queue = nil
+	sh.queued = make(map[string]bool)
+	sh.sig = make(chan struct{}, 1)
+	sh.gen = gen
 }
 
 // macSetKey is the MAC set of a conflict, independent of order and case.
@@ -105,15 +116,16 @@ func (s *Scanner) onLinkV4(ip net.IP) bool {
 
 // sameHostSync writes the same-host verdict found for its current MAC set
 // into each IPv4 entry of conflicts, before classifyConflicts reads it, and
-// queues a check for an entry whose MACs were not checked yet. Our frames do
-// not reach every MAC of an address off our link, or of one whose conflict
-// SSH sightings opened (sshOpened): such an address is checked by an SSH
-// target that sees it (seenBy, from sshSeenByLocked), and marked unknown
+// returns the addresses whose MACs were not checked yet, for sameHostQueue
+// once the conflicts are in the list: a check finds its MACs there. Our
+// frames do not reach every MAC of an address off our link, or of one whose
+// conflict SSH sightings opened (sshOpened): such an address is checked by an
+// SSH target that sees it (seenBy, from sshSeenByLocked), and marked unknown
 // when there is none. sshOpened and seenBy may be nil. The caller may hold
 // state.Mu.
-func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[string]bool, seenBy map[string][]string) {
+func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[string]bool, seenBy map[string][]string) (unchecked []string) {
 	if len(conflicts) == 0 {
-		return
+		return nil
 	}
 	s.sameHost.mu.Lock()
 	remote := s.sameHost.remote != nil
@@ -146,12 +158,12 @@ func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[s
 		todo = append(todo, e)
 	}
 	if len(todo) == 0 {
-		return
+		return nil
 	}
 	sh := &s.sameHost
 	now := time.Now()
-	wake := false
 	sh.mu.Lock()
+	defer sh.mu.Unlock()
 	for _, e := range todo {
 		c := &conflicts[e.i]
 		if e.reason != "" {
@@ -167,14 +179,30 @@ func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[s
 		} else {
 			c.SameHost, c.SameHostNote = "", ""
 		}
-		if sh.queued[c.IP] || (ok && now.Sub(f.at) < sameHostRetry) {
+		if ok && now.Sub(f.at) < sameHostRetry {
 			continue
 		}
-		sh.queued[c.IP] = true
-		sh.queue = append(sh.queue, c.IP)
+		unchecked = append(unchecked, c.IP)
+	}
+	return unchecked
+}
+
+// sameHostQueue queues a check of the conflict at each of ips that is not
+// queued yet. The conflicts are in the list by then, and the caller holds
+// state.Mu, so a check that starts at once finds them.
+func (s *Scanner) sameHostQueue(ips []string) {
+	sh := &s.sameHost
+	wake := false
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	for _, ip := range ips {
+		if sh.queued[ip] {
+			continue
+		}
+		sh.queued[ip] = true
+		sh.queue = append(sh.queue, ip)
 		wake = true
 	}
-	sh.mu.Unlock()
 	if wake {
 		select {
 		case sh.sig <- struct{}{}:
@@ -183,10 +211,10 @@ func (s *Scanner) sameHostSync(conflicts []models.ConflictEntry, sshOpened map[s
 	}
 }
 
-// classifyLocked classifies the conflicts with the same-host verdicts in
-// place. The caller holds state.Mu.
+// classifyLocked classifies the listed conflicts with the same-host verdicts
+// in place and queues the checks they need. The caller holds state.Mu.
 func (s *Scanner) classifyLocked(conflicts []models.ConflictEntry, hosts []models.HostEntry) {
-	s.sameHostSync(conflicts, s.ssh.opened, s.sshSeenByLocked(conflicts))
+	s.sameHostQueue(s.sameHostSync(conflicts, s.ssh.opened, s.sshSeenByLocked(conflicts)))
 	classifyConflicts(conflicts, hosts)
 }
 
@@ -232,11 +260,17 @@ func (s *Scanner) noteOpenPorts(ips []string, open map[string][]int) {
 // sameHostLoop checks the queued addresses one at a time until bg closes.
 func (s *Scanner) sameHostLoop(gen uint64, bg <-chan struct{}) {
 	sh := &s.sameHost
+	sh.mu.Lock()
+	current, sig := sh.gen == gen, sh.sig
+	sh.mu.Unlock()
+	if !current {
+		return
+	}
 	for {
 		select {
 		case <-bg:
 			return
-		case <-sh.sig:
+		case <-sig:
 		}
 		for !closed(bg) {
 			sh.mu.Lock()
@@ -280,11 +314,14 @@ func (s *Scanner) sameHostRun(gen uint64, ip string, bg <-chan struct{}) {
 	if offLink {
 		targets = s.sshTargetsLocked(ip)
 	}
-	s.state.Mu.RUnlock()
 	if !current || len(macs) < 2 {
+		// Before state.Mu is let go: a conflict listed here right after
+		// would see the mark and not be queued.
 		unqueue()
+		s.state.Mu.RUnlock()
 		return
 	}
+	s.state.Mu.RUnlock()
 	sh.mu.Lock()
 	ports := slices.Clone(sh.openPorts[ip])
 	check := sh.check
