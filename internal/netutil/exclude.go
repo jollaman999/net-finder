@@ -174,9 +174,35 @@ func NoteMAC(ip net.IP, mac net.HardwareAddr) {
 	excludeMACs[key] = bytes.Clone(mac)
 }
 
+// leftScan reports whether an address is only in subnets the scan has left.
+var leftScan atomic.Pointer[func(net.IP) bool]
+
+// SetLeftScan has nothing sent to the addresses left reports true for, those
+// of subnets taken out of the scan, by work begun before that. nil undoes it.
+// left is called for every probe, from any goroutine.
+func SetLeftScan(left func(ip net.IP) bool) {
+	if left == nil {
+		leftScan.Store(nil)
+		return
+	}
+	leftScan.Store(&left)
+}
+
+// LeftScan reports whether ip is only in subnets the scan has left.
+func LeftScan(ip net.IP) bool {
+	left := leftScan.Load()
+	return left != nil && ip != nil && (*left)(ip)
+}
+
 // Excluded reports whether no probe may be aimed at ip: it is in an address
-// or subnet rule, or the MAC it answered from is in a MAC or vendor rule.
+// or subnet rule, the MAC it answered from is in a MAC or vendor rule, or its
+// subnet has left the scan (SetLeftScan).
 func Excluded(ip net.IP) bool {
+	return listExcludes(ip) || LeftScan(ip)
+}
+
+// listExcludes is Excluded for the exclusion list only.
+func listExcludes(ip net.IP) bool {
 	r := excludeRules.Load()
 	if r.Empty() || ip == nil {
 		return false
@@ -193,12 +219,18 @@ func Excluded(ip net.IP) bool {
 	return ok && r.MatchMAC(mac)
 }
 
-// ExcludedString is Excluded for an address in text form.
+// ExcludedString reports whether the exclusion list covers an address in text
+// form.
 func ExcludedString(ip string) bool {
 	if excludeRules.Load().Empty() {
 		return false
 	}
-	return Excluded(net.ParseIP(ip))
+	return listExcludes(net.ParseIP(ip))
+}
+
+// SkipProbe is Excluded for an address in text form.
+func SkipProbe(ip string) bool {
+	return ExcludedString(ip) || (leftScan.Load() != nil && LeftScan(net.ParseIP(ip)))
 }
 
 // ExcludedHost reports whether a host with this address and MAC is covered
@@ -214,13 +246,13 @@ func ExcludedHost(ip, mac string) bool {
 	if hw, err := net.ParseMAC(mac); err == nil && r.MatchMAC(hw) {
 		return true
 	}
-	return Excluded(net.ParseIP(ip))
+	return listExcludes(net.ParseIP(ip))
 }
 
 // FilterExcluded returns ips without the excluded ones. It returns ips
-// itself when the list is empty.
+// itself when there can be none.
 func FilterExcluded(ips []net.IP) []net.IP {
-	if excludeRules.Load().Empty() {
+	if excludeRules.Load().Empty() && leftScan.Load() == nil {
 		return ips
 	}
 	out := make([]net.IP, 0, len(ips))

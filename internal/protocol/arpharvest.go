@@ -24,12 +24,40 @@ type subnetIdentity struct {
 }
 
 // SubnetIdentityStore holds the per-subnet synthetic identities in memory for the
-// lifetime of the process. Identities are created lazily and never rotated so
-// they stay stable across re-scans and background sweeps.
+// lifetime of the process, or until the subnet leaves the scan (Forget).
+// Identities are created lazily and never rotated so they stay stable across
+// re-scans and background sweeps.
 type SubnetIdentityStore struct {
 	mu      sync.Mutex
 	ids     map[string]*subnetIdentity
 	ouiPool [][3]byte // real vendor OUI prefixes for realistic synthetic MACs
+	// retired holds the MACs of forgotten identities and when they were
+	// forgotten: a watch may still hear what was sent from them.
+	retired map[string]time.Time
+}
+
+// retiredKept is how long a forgotten identity's MAC is still known as ours.
+const retiredKept = 10 * time.Minute
+
+// Forget drops the identity of a subnet that is no longer scanned.
+func (s *SubnetIdentityStore) Forget(subnet string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for mac, at := range s.retired {
+		if now.Sub(at) > retiredKept {
+			delete(s.retired, mac)
+		}
+	}
+	id := s.ids[subnet]
+	if id == nil {
+		return
+	}
+	delete(s.ids, subnet)
+	if s.retired == nil {
+		s.retired = make(map[string]time.Time)
+	}
+	s.retired[id.mac.String()] = now
 }
 
 // NewSubnetIdentityStore creates an empty identity store.
@@ -94,7 +122,8 @@ func (s *SubnetIdentityStore) IsSyntheticMAC(macStr string) bool {
 			return true
 		}
 	}
-	return false
+	_, retired := s.retired[macStr]
+	return retired
 }
 
 // IsSyntheticIP reports whether ipStr is one of our synthetic source IPs.
@@ -271,6 +300,10 @@ func harvestEach(ctx context.Context, subnets []*net.IPNet, harvest func(*net.IP
 // address, sweeps the subnet from it and asks those that did not answer once
 // more. Requests of other subnets go out between its own.
 func harvestSubnet(ctx context.Context, sock *netutil.RawSocket, iface *net.Interface, sn *net.IPNet, store *SubnetIdentityStore, result *ARPResult, timeout time.Duration) {
+	targets := netutil.FilterExcluded(netutil.ExpandCIDR(sn))
+	if len(targets) == 0 {
+		return
+	}
 	key := sn.String()
 	mac := store.MAC(key)
 
@@ -294,8 +327,6 @@ func harvestSubnet(ctx context.Context, sock *netutil.RawSocket, iface *net.Inte
 			return
 		}
 	}
-
-	targets := netutil.FilterExcluded(netutil.ExpandCIDR(sn))
 
 	send := func(ips []net.IP) {
 		var to []net.IP

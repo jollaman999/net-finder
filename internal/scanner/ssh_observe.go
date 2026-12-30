@@ -627,6 +627,9 @@ func (s *Scanner) observeSSHLocked(target string, list []sshObs, vendors map[str
 			seen[o.ip] = sg
 		}
 		sg.at = now
+		if s.limits.Load() != nil {
+			s.sshHeld.Store(o.ip, true)
+		}
 		if o.mac != "" {
 			sg.macs[o.mac] = sshMAC{at: now, vendor: vendors[o.mac]}
 		}
@@ -788,6 +791,7 @@ func (s *Scanner) sshDropLocked(drops map[string][]string) map[string]bool {
 	}
 	s.state.Hosts = kept
 	for _, ip := range removed {
+		s.sshHeld.Delete(ip)
 		delete(st.only, ip)
 		delete(st.macs, ip)
 	}

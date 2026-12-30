@@ -4283,7 +4283,7 @@ const subnetChoices = {
 let enabledSubnets = subnetChoices.ipv4.enabled;
 // Track known subnets to detect changes, of the view shown
 let knownSubnets = subnetChoices.ipv4.known;
-let scannerSubnets = []; // subnets configured in scanner
+let scannerSubnets = []; // subnets scanned now; they change while it runs
 let scannerIPMode = 'both'; // ipv4, ipv6, both
 
 // Sort state per table: { col, asc } or null
@@ -6714,7 +6714,11 @@ function updateStatus(data) {
     // After the scan phase the background monitors and the port sweep keep
     // running; Stop has to stay available to end them.
     document.getElementById('btnStop').disabled = !(data.status === 'running' || data.active);
-    if (data.subnets && data.subnets.length > 0) scannerSubnets = data.subnets;
+    const subnets = data.subnets || [];
+    if (subnets.join() !== scannerSubnets.join()) {
+      scannerSubnets = subnets;
+      refreshAlertSubnets();
+    }
     if (data.ipMode && data.ipMode !== scannerIPMode) {
       scannerIPMode = data.ipMode;
       updateViewSelector();
@@ -7470,10 +7474,38 @@ function getAlertSubnets() {
     .filter(s => s !== OTHER_GROUP).sort((a, b) => { const pa = a.split('/')[0]||'', pb = b.split('/')[0]||''; return isIP(pa) && isIP(pb) ? compareIP(pa, pb) : a.localeCompare(b); });
 }
 
+// refreshAlertSubnets brings the open rule form in line with the subnets
+// scanned now, keeping what is ticked.
+function refreshAlertSubnets() {
+  const chosen = ver => {
+    const all = document.getElementById('alertSubnetAll' + ver);
+    if (!all || (all.checked && !all.indeterminate)) return namedSubnets(ver);
+    const cbs = document.querySelectorAll('.alert-subnet-cb-' + ver.toLowerCase() + ':checked');
+    return cbs.length > 0 ? [...cbs].map(cb => cb.value) : [ALERT_NONE];
+  };
+  if (document.getElementById('alertSubnetAllV4')) populateAlertSubnets(chosen('V4'), chosen('V6'));
+}
+
+// alertNamed holds the subnets the rule in the form names, by IP version.
+let alertNamed = { V4: [], V6: [] };
+
+// namedSubnets returns the subnets the rule names while they are just the
+// ones ticked, else null. Every box can be ticked only because the other
+// subnets are not scanned now; the rule is not to become one for all then.
+function namedSubnets(ver) {
+  const ticked = [...document.querySelectorAll('.alert-subnet-cb-' + ver.toLowerCase() + ':checked')].map(cb => cb.value);
+  const named = alertNamed[ver];
+  return named.length > 0 && named.length === ticked.length && named.every(s => ticked.includes(s)) ? named : null;
+}
+
 function populateAlertSubnets(selectedV4, selectedV6) {
+  alertNamed = { V4: (selectedV4 || []).slice(), V6: (selectedV6 || []).slice() };
   const subnets = getAlertSubnets();
-  const v4List = subnets.filter(s => !isIPv6(s.split('/')[0]));
-  const v6List = subnets.filter(s => isIPv6(s.split('/')[0]));
+  // A rule keeps the subnets it names while they are not scanned, so they
+  // stay on its list.
+  const withChosen = (list, chosen) => list.concat((chosen || []).filter(s => s !== ALERT_NONE && !list.includes(s)));
+  const v4List = withChosen(subnets.filter(s => !isIPv6(s.split('/')[0])), selectedV4);
+  const v6List = withChosen(subnets.filter(s => isIPv6(s.split('/')[0])), selectedV6);
   // V4
   const containerV4 = document.getElementById('alertSubnetListV4');
   const isAllV4 = !selectedV4 || selectedV4.length === 0;
@@ -7584,6 +7616,7 @@ function onAuthChange() {
 }
 
 function toggleAlertSubnetsAllFor(ver, checked) {
+  alertNamed[ver.toUpperCase()] = []; // the user asks for all of them, or none
   document.querySelectorAll('.alert-subnet-cb-' + ver).forEach(cb => cb.checked = checked);
   const allCb = document.getElementById('alertSubnetAll' + ver.toUpperCase());
   if (allCb) { allCb.checked = checked; allCb.indeterminate = false; }
@@ -7679,7 +7712,7 @@ function getAlertFormData() {
   const cbsV4 = document.querySelectorAll('.alert-subnet-cb-v4');
   const checkedV4 = document.querySelectorAll('.alert-subnet-cb-v4:checked').length;
   const allV4 = cbsV4.length > 0 && checkedV4 === cbsV4.length;
-  let subnetsV4 = [];
+  let subnetsV4 = (allV4 && namedSubnets('V4')) || [];
   if (!allV4) {
     document.querySelectorAll('.alert-subnet-cb-v4:checked').forEach(cb => subnetsV4.push(cb.value));
   }
@@ -7688,7 +7721,7 @@ function getAlertFormData() {
   const cbsV6 = document.querySelectorAll('.alert-subnet-cb-v6');
   const checkedV6 = document.querySelectorAll('.alert-subnet-cb-v6:checked').length;
   const allV6 = cbsV6.length > 0 && checkedV6 === cbsV6.length;
-  let subnetsV6 = [];
+  let subnetsV6 = (allV6 && namedSubnets('V6')) || [];
   if (!allV6) {
     document.querySelectorAll('.alert-subnet-cb-v6:checked').forEach(cb => subnetsV6.push(cb.value));
   }

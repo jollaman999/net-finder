@@ -168,7 +168,7 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 			for ip := range jobs {
 				ipStr := ip.String()
 				mu.Lock()
-				if alive[ipStr] || ctx.Err() != nil {
+				if alive[ipStr] || ctx.Err() != nil || netutil.LeftScan(ip) {
 					mu.Unlock()
 					continue
 				}

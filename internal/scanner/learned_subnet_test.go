@@ -24,12 +24,12 @@ func learnCases() []learnCase {
 	return []learnCase{
 		{"arp",
 			func(s *Scanner, gen uint64, bg <-chan struct{}) { s.ingestObserved(gen, bg, v4, map[string][]string{}) },
-			(*Scanner).snapshotSubnets, func(s *Scanner) int { return s.learnedV4 }},
+			(*Scanner).snapshotSubnets, func(s *Scanner) int { return learnedCount(s, 4) }},
 		{"ndp",
 			func(s *Scanner, gen uint64, bg <-chan struct{}) {
 				s.ingestObservedV6(gen, bg, v6, map[string][]string{})
 			},
-			(*Scanner).snapshotSubnetsV6, func(s *Scanner) int { return s.learnedV6 }},
+			(*Scanner).snapshotSubnetsV6, func(s *Scanner) int { return learnedCount(s, 6) }},
 	}
 }
 

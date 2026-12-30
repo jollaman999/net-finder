@@ -151,8 +151,8 @@ func orderScanner(t *testing.T, learned int) (*Scanner, []*net.IPNet) {
 	t.Cleanup(s.nameJobs.Wait)
 	for i := range learned {
 		s.subnets = append(s.subnets, forgedNet(i))
+		markSubnets(s, 4, fromWatch, forgedNet(i))
 	}
-	s.learnedV4 = learned
 	return s, own
 }
 
@@ -342,7 +342,7 @@ func TestForgedIPv6HostsGoLast(t *testing.T) {
 	l := recordSYN(t)
 	s, _ := orderScanner(t, 0)
 	s.subnetsV6 = append(s.subnetsV6, parseNet(t, "2001:db8:0:1::/64"))
-	s.learnedV6 = 1
+	markSubnets(s, 6, fromWatch, parseNet(t, "2001:db8:0:1::/64"))
 	var all []string
 	for i := range 300 {
 		ip := fmt.Sprintf("2001:db8:0:1::%x", 0x1000+i)
@@ -513,7 +513,7 @@ func TestNoteOrder(t *testing.T) {
 	heard, covered := forgedNet(200), forgedNet(209)
 	wide := &net.IPNet{IP: forgedNet(208).IP, Mask: net.CIDRMask(20, 32)}
 	s.subnets = slices.Insert(s.subnets, 3, heard, covered, wide)
-	s.SetHeardSubnets([]*net.IPNet{heard, covered})
+	markSubnets(s, 4, fromStart, heard, covered)
 	order := s.noteOrder()
 
 	for ip, learned := range map[string]bool{
@@ -583,10 +583,11 @@ func TestRealLearnedSubnetTakesItsTurn(t *testing.T) {
 }
 
 func BenchmarkNoteOrder(b *testing.B) {
-	s := &Scanner{learnedV4: 64}
+	s := &Scanner{}
 	var ips []string
 	for n := range 64 {
 		s.subnets = append(s.subnets, forgedNet(n))
+		markSubnets(s, 4, fromWatch, forgedNet(n))
 		for i := range 250 {
 			ips = append(ips, hostIn(forgedNet(n), 1+i))
 		}
@@ -669,7 +670,7 @@ func TestRoutedSubnetHeardInARPStaysFirst(t *testing.T) {
 	heard, plain := forgedNet(200), forgedNet(201)
 	half := &net.IPNet{IP: net.ParseIP(hostIn(forgedNet(1), 128)).To4(), Mask: net.CIDRMask(25, 32)}
 	s.subnets = slices.Insert(s.subnets, 3, heard, plain)
-	s.SetHeardSubnets([]*net.IPNet{heard, plain})
+	markSubnets(s, 4, fromStart, heard, plain)
 	s.routes = func(string) []*net.IPNet {
 		return []*net.IPNet{heard, forgedNet(0), half}
 	}

@@ -14,14 +14,6 @@ import (
 // service scan leaves none of them out, but takes the hosts of the subnets
 // set to be scanned first.
 
-// SetHeardSubnets names those of the subnets given to NewScanner that are
-// there only because a device in them sent ARP. It is called before Start.
-func (s *Scanner) SetHeardSubnets(subnets []*net.IPNet) {
-	s.subnetsMu.Lock()
-	defer s.subnetsMu.Unlock()
-	s.heardAtStart = slices.Clone(subnets)
-}
-
 // notLearned is the group of the hosts outside every learned subnet.
 const notLearned = -1
 
@@ -34,30 +26,21 @@ type noteOrder struct {
 
 // noteOrder returns the order for the subnets known now.
 func (s *Scanner) noteOrder() noteOrder {
-	s.subnetsMu.RLock()
-	v4 := slices.Clone(s.subnets)
-	// ingestObserved puts the subnets it learns at the end.
-	learned := slices.Concat(s.heardAtStart, v4[len(v4)-s.learnedV4:])
-	s.subnetsMu.RUnlock()
-	s.subnetsV6Mu.RLock()
-	v6 := slices.Clone(s.subnetsV6)
-	learned = append(learned, v6[len(v6)-s.learnedV6:]...)
-	s.subnetsV6Mu.RUnlock()
+	v4, v6 := s.snapshotSubnets(), s.snapshotSubnetsV6()
+	learned := append(s.learnedOnly(4), s.learnedOnly(6)...)
 
 	o := noteOrder{groups: make(map[netip.Prefix]int)}
 	add := func(n *net.IPNet, group int) {
-		addr, ok := netip.AddrFromSlice(n.IP)
-		ones, _ := n.Mask.Size()
-		p, err := addr.Unmap().Prefix(ones)
-		if !ok || err != nil {
+		p := prefixOf(n)
+		if !p.IsValid() {
 			return
 		}
 		if _, known := o.groups[p]; known {
 			return
 		}
 		o.groups[p] = group
-		if !slices.Contains(o.bits, ones) {
-			o.bits = append(o.bits, ones)
+		if !slices.Contains(o.bits, p.Bits()) {
+			o.bits = append(o.bits, p.Bits())
 		}
 	}
 	// The first one added counts. A subnet the routing table names is one to

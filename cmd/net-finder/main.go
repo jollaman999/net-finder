@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -298,7 +299,6 @@ func main() {
 
 	var localIP net.IP
 	var localMAC net.HardwareAddr
-	var subnets, heard []*net.IPNet
 
 	// IPv4 init (if mode != IPv6)
 	if mode != models.IPModeIPv6 {
@@ -308,36 +308,6 @@ func main() {
 				fatalf("Failed to get interface address: %v", err)
 			}
 			logx.Warnf("No IPv4 address (proceeding with IPv6 only): %v", err)
-		} else {
-			if run.Subnets != "" {
-				subnets = netutil.ParseSubnets(run.Subnets, iface)
-			} else {
-				subnets = netutil.ParseSubnets("", iface)
-				discovered, err := protocol.DiscoverSubnets(iface, subnets, 5*time.Second)
-				if err == nil {
-					// A /24 inside the interface's own wider subnet is
-					// already scanned with it.
-					for _, s := range discovered {
-						if !coveredBy(s, subnets) {
-							subnets = append(subnets, s)
-							heard = append(heard, s)
-						}
-					}
-				}
-				// Subnets behind a router send no ARP onto this link, so
-				// neither of the above finds them; the routing table names
-				// them. They are probed at L3, like any remote subnet.
-				var routed []string
-				for _, s := range netutil.RoutedSubnets(iface.Name) {
-					if !coveredBy(s, subnets) {
-						subnets = append(subnets, s)
-						routed = append(routed, s.String())
-					}
-				}
-				if len(routed) > 0 {
-					logx.Infof("Routed subnets from the routing table: %s", strings.Join(routed, ", "))
-				}
-			}
 		}
 	}
 	if localMAC == nil {
@@ -346,7 +316,6 @@ func main() {
 
 	// IPv6 init (if mode != IPv4)
 	var localIPv6, linkLocalIPv6 net.IP
-	var subnetsV6 []*net.IPNet
 	if mode != models.IPModeIPv4 {
 		globalIP, llIP, _, err := netutil.GetInterfaceAddrV6(iface)
 		if err != nil {
@@ -357,19 +326,16 @@ func main() {
 		} else {
 			localIPv6 = globalIP
 			linkLocalIPv6 = llIP
-			subnetsV6 = netutil.ParseSubnetsV6(run.Subnets, iface)
 		}
 	}
 
-	if len(subnets) == 0 && len(subnetsV6) == 0 {
+	subnets := scanner.FindSubnets(iface, localIP != nil, localIPv6 != nil || linkLocalIPv6 != nil, run.Subnets, 5*time.Second)
+	if len(subnets.V4) == 0 && len(subnets.V6) == 0 {
 		fatalf("No subnets to scan. Use -s option to specify subnets.")
 	}
 
 	var subnetStrs []string
-	for _, s := range subnets {
-		subnetStrs = append(subnetStrs, s.String())
-	}
-	for _, s := range subnetsV6 {
+	for _, s := range slices.Concat(subnets.V4, subnets.V6) {
 		subnetStrs = append(subnetStrs, s.String())
 	}
 
@@ -395,8 +361,8 @@ func main() {
 	if err != nil {
 		logx.Fatalf("SSH targets: %v", err)
 	}
-	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets, subnetsV6, mode, alertMgr)
-	sc.SetHeardSubnets(heard)
+	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets.V4, subnets.V6, mode, alertMgr)
+	sc.SetSubnets(subnets)
 
 	// The SSH targets are collected from while a scan runs. A net-finder
 	// built without `make agents` holds no nf-agent, and its Linux targets
@@ -415,6 +381,7 @@ func main() {
 	sc.SetSSHSameHost(collector)
 	sc.SetMaxLearnedSubnets(run.LearnedSubnets)
 	go collector.Run(context.Background())
+	go sc.WatchInterface(context.Background())
 
 	if run.AutoScan {
 		logx.Infof("Auto scan starting...")
@@ -496,15 +463,4 @@ func openBrowser(url string) {
 		return
 	}
 	cmd.Start()
-}
-
-// coveredBy reports whether sn lies inside one of subnets.
-func coveredBy(sn *net.IPNet, subnets []*net.IPNet) bool {
-	ones, _ := sn.Mask.Size()
-	for _, o := range subnets {
-		if oo, _ := o.Mask.Size(); oo <= ones && o.Contains(sn.IP) {
-			return true
-		}
-	}
-	return false
 }

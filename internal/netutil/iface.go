@@ -9,9 +9,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"net-finder/internal/ifclass"
 	"net-finder/internal/logx"
@@ -120,6 +122,9 @@ func ParseSubnets(subnetStr string, iface *net.Interface) []*net.IPNet {
 
 	return subnets
 }
+
+// WarnTooWide is warnTooWide for subnets found while the scanner runs.
+func WarnTooWide(subnets []*net.IPNet) { warnTooWide(subnets) }
 
 // warnTooWide says so when an IPv4 subnet is too wide to sweep. ExpandCIDR
 // gives no addresses for it, so without this the scan of, say, a flat
@@ -338,14 +343,40 @@ func parseRoutedSubnets(r io.Reader, ifaceName string, internal func(string) boo
 		return out
 	}
 	kept := out[:0]
+	var left []string
 	for _, sn := range out {
 		if n := overlapping(sn, inside); n != nil {
-			logx.Infof("Routed subnet %s is left out: it overlaps %s, a subnet that only leads inside this host", sn, n)
+			left = append(left, fmt.Sprintf("Routed subnet %s is left out: it overlaps %s, a subnet that only leads inside this host", sn, n))
 			continue
 		}
 		kept = append(kept, sn)
 	}
+	routedLeft.log(ifaceName, left)
 	return kept
+}
+
+// routedLeft holds the routed subnets last said to be left out, by interface:
+// the routing table is read again every minute, and only what is new is
+// logged.
+var routedLeft leftLog
+
+type leftLog struct {
+	mu   sync.Mutex
+	last map[string][]string
+}
+
+func (l *leftLog) log(iface string, lines []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range lines {
+		if !slices.Contains(l.last[iface], line) {
+			logx.Infof("%s", line)
+		}
+	}
+	if l.last == nil {
+		l.last = make(map[string][]string)
+	}
+	l.last[iface] = lines
 }
 
 // overlapping is the first of nets that shares an address with sn, or nil.

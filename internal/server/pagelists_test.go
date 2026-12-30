@@ -148,6 +148,62 @@ const pageGroupScenario = `
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
+// pageSubnetScenario has the scanned subnets change under the form of an
+// alert rule.
+const pageSubnetScenario = `
+(async () => {
+  await new Promise(r => setTimeout(r)); // the page asks for the session and shows the login form
+  const out = {};
+  loggedIn = true;
+  // The boxes the page last wrote, as elements.
+  const lists = {};
+  const boxes = ver => {
+    const html = get('alertSubnetList' + ver).innerHTML;
+    if (!lists[ver] || lists[ver].html !== html) {
+      lists[ver] = { html, cbs: [...html.matchAll(/class="alert-subnet-cb-v\d" value="([^"]*)"( checked)?/g)].map(m => ({ value: m[1], checked: !!m[2] })) };
+      get('alertSubnetAll' + ver).checked = /id="alertSubnetAllV\d" checked/.test(html);
+      get('alertSubnetAll' + ver).indeterminate = false;
+    }
+    return lists[ver].cbs;
+  };
+  document.querySelectorAll = sel => {
+    const m = sel.match(/^\.alert-subnet-cb-(v\d)(:checked)?$/);
+    return m ? boxes(m[1].toUpperCase()).filter(cb => !m[2] || cb.checked) : [];
+  };
+  const populate = populateAlertSubnets;
+  populateAlertSubnets = (a, b) => { populate(a, b); boxes('V4'); boxes('V6'); updateAlertSubnetAllFor('v4'); };
+  const scan = async (...subnets) => { replies['/api/status'] = { status: 'done', subnets }; await pollData(); };
+  const form = () => boxes('V4').map(cb => (cb.checked ? '+' : '-') + cb.value.split('.')[0]).join(' ');
+  const saved = () => JSON.stringify(getAlertFormData().subnetsV4);
+  for (const f of ['alertSmtpFrom', 'alertSmtpTo', 'alertSmtpHost']) get(f).value = 'x';
+  get('alertEventAllV4').checked = get('alertEventAllV6').checked = true;
+
+  await scan('192.0.2.0/24', '198.51.100.0/24');
+  populateAlertSubnets(null, null);
+  await scan('192.0.2.0/24', '203.0.113.0/24');
+  out.all = form() + ' ' + saved();
+  // A rule for two subnets, one of them gone.
+  populateAlertSubnets(['192.0.2.0/24', '198.51.100.0/24'], null);
+  out.gone = form() + ' ' + saved();
+  // Only its own are left on the list, then another turns up.
+  await scan('192.0.2.0/24');
+  out.onlyNamed = form() + ' ' + saved();
+  await scan('192.0.2.0/24', '203.0.113.0/24');
+  out.another = form();
+  boxes('V4').forEach(cb => { cb.checked = false; });
+  get('alertSubnetAllV4').checked = false;
+  await scan('192.0.2.0/24');
+  out.none = form() + ' ' + saved();
+  toggleAlertSubnetsAllFor('v4', true);
+  boxes('V4').forEach(cb => { cb.checked = true; });
+  out.askedAll = saved();
+  await scan();
+  out.empty = String(scannerSubnets.length);
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
 // runPage runs scenario in the scope of the page's script and compares what
 // it printed with want.
 func runPage(t *testing.T, scenario string, want map[string]string) {
@@ -228,5 +284,20 @@ func TestPageKeepsGroupWithoutSubnetOverLanguages(t *testing.T) {
 		"off":          "true",
 		"offCSV":       "192.0.2.1",
 		"alertSubnets": "192.0.2.0/24",
+	})
+}
+
+// The form of an alert rule follows the subnets scanned now, keeps what is
+// ticked, and never drops from a rule, or turns into all of them, the subnets
+// it names that are not scanned at the moment.
+func TestPageRuleFormFollowsSubnets(t *testing.T) {
+	runPage(t, pageSubnetScenario, map[string]string{
+		"all":       "+192 +203 []",
+		"gone":      `+192 -203 +198 ["192.0.2.0/24","198.51.100.0/24"]`,
+		"onlyNamed": `+192 +198 ["192.0.2.0/24","198.51.100.0/24"]`,
+		"another":   "+192 -203 +198",
+		"none":      `-192 ["none"]`,
+		"askedAll":  "[]",
+		"empty":     "0",
 	})
 }

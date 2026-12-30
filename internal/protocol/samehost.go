@@ -61,7 +61,7 @@ var openSameHostSocket = func(ifname string, dst net.IP) (sameHostSocket, error)
 }
 
 func excludedHost(ip net.IP, mac net.HardwareAddr) bool {
-	return netutil.ExcludedHost(ip.String(), mac.String())
+	return netutil.ExcludedHost(ip.String(), mac.String()) || netutil.LeftScan(ip)
 }
 
 // SameHostSkip says why no probe may be sent to mac for ip, or returns ""

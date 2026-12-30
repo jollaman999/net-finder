@@ -111,16 +111,20 @@ type subnetsHeard struct {
 	leftOutOver bool         // more were refused than leftOut holds
 }
 
-// takes reports whether a subnet is scanned because ip sent ARP. A private
-// one always is. A public one is only when own has a public address: the link
-// then carries public subnets, while elsewhere a forged or misconfigured
-// sender would have the internet scanned. A sender in the shared address
-// space is also taken when own has an address there.
-func (h *subnetsHeard) takes(ip net.IP) bool {
+// takes is TakesSender for the interface listened on.
+func (h *subnetsHeard) takes(ip net.IP) bool { return TakesSender(ip, h.own) }
+
+// TakesSender reports whether a subnet is scanned because ip sent ARP, own
+// being the addresses of the interface that heard it. A private one always
+// is. A public one is only when own has a public address: the link then
+// carries public subnets, while elsewhere a forged or misconfigured sender
+// would have the internet scanned. A sender in the shared address space is
+// also taken when own has an address there.
+func TakesSender(ip net.IP, own []net.IP) bool {
 	if ip.IsPrivate() {
 		return true
 	}
-	for _, a := range h.own {
+	for _, a := range own {
 		if publicIPv4(a) || (cgnatRange.Contains(a) && cgnatRange.Contains(ip)) {
 			return true
 		}
@@ -447,6 +451,12 @@ var arpAcquire = netutil.ARPAcquireContext
 // through them all.
 func sendEach(ctx context.Context, ips []net.IP, send func(net.IP)) bool {
 	for _, ip := range ips {
+		if netutil.LeftScan(ip) {
+			if ctx.Err() != nil {
+				return false
+			}
+			continue
+		}
 		if arpAcquire(ctx) != nil {
 			return false
 		}

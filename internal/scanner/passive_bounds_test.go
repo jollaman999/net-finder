@@ -35,6 +35,7 @@ func senderMAC(i int) string {
 func TestPassiveLearningIsBounded(t *testing.T) {
 	_, known, _ := net.ParseCIDR("192.0.2.0/24")
 	s := passiveScanner(t, known)
+	s.ownAddrs.Store(&[]net.IP{net.IPv4(10, 1, 0, 5)}) // no public address
 	defer func(f func(*net.Interface) int) { ipv4PrefixLen = f }(ipv4PrefixLen)
 	ipv4PrefixLen = func(*net.Interface) int { return 24 }
 	// The learned subnets are swept: behind a router (nothing to harvest)
@@ -67,7 +68,7 @@ func TestPassiveLearningIsBounded(t *testing.T) {
 	}
 
 	s.subnetsMu.RLock()
-	learned, total := s.learnedV4, len(s.subnets)
+	learned, total := s.family4.learned(), len(s.subnets)
 	s.subnetsMu.RUnlock()
 	if learned != maxNewSubnetsWindow || total != 1+maxNewSubnetsWindow {
 		t.Fatalf("learned %d subnets (%d in all), want %d", learned, total, maxNewSubnetsWindow)

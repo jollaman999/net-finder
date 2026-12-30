@@ -313,3 +313,27 @@ func TestHarvestRemoteMACsWaitsTogether(t *testing.T) {
 		t.Errorf("our own identities came in as hosts: %v", res.Entries)
 	}
 }
+
+// The identity of a subnet that left the scan goes, but what was sent from
+// its MAC is still known as ours for a while.
+func TestForgottenIdentityIsStillOurs(t *testing.T) {
+	s := NewSubnetIdentityStore()
+	const sn = "192.0.2.0/24"
+	mac, src := s.MAC(sn), net.IPv4(192, 0, 2, 250)
+	s.SetSrcIP(sn, src)
+	s.Forget(sn)
+	if !s.IsSyntheticMAC(mac.String()) {
+		t.Error("the MAC is taken for another device's")
+	}
+	if s.IsSyntheticIP(src.String()) {
+		t.Error("the source address is still held")
+	}
+	if s.MAC(sn).String() == mac.String() {
+		t.Error("the identity is still there")
+	}
+	s.retired[mac.String()] = time.Now().Add(-retiredKept - time.Second)
+	s.Forget(sn)
+	if s.IsSyntheticMAC(mac.String()) || len(s.retired) != 1 {
+		t.Errorf("an old MAC is kept: %v", s.retired)
+	}
+}

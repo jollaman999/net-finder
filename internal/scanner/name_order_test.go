@@ -83,7 +83,7 @@ func TestSilentLearnedHostsDoNotDelayTheScan(t *testing.T) {
 	names := recordNames(t, s)
 	s.linkLocalIPv6 = net.ParseIP("fe80::ff")
 	s.subnetsV6 = []*net.IPNet{parseNet(t, "2001:db8::/64"), parseNet(t, "2001:db8:0:1::/64")}
-	s.learnedV6 = 1
+	markSubnets(s, 6, fromWatch, parseNet(t, "2001:db8:0:1::/64"))
 	s.SetIPMode(models.IPModeIPv6)
 
 	var called sync.Mutex // orders the last call of a fake before its removal
@@ -496,7 +496,7 @@ func TestLearnedIPv6HostNamedFromIPv4(t *testing.T) {
 	names.names[v4] = "named-by-ptr"
 	s.SetIPMode(models.IPModeIPv6)
 	s.subnetsV6 = []*net.IPNet{parseNet(t, "2001:db8:0:1::/64")}
-	s.learnedV6 = 1
+	markSubnets(s, 6, fromWatch, parseNet(t, "2001:db8:0:1::/64"))
 	v6 := learnedV6 + ":40"
 	s.state.Hosts = []models.HostEntry{{IP: v6, MAC: mac.String(), IPVersion: 6}}
 	scans := 0

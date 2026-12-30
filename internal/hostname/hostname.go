@@ -179,7 +179,7 @@ func ResolveHostnames(ctx context.Context, ips []string) []models.HostnameEntry 
 				}
 				// Nothing is asked about an address on the scan exclusion
 				// list, not even its PTR record.
-				if netutil.ExcludedString(ip) {
+				if netutil.SkipProbe(ip) {
 					continue
 				}
 				hostname := ""
@@ -246,7 +246,7 @@ func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, 
 		if stopped() {
 			return
 		}
-		if netutil.ExcludedString(ip) {
+		if netutil.SkipProbe(ip) {
 			continue
 		}
 		scanAndProbe(ip, topPorts, svc[ip], sem, stopCh)
@@ -260,7 +260,7 @@ func ResolveNotesStream(ips []string, stopCh <-chan struct{}, onResult func(ip, 
 		if stopped() {
 			return
 		}
-		if netutil.ExcludedString(ip) {
+		if netutil.SkipProbe(ip) {
 			if onHostDone != nil {
 				onHostDone()
 			}
@@ -686,7 +686,7 @@ var probePortFn = probePort
 // shown more than maxProbedPorts open ports in all, only those in topPorts
 // are probed, as in ProbeServices.
 func (sp *ServiceProbe) Probe(openPorts []int, stopCh <-chan struct{}) (note, name string) {
-	if netutil.ExcludedString(sp.ip) {
+	if netutil.SkipProbe(sp.ip) {
 		return "", ""
 	}
 	for _, p := range openPorts {
@@ -860,7 +860,7 @@ func scanPorts(ip string, ports []int, sem chan struct{}, stopCh <-chan struct{}
 			scanWg.Add(1)
 			go func(p int) {
 				defer func() { <-sem; scanWg.Done() }()
-				if netutil.ExcludedString(ip) {
+				if netutil.SkipProbe(ip) {
 					return
 				}
 				netutil.PortScanAcquire()
