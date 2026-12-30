@@ -10,6 +10,8 @@ import (
 	"html"
 	"io"
 	"net"
+	"net/netip"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -1291,9 +1293,13 @@ func tryHTTP(ip, port string, certName func(string)) *webProbeResult {
 		}
 	}
 
-	path := "/"
+	at := &url.URL{Scheme: "http", Host: hostHeader(ip), Path: "/"}
+	if isTLS {
+		at.Scheme = "https"
+	}
 	for redirect := 0; redirect < 3; redirect++ {
-		body := httpGet(conn, ip, path)
+		// A query keeps the spaces it came with.
+		body := httpGet(conn, at.Host, strings.ReplaceAll(at.RequestURI(), " ", "%20"))
 		conn = nil // consumed
 
 		if body == "" || !strings.HasPrefix(body, "HTTP/") {
@@ -1302,41 +1308,10 @@ func tryHTTP(ip, port string, certName func(string)) *webProbeResult {
 
 		// Check for redirect
 		if loc := extractRedirectLocation(body); loc != "" {
-			newPath := loc
-			// Handle absolute URL
-			if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") {
-				// Extract host from URL
-				scheme := "http://"
-				if strings.HasPrefix(loc, "https://") {
-					scheme = "https://"
-				}
-				rest := loc[len(scheme):]
-				hostPart := rest
-				pathStart := strings.Index(rest, "/")
-				if pathStart != -1 {
-					hostPart = rest[:pathStart]
-					newPath = rest[pathStart:]
-				} else {
-					newPath = "/"
-				}
-				// Strip port from host if present
-				redirectHost := hostPart
-				if colonIdx := strings.LastIndex(hostPart, ":"); colonIdx != -1 {
-					redirectHost = hostPart[:colonIdx]
-				}
-				// Skip if redirect goes to a different host
-				if redirectHost != ip {
-					// Resolve hostname to check if it's the same IP
-					resolved, err := net.ResolveIPAddr("ip", redirectHost)
-					if err != nil || resolved.String() != ip {
-						return nil
-					}
-				}
-				if scheme == "https://" && !isTLS {
-					isTLS = true
-				}
+			if at = redirectTarget(at, loc, ip); at == nil {
+				return nil
 			}
-			path = newPath
+			isTLS = at.Scheme == "https"
 
 			// Reconnect for next request
 			c, err := net.DialTimeout("tcp", dialTarget(ip, port), 1*time.Second)
@@ -1369,6 +1344,65 @@ func tryHTTP(ip, port string, certName func(string)) *webProbeResult {
 		conn.Close()
 	}
 	return nil
+}
+
+// redirectTarget returns the URL the Location loc in the answer for at leads
+// to, or nil when it is none that ip serves. Only its path, query and a move
+// to https are taken from loc: the host stays that of at, and once on https
+// it stays there, since the next request goes to the port of the last one.
+func redirectTarget(at *url.URL, loc, ip string) *url.URL {
+	loc, _, _ = strings.Cut(loc, "#")
+	next, err := at.Parse(loc)
+	if err != nil || (next.Scheme != "http" && next.Scheme != "https") {
+		return nil
+	}
+	if next.Host != at.Host && !sameHost(next.Hostname(), ip) {
+		return nil
+	}
+	next.Host = at.Host
+	if at.Scheme == "https" {
+		next.Scheme = "https"
+	}
+	return next
+}
+
+// sameHost reports whether host, an address or a name, is the address ip.
+// The zone of a link-local address is not compared: it is the name of an
+// interface on the machine that wrote it.
+func sameHost(host, ip string) bool {
+	want, err := netip.ParseAddr(ip)
+	if err != nil {
+		return host == ip
+	}
+	want = want.Unmap().WithZone("")
+	if got, err := netip.ParseAddr(host); err == nil {
+		return got.Unmap().WithZone("") == want
+	}
+	if host == "" {
+		return false
+	}
+	ips, err := lookupIPFn(host)
+	if err != nil {
+		return false
+	}
+	// A name often has an IPv4 and an IPv6 address; either may be ip.
+	return slices.ContainsFunc(ips, func(got net.IP) bool {
+		addr, ok := netip.AddrFromSlice(got)
+		return ok && addr.Unmap() == want
+	})
+}
+
+// lookupIPFn finds the addresses of a name; tests replace it.
+var lookupIPFn = net.LookupIP
+
+// hostHeader is how a URL and the Host header name ip: an IPv6 address goes
+// in brackets, without its zone.
+func hostHeader(ip string) string {
+	ip, _, _ = strings.Cut(ip, "%")
+	if strings.Contains(ip, ":") {
+		return "[" + ip + "]"
+	}
+	return ip
 }
 
 // httpGet sends a GET request on an existing connection and returns the response body.
