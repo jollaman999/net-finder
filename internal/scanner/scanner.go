@@ -1249,7 +1249,8 @@ func (s *Scanner) processDHCPResults(gen uint64, servers []models.DHCPServerInfo
 	var m *sshMail
 	if !s.writeResult(gen, func() {
 		s.state.DHCPServers = result
-		m = s.queueSSHMailLocked(sshChanges{dhcp: result})
+		// The mail waits outside the lock while the list is written.
+		m = s.queueSSHMailLocked(sshChanges{dhcp: slices.Clone(result)})
 	}) {
 		return
 	}
@@ -4524,7 +4525,7 @@ func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6Server
 	var m *sshMail
 	if !s.writeResult(gen, func() {
 		s.state.DHCPv6Servers = result
-		m = s.queueSSHMailLocked(sshChanges{dhcpv6: result})
+		m = s.queueSSHMailLocked(sshChanges{dhcpv6: slices.Clone(result)})
 	}) {
 		return
 	}
