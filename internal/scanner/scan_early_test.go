@@ -3,7 +3,6 @@ package scanner
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"slices"
 	"sync"
@@ -74,7 +73,7 @@ func phaseScanner(t *testing.T) (*Scanner, *phases, *synLog) {
 		phaseHarvest: {"198.51.100.20", "198.51.100.21"},
 		phaseOnLink:  {"198.51.100.21", "198.51.100.22"},
 	}}
-	oldARP, oldNDP, oldRouted, oldL3, oldHarvest, oldHops, oldFlush, oldDelay := arpScanFn, ndpScanFn, routedSubnets, l3ProbeStream, harvestMACs, nextHops, l3FlushEvery, noteQueueDelay
+	oldARP, oldNDP, oldRouted, oldL3, oldHarvest, oldFlush, oldDelay := arpScanFn, ndpScanFn, routedSubnets, l3ProbeStream, harvestMACs, l3FlushEvery, noteQueueDelay
 	t.Cleanup(func() {
 		s.Stop()
 		for _, fn := range []string{"run", "backgroundNDPMonitor", "backgroundARPMonitor", "reverifyLoop", "backgroundResolveNotes"} {
@@ -87,14 +86,11 @@ func phaseScanner(t *testing.T) (*Scanner, *phases, *synLog) {
 		noteCounts(s)
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		arpScanFn, ndpScanFn, routedSubnets, l3ProbeStream, harvestMACs, nextHops, l3FlushEvery, noteQueueDelay = oldARP, oldNDP, oldRouted, oldL3, oldHarvest, oldHops, oldFlush, oldDelay
+		arpScanFn, ndpScanFn, routedSubnets, l3ProbeStream, harvestMACs, l3FlushEvery, noteQueueDelay = oldARP, oldNDP, oldRouted, oldL3, oldHarvest, oldFlush, oldDelay
 	})
 	noteQueueDelay = 10 * time.Millisecond
 	l3FlushEvery = 10 * time.Millisecond
 	routedSubnets = func(string) []*net.IPNet { return []*net.IPNet{routed} }
-	nextHops = func(ips []net.IP, _ net.IP, _ int) []string { // all through a gateway
-		return slices.Repeat([]string{"192.0.2.1"}, len(ips))
-	}
 	entries := func(ips []string) map[string][]net.HardwareAddr {
 		m := map[string][]net.HardwareAddr{}
 		for _, ip := range ips {
@@ -131,14 +127,6 @@ func phaseScanner(t *testing.T) (*Scanner, *phases, *synLog) {
 		return nil
 	}
 	return s, p, l
-}
-
-// ownHops stands in for a kernel that reaches every address directly.
-func ownHops(ips []net.IP, _ net.IP, _ int) (hops []string) {
-	for _, ip := range ips {
-		hops = append(hops, ip.String())
-	}
-	return hops
 }
 
 // scanned returns the hosts sent the common ports so far, in order.
@@ -354,70 +342,35 @@ func TestNameIsTheSameWhicheverComesFirst(t *testing.T) {
 	}
 }
 
-// An L3 probe whose addresses each take an entry of the kernel's neighbour
-// table is kept apart from the SYN scans: it waits for the one that runs, and
-// the next one waits for it. One that goes through a gateway is not.
-func TestDirectL3ProbeKeptApartFromSYNScans(t *testing.T) {
-	for _, direct := range []bool{true, false} {
-		t.Run(fmt.Sprintf("direct %v", direct), func(t *testing.T) {
-			s, p, l := phaseScanner(t)
-			var list []string
-			for i := range 230 {
-				list = append(list, hostIn(parseNet(t, "192.0.2.0/24"), 10+i))
-			}
-			p.found[phaseARP] = list
-			if direct {
-				nextHops = ownHops
-			}
-			probing, inSYN, release, next := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
-			p.hold[phaseOnLink], p.hold[phaseHarvest] = probing, make(chan struct{})
-			l.during = func(n int) {
-				switch n {
-				case 1:
-					close(inSYN)
-					<-release
-				case 2:
-					close(next)
-				}
-			}
-			s.Start()
-			waitSignal(t, inSYN, "the first batch")
-			close(p.hold[phaseHarvest])
-			began := func() bool { return p.count(phaseOnLink) == 1 }
-			if got := waitUntil(300*time.Millisecond, began); got != !direct {
-				t.Errorf("probe beside a SYN scan is %v, want %v", got, !direct)
-			}
-			close(release)
-			if !waitUntil(5*time.Second, began) {
-				t.Fatal("the probe did not start after the SYN scan")
-			}
-			if got := waitUntil(300*time.Millisecond, func() bool { return closed(next) }); got != !direct {
-				t.Errorf("next SYN scan beside the probe is %v, want %v", got, !direct)
-			}
-			close(probing)
-			waitSignal(t, next, "the second batch")
-			waitStatus(t, s, "done")
-		})
-	}
-}
-
-// Stop ends a direct L3 probe and the SYN scan that waits for it.
-func TestStopDuringDirectL3Probe(t *testing.T) {
+// The L3 probe of a secondary subnet starts beside a SYN scan, and the next
+// SYN scan beside the probe: a scan of every port takes minutes, and so does
+// the probe of many subnets.
+func TestL3ProbeAndSYNScansGoTogether(t *testing.T) {
 	s, p, l := phaseScanner(t)
-	nextHops = ownHops
-	p.hold[phaseOnLink] = make(chan struct{}) // until Stop
-	s.Start()
-	if !waitUntil(8*time.Second, func() bool { return p.count(phaseOnLink) == 1 }) {
-		t.Fatal("the L3 probe did not start")
+	var list []string
+	for i := range 230 {
+		list = append(list, hostIn(parseNet(t, "192.0.2.0/24"), 10+i))
 	}
-	before := l.batchCount()
-	s.Stop()
-	for _, fn := range []string{"run", "backgroundResolveNotes"} {
-		if !waitUntil(3*time.Second, func() bool { return countGoroutines("(*Scanner)."+fn+"(") == 0 }) {
-			t.Errorf("%s did not end after Stop", fn)
+	p.found[phaseARP] = list
+	probing, inSYN, release, next := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	p.hold[phaseOnLink], p.hold[phaseHarvest] = probing, make(chan struct{})
+	l.during = func(n int) {
+		switch n {
+		case 1:
+			close(inSYN)
+			<-release
+		case 2:
+			close(next)
 		}
 	}
-	if n := l.batchCount(); n != before {
-		t.Errorf("%d batches scanned after Stop, want none", n-before)
+	s.Start()
+	waitSignal(t, inSYN, "the first batch")
+	close(p.hold[phaseHarvest])
+	if !waitUntil(5*time.Second, func() bool { return p.count(phaseOnLink) == 1 }) {
+		t.Error("the probe waited for the SYN scan")
 	}
+	close(release)
+	waitSignal(t, next, "the second batch, beside the probe")
+	close(probing)
+	waitStatus(t, s, "done")
 }

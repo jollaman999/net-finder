@@ -147,13 +147,6 @@ type Scanner struct {
 	// service-scanned again when they are next queued.
 	noteForget map[string]bool
 
-	// directL3 keeps the scan phase's L3 probe of addresses the kernel
-	// reaches without a gateway apart from the IPv4 SYN scans: each address
-	// takes an entry of the neighbour table as each SYN-scanned host does,
-	// and a full table drops the packets of both. A SYN scan holds it for
-	// reading, so that no further one starts once the probe waits for it.
-	directL3 sync.RWMutex
-
 	// Count of in-flight background scan tasks (passive-discovery sweeps and
 	// periodic host/conflict reverification) surfaced in the UI status.
 	bgScanActive int
@@ -2073,13 +2066,6 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 			defer pass.clock.change(-1, 0)
 			return syn(parseIPs(targets), ports)
 		}
-		turn := func() (end func()) {
-			if version != 4 {
-				return func() {}
-			}
-			s.directL3.RLock()
-			return s.directL3.RUnlock
-		}
 		common := new(scanClock)
 		for start := 0; start < len(ips) && !bgStopped(); {
 			if start > 0 {
@@ -2088,16 +2074,13 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 				}
 			}
 			probesOut.makeRoom()
-			endTurn := turn()
 			n := neighWait.room(ips[start:], bg)
 			if n == 0 || bgStopped() {
-				endTurn()
 				break
 			}
 			step := ips[start : start+n]
 			start += len(step)
 			open, err := timed(common, step, hostname.TopPorts())
-			endTurn()
 			covered, missed := synScanMissed(step, err)
 			if len(missed) > 0 {
 				synFailed(missed, err)
@@ -2126,14 +2109,11 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 			}
 			batch := reached[start:min(start+noteBatchSize, len(reached))]
 			probesOut.makeRoom()
-			endTurn := turn()
 			if neighWait.room(batch, bg) == 0 || bgStopped() {
-				endTurn()
 				break
 			}
 			part := new(scanClock)
 			openMap, err := timed(part, batch, rest)
-			endTurn()
 			covered, missed := synScanMissed(batch, err)
 			if len(missed) > 0 {
 				synFailed(missed, err)
@@ -3051,36 +3031,7 @@ func (s *Scanner) probeRemoteSubnets(ctx context.Context, gen uint64, subnets []
 	}
 	s.bgScanBegin()
 	defer s.bgScanEnd()
-	if direct := s.directTargets(remote); len(direct) > 0 {
-		s.discoverRemoteAfter(ctx, gen, remote, func() (end func()) {
-			begin := time.Now()
-			s.directL3.Lock()
-			(&neighWaiter{}).room(direct, ctx.Done())
-			if waited := time.Since(begin); waited > time.Second {
-				logx.Infof("L3 probe waited %v for the service scan's SYNs: both take room in the kernel's neighbour table", waited.Round(time.Millisecond))
-			}
-			return s.directL3.Unlock
-		})
-		return
-	}
 	s.discoverRemote(ctx, gen, remote)
-}
-
-// directTargets returns the addresses of subnets the kernel sends to without
-// a gateway, resolving each itself.
-func (s *Scanner) directTargets(subnets []*net.IPNet) (direct []string) {
-	if s.iface == nil {
-		return nil
-	}
-	for _, sn := range subnets {
-		ips := netutil.ExpandCIDR(sn)
-		for i, hop := range nextHops(ips, s.localIP, s.iface.Index) {
-			if ip := ips[i].String(); hop == ip {
-				direct = append(direct, ip)
-			}
-		}
-	}
-	return direct
 }
 
 // Replaced in tests.
@@ -3091,7 +3042,6 @@ var (
 	routedSubnets = netutil.RoutedSubnets
 	l3ProbeStream = protocol.L3ProbeScanStream
 	harvestMACs   = protocol.HarvestRemoteMACs
-	nextHops      = netutil.NextHops
 )
 
 // discoverRemote finds the hosts of subnets the scanner has no address in.
@@ -3104,12 +3054,6 @@ var (
 // Once ctx is done neither sends anything more; what has answered by then is
 // still listed.
 func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.IPNet) {
-	s.discoverRemoteAfter(ctx, gen, remote, func() (end func()) { return func() {} })
-}
-
-// discoverRemoteAfter is discoverRemote that waits for turn before the L3
-// probe, and calls the end it returns after it.
-func (s *Scanner) discoverRemoteAfter(ctx context.Context, gen uint64, remote []*net.IPNet, turn func() (end func())) {
 	begin := time.Now()
 	if harvest := harvestTargets(remote, routedSubnets(s.iface.Name)); len(harvest) > 0 {
 		s.harvestRemoteMACs(ctx, gen, harvest)
@@ -3148,14 +3092,12 @@ func (s *Scanner) discoverRemoteAfter(ctx context.Context, gen uint64, remote []
 			}
 		}
 	}()
-	endTurn := turn()
 	l3ProbeStream(ctx, remote, s.localIP, 3*time.Second, func(ip string) {
 		mu.Lock()
 		pending = append(pending, ip)
 		answered++
 		mu.Unlock()
 	})
-	endTurn()
 	close(stop)
 	<-flusherDone
 	flush()

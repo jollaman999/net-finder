@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"context"
+	"maps"
 	"net"
 	"os"
 	"reflect"
@@ -45,8 +46,8 @@ func TestL3ProbeCallsOnAliveOncePerHost(t *testing.T) {
 // They are tried at once now, so it costs the timeout once.
 func TestL3ProbeTriesThePortsOfAnAddressAtOnce(t *testing.T) {
 	quiet := net.IPv4(127, 0, 0, 2)
-	dial, ping := l3Dial, icmpSweep
-	t.Cleanup(func() { l3Dial, icmpSweep = dial, ping })
+	dial, ping := l3Dial, icmpStart
+	t.Cleanup(func() { l3Dial, icmpStart = dial, ping })
 	l3Dial = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
 		select {
 		case <-time.After(timeout):
@@ -55,7 +56,7 @@ func TestL3ProbeTriesThePortsOfAnAddressAtOnce(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}
-	icmpSweep = func(context.Context, []net.IP, map[string]bool, time.Duration, func(string)) {}
+	icmpStart = noPing
 	start := time.Now()
 	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
 	if took := time.Since(start); took > 4*time.Second {
@@ -104,8 +105,7 @@ func countProbeTokens(t *testing.T) *atomic.Int64 {
 // Once one port of an address answers, the port goroutines still waiting for
 // a token give up without one. They used to take a token each and only then
 // see the address was done, so a live address cost all fifteen. As root the
-// ICMP sweep pings the loopback too, and when its reply comes first no port
-// probe takes a token at all.
+// loopback is pinged too, and the token may be the ping's.
 func TestL3ProbeLiveAddressTakesNoTokensAfterAnswer(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -125,20 +125,16 @@ func TestL3ProbeLiveAddressTakesNoTokensAfterAnswer(t *testing.T) {
 	}
 	got := tokens.Load()
 	t.Logf("a live address took %d probe tokens", got)
-	least := int64(1)
-	if os.Geteuid() == 0 {
-		least = 0
-	}
-	if got < least || got > 2 {
-		t.Fatalf("a live address took %d probe tokens, want %d to 2", got, least)
+	if got < 1 || got > 2 {
+		t.Fatalf("a live address took %d probe tokens, want 1 to 2", got)
 	}
 }
 
 // An address that answers nothing still gets every probe port, one token each.
 // The limited broadcast address fails each connect at once without a packet
-// leaving the host, and the ICMP sweep is stubbed so root sends no ping.
+// leaving the host, and the pings are stubbed so root sends none.
 func TestL3ProbeQuietAddressTakesATokenPerPort(t *testing.T) {
-	stubICMPSweep(t, func(context.Context, []net.IP, map[string]bool, time.Duration, func(string)) {})
+	stubICMP(t, noPing)
 	tokens := countProbeTokens(t)
 	quiet := net.IPv4(255, 255, 255, 255)
 	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
@@ -150,19 +146,29 @@ func TestL3ProbeQuietAddressTakesATokenPerPort(t *testing.T) {
 	}
 }
 
-// stubICMPSweep puts sweep in place of the raw-socket ICMP sweep.
-func stubICMPSweep(t *testing.T, sweep func(context.Context, []net.IP, map[string]bool, time.Duration, func(string))) {
+type (
+	pingFunc = func(context.Context, net.IP)
+	stopFunc = func(context.Context, time.Duration)
+)
+
+// stubICMP puts start in place of the raw-socket pings.
+func stubICMP(t *testing.T, start func(map[string]bool, func(string)) (pingFunc, stopFunc)) {
 	t.Helper()
-	orig := icmpSweep
-	icmpSweep = sweep
-	t.Cleanup(func() { icmpSweep = orig })
+	orig := icmpStart
+	icmpStart = start
+	t.Cleanup(func() { icmpStart = orig })
+}
+
+// noPing is startICMP without raw-socket privilege.
+func noPing(map[string]bool, func(string)) (pingFunc, stopFunc) {
+	return nil, func(context.Context, time.Duration) {}
 }
 
 // An ICMP echo reply stops the port goroutines of that address that are still
 // waiting for a token, as a TCP answer does. They used to wait on until each
 // took a token, so as root (where the ping answers first) a live address cost
 // all fifteen. Here every port goroutine is held waiting, then the stubbed
-// sweep marks the address alive, then the hold is let go: only a goroutine
+// ping marks the address alive, then the hold is let go: only a goroutine
 // that missed the answer takes a token.
 func TestL3ProbeICMPAnswerStopsWaitingPortProbes(t *testing.T) {
 	var entered, taken atomic.Int64
@@ -188,14 +194,19 @@ func TestL3ProbeICMPAnswerStopsWaitingPortProbes(t *testing.T) {
 	t.Cleanup(func() { probeAcquire = orig })
 
 	quiet := net.IPv4(192, 0, 2, 1) // TEST-NET-1; no goroutine gets to dial it
-	stubICMPSweep(t, func(_ context.Context, _ []net.IP, _ map[string]bool, _ time.Duration, markAlive func(string)) {
-		select {
-		case <-allWaiting:
-		case <-time.After(10 * time.Second):
-			t.Error("the port goroutines never all waited for a token")
-		}
-		markAlive(quiet.String())
-		close(release)
+	stubICMP(t, func(_ map[string]bool, markAlive func(string)) (pingFunc, stopFunc) {
+		answered := make(chan struct{})
+		go func() {
+			defer close(answered)
+			select {
+			case <-allWaiting:
+			case <-time.After(10 * time.Second):
+				t.Error("the port goroutines never all waited for a token")
+			}
+			markAlive(quiet.String())
+			close(release)
+		}()
+		return nil, func(context.Context, time.Duration) { <-answered }
 	})
 
 	alive := l3Probe(context.Background(), []net.IP{quiet}, 10*time.Millisecond, nil)
@@ -222,22 +233,39 @@ func fakeRoutes(t *testing.T, scanIface string, routes map[string]string) {
 	}))
 }
 
-// recordICMPTargets stubs the ICMP sweep and keeps the addresses it is given.
+// recordICMPTargets stubs the pings and returns the addresses they went to. A
+// port of an address is connected to only once it was pinged, or its refusal
+// could make the ping needless.
 func recordICMPTargets(t *testing.T) func() []string {
 	t.Helper()
 	var mu sync.Mutex
 	var got []string
-	stubICMPSweep(t, func(_ context.Context, targets []net.IP, _ map[string]bool, _ time.Duration, _ func(string)) {
+	pinged := func(ip string) bool {
 		mu.Lock()
 		defer mu.Unlock()
-		for _, ip := range targets {
+		return slices.Contains(got, ip)
+	}
+	_, stop := noPing(nil, nil)
+	stubICMP(t, func(map[string]bool, func(string)) (pingFunc, stopFunc) {
+		return func(_ context.Context, ip net.IP) {
+			mu.Lock()
+			defer mu.Unlock()
 			got = append(got, ip.String())
-		}
+		}, stop
 	})
+	dial := l3Dial
+	t.Cleanup(func() { l3Dial = dial })
+	l3Dial = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		host, _, _ := net.SplitHostPort(addr)
+		for i := 0; i < 600 && !pinged(host); i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
+		return dial(ctx, addr, timeout)
+	}
 	return func() []string {
 		mu.Lock()
 		defer mu.Unlock()
-		return append([]string(nil), got...)
+		return slices.Sorted(slices.Values(got))
 	}
 }
 
@@ -281,8 +309,9 @@ func TestL3ProbeKeepsAllWithoutScanInterface(t *testing.T) {
 // it was through every host; now nothing is sent once ctx is done, and what
 // answered before is still returned.
 func TestL3ProbeIPsStopsWithItsContext(t *testing.T) {
-	stubICMPSweep(t, func(_ context.Context, _ []net.IP, _ map[string]bool, _ time.Duration, markAlive func(string)) {
+	stubICMP(t, func(_ map[string]bool, markAlive func(string)) (pingFunc, stopFunc) {
 		markAlive("192.0.2.1")
+		return noPing(nil, nil)
 	})
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -333,7 +362,7 @@ func TestL3ProbeIPsStopsWithItsContext(t *testing.T) {
 	}
 }
 
-// fullConn stands in for the raw socket of the ping sweep. As the kernel does,
+// fullConn stands in for the raw socket of the pings. As the kernel does,
 // it holds the pings to addresses nobody has for a while and refuses any
 // further one with ENOBUFS once it holds room of them; the others are
 // answered.
@@ -388,8 +417,8 @@ func (c *fullConn) Close() error                    { return nil }
 
 // A host that answers only pings is found also when the pings before its own,
 // to addresses nobody has, fill the socket's send buffer. Every address is
-// pinged once, and a full buffer does not hold the sweep up after its end.
-func TestPingSweepWaitsForTheSendBuffer(t *testing.T) {
+// pinged once, and a full buffer does not hold a ping up after its context.
+func TestPingWaitsForTheSendBuffer(t *testing.T) {
 	conn := &fullConn{room: 20, pinged: map[string]int{}, replies: make(chan []byte, 200), from: make(chan net.Addr, 200),
 		silent: func(ip string) bool { return !strings.HasSuffix(ip, "0") }}
 	old := icmpListen
@@ -408,11 +437,15 @@ func TestPingSweepWaitsForTheSendBuffer(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var alive []string
-	runICMPSweep(context.Background(), targets, set, 100*time.Millisecond, func(ip string) {
+	ping, stop := startICMP(set, func(ip string) {
 		mu.Lock()
 		defer mu.Unlock()
 		alive = append(alive, ip)
 	})
+	for _, ip := range targets {
+		ping(context.Background(), ip)
+	}
+	stop(context.Background(), 100*time.Millisecond)
 	if !slices.Equal(alive, want) {
 		t.Errorf("answered: %v, want %v", alive, want)
 	}
@@ -435,8 +468,158 @@ func TestPingSweepWaitsForTheSendBuffer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	begin := time.Now()
-	runICMPSweep(ctx, targets, set, time.Minute, func(string) {})
+	ping, stop = startICMP(set, func(string) {})
+	ping(ctx, targets[0])
+	stop(ctx, time.Minute)
 	if took := time.Since(begin); took > 2*time.Second {
-		t.Errorf("the sweep ended %v after its context, want at once", took)
+		t.Errorf("the ping ended %v after its context, want at once", took)
 	}
+}
+
+// quietL3 stands in for a network where nothing answers: each connect lasts
+// until release is closed. It returns the addresses pinged or connected to.
+func quietL3(t *testing.T, release <-chan struct{}) (seen func() map[string]bool) {
+	t.Helper()
+	var mu sync.Mutex
+	got := map[string]bool{}
+	note := func(ip string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got[ip] = true
+	}
+	_, stop := noPing(nil, nil)
+	stubICMP(t, func(map[string]bool, func(string)) (pingFunc, stopFunc) {
+		return func(_ context.Context, ip net.IP) { note(ip.String()) }, stop
+	})
+	acquire, dial := probeAcquire, l3Dial
+	t.Cleanup(func() { probeAcquire, l3Dial = acquire, dial })
+	probeAcquire = func(ctx context.Context) error { return ctx.Err() }
+	l3Dial = func(ctx context.Context, addr string, _ time.Duration) (net.Conn, error) {
+		host, _, _ := net.SplitHostPort(addr)
+		note(host)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, os.ErrDeadlineExceeded
+	}
+	return func() map[string]bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(got)
+	}
+}
+
+// An address is pinged while its ports are probed, not in a sweep ahead of
+// them: on this link each address takes room in the kernel's neighbour table,
+// so no more are asked for at once than there are workers.
+func TestL3ProbePingsAnAddressWithItsPorts(t *testing.T) {
+	release := make(chan struct{})
+	seen := quietL3(t, release)
+	var ips []net.IP
+	for i := range 200 {
+		ips = append(ips, net.IPv4(192, 0, 2, byte(1+i)))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		L3ProbeIPs(context.Background(), ips, 10*time.Millisecond)
+	}()
+	for i := 0; i < 100 && len(seen()) < 64; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(seen()); n != 64 {
+		t.Errorf("%d addresses asked for at once, want the 64 of the workers", n)
+	}
+	close(release)
+	<-done
+	if n := len(seen()); n != len(ips) {
+		t.Errorf("%d addresses asked for in all, want %d", n, len(ips))
+	}
+}
+
+// The L3 probe goes on to the next addresses only once there is room for them
+// in the kernel's neighbour table beside those being probed, and a stop while
+// it waits probes no further one.
+func TestL3ProbeWaitsForNeighborRoom(t *testing.T) {
+	wait := l3Wait
+	t.Cleanup(func() { l3Wait = wait })
+	var ips []net.IP
+	for i := range 200 {
+		ips = append(ips, net.IPv4(198, 51, 100, byte(1+i)))
+	}
+	run := func(ctx context.Context) chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			L3ProbeIPs(ctx, ips, 10*time.Millisecond)
+		}()
+		return done
+	}
+	ended := func(t *testing.T, done chan struct{}) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the probe did not end")
+		}
+	}
+
+	t.Run("beside those being probed", func(t *testing.T) {
+		held := make(chan struct{})
+		seen := quietL3(t, held)
+		var asked atomic.Int64
+		counted := make(chan struct{})
+		l3Wait = func(_ *netutil.NeighborWait, _ context.Context, next []net.IP, others func() []net.IP) {
+			at := asked.Add(int64(len(next)))
+			if at != 80 {
+				return
+			}
+			for i := 0; i < 300 && len(others()) != 64; i++ {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if n := len(others()); n != 64 {
+				t.Errorf("%d addresses named as being probed, want the 64 of the workers", n)
+			}
+			close(counted)
+		}
+		done := run(context.Background())
+		select {
+		case <-counted:
+		case <-time.After(3 * time.Second):
+			t.Error("room was not asked for the 65th address on")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if n, at := len(seen()), asked.Load(); n != 64 || at != 80 {
+			t.Errorf("%d addresses probed and room asked for %d, want 64 and 80 while the workers are busy", n, at)
+		}
+		close(held)
+		ended(t, done)
+		if n, at := len(seen()), asked.Load(); n != len(ips) || at != int64(len(ips)) {
+			t.Errorf("%d addresses probed and room asked for %d in all, want %d", n, at, len(ips))
+		}
+	})
+	t.Run("stopped", func(t *testing.T) {
+		free := make(chan struct{})
+		close(free)
+		seen := quietL3(t, free)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		l3Wait = func(_ *netutil.NeighborWait, ctx context.Context, _ []net.IP, _ func() []net.IP) {
+			if calls++; calls > 1 {
+				<-ctx.Done()
+			}
+		}
+		done := run(ctx)
+		for i := 0; i < 200 && len(seen()) < 16; i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		ended(t, done)
+		if n := len(seen()); n != 16 {
+			t.Errorf("%d addresses probed, want the 16 there was room for", n)
+		}
+	})
 }

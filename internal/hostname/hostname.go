@@ -70,9 +70,41 @@ var scanZone string
 // SetScanZone records the scanning interface's name for link-local IPv6 dialling.
 func SetScanZone(iface string) { scanZone = iface }
 
+// nameRoomKey is the context key of a lookup worker's nameRoom.
+type nameRoomKey struct{}
+
+// nameRoom is what one lookup worker knows of the room in the kernel's
+// neighbour tables, one for each IP version.
+type nameRoom struct{ v4, v6 netutil.NeighborWait }
+
+func newNameRoom() *nameRoom {
+	return &nameRoom{v4: netutil.NeighborWait{What: "name lookup"}, v6: netutil.NeighborWait{What: "name lookup"}}
+}
+
+// nameWait holds a lookup back until there is room for next in the kernel's
+// neighbour table. A variable so tests can stand in for the table.
+var nameWait = (*netutil.NeighborWait).Wait
+
 // firstContact runs before the first packet a lookup sends to the host
-// itself, so the kernel's ARP request for it stays within -arp-rate.
-var firstContact = func(ip string) { netutil.PaceKernelARP(net.ParseIP(ip), scanZone) }
+// itself. The kernel drops that packet while its neighbour table has no room
+// for the host, and its ARP request for the host has to stay within -arp-rate.
+// It reports whether ctx is still going on.
+func firstContact(ctx context.Context, ip string) bool {
+	addr := net.ParseIP(ip)
+	if room, ok := ctx.Value(nameRoomKey{}).(*nameRoom); ok && addr != nil {
+		w := &room.v4
+		if addr.To4() == nil {
+			w = &room.v6
+		}
+		// The other workers are few beside what the wait leaves free.
+		nameWait(w, ctx, []net.IP{addr}, func() []net.IP { return nil })
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	netutil.PaceKernelARP(addr, scanZone)
+	return true
+}
 
 // dialTarget builds the address to dial for a scanned host. A link-local IPv6
 // address needs its interface appended ("fe80::1%eth0"); connecting without one
@@ -91,9 +123,11 @@ func dialTarget(ip, port string) string {
 // until one gives a name. A variable so tests can send nothing.
 var nameMethods = []func(ctx context.Context, ip string) string{
 	resolveDNSPTR,
-	func(_ context.Context, ip string) string {
+	func(ctx context.Context, ip string) string {
 		// NetBIOS is the first packet to the host itself.
-		firstContact(ip)
+		if !firstContact(ctx, ip) {
+			return ""
+		}
 		return resolveNetBIOS(ip)
 	},
 	func(_ context.Context, ip string) string { return resolveMDNS(ip) },
@@ -138,6 +172,7 @@ func ResolveHostnames(ctx context.Context, ips []string) []models.HostnameEntry 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			ctx := context.WithValue(ctx, nameRoomKey{}, newNameRoom())
 			for ip := range ch {
 				if ctx.Err() != nil {
 					return

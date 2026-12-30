@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,13 +36,11 @@ var l3Dial = func(ctx context.Context, addr string, timeout time.Duration) (net.
 	return d.DialContext(ctx, "tcp", addr)
 }
 
-// icmpSweep pings the targets and marks those that reply alive, returning once
-// the replies had time to arrive or ctx is done. A variable so tests can stand
-// in for the raw socket.
-var icmpSweep = runICMPSweep
+// icmpStart is startICMP. A variable so tests can stand in for the pings.
+var icmpStart = startICMP
 
-// icmpListen opens the raw socket of the ping sweep. A variable so tests can
-// stand in for it.
+// icmpListen opens the raw socket of the pings. A variable so tests can stand
+// in for it.
 var icmpListen = func() (net.PacketConn, error) {
 	return icmp.ListenPacket("ip4:icmp", "0.0.0.0")
 }
@@ -49,6 +48,13 @@ var icmpListen = func() (net.PacketConn, error) {
 // pingRetryWait is how long a ping the full send buffer refused waits before
 // it is tried again.
 const pingRetryWait = 20 * time.Millisecond
+
+// l3Chunk is how many addresses the L3 probe goes on to at a time.
+const l3Chunk = 16
+
+// l3Wait holds the L3 probe back until there is room for next in the kernel's
+// neighbour table. A variable so tests can stand in for the table.
+var l3Wait = (*netutil.NeighborWait).Wait
 
 // addrProbe is the port probing of one address: the ctx its port goroutines
 // wait and dial with, and how many workers share it (an address listed twice
@@ -61,7 +67,7 @@ type addrProbe struct {
 
 // L3ProbeScanStream discovers live hosts in routed (non-attached) subnets
 // using normal L3 traffic from our real source IP - TCP connects plus a
-// best-effort ICMP echo sweep. It never forges a source address, so it is
+// best-effort ICMP echo each. It never forges a source address, so it is
 // indistinguishable from ordinary client traffic and does not trip
 // DAI/port-security. All sends are globally rate-limited. Returns the set of
 // alive IPs (MAC is unknowable across a router), and calls onAlive (when not
@@ -82,7 +88,7 @@ func L3ProbeScanStream(ctx context.Context, subnets []*net.IPNet, localIP net.IP
 }
 
 // L3ProbeIPs probes a specific set of IPs for liveness via routed TCP connects
-// and a best-effort ICMP echo sweep, from our real source IP. Used both for
+// and a best-effort ICMP echo each, from our real source IP. Used both for
 // initial remote discovery and for cheap re-verification of known remote hosts.
 // Once ctx is done no further probe is sent and it returns what has answered
 // so far.
@@ -133,22 +139,21 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 		}
 	}
 
-	// Best-effort ICMP echo sweep, run concurrently with the TCP probes.
-	var icmpWg sync.WaitGroup
-	icmpWg.Add(1)
-	go func() {
-		defer icmpWg.Done()
-		icmpSweep(ctx, targets, targetSet, timeout, markAlive)
-	}()
+	ping, stopICMP := icmpStart(targetSet, markAlive)
 
-	// TCP connect probes: a worker pool over the addresses, and on each
-	// address all the ports at once. Most addresses of a routed subnet are
-	// empty and answer nothing, so trying the ports one after another spent
-	// the timeout fifteen times an address and kept the probe well under the
-	// rate it may use. Every connection still takes a token of the global
-	// limit, and once a port or the ping answers the rest are given up.
+	// A worker pool over the addresses, and on each address the ping and all
+	// the TCP ports at once. Most addresses of a routed subnet are empty and
+	// answer nothing, so trying the ports one after another spent the timeout
+	// fifteen times an address and kept the probe well under the rate it may
+	// use. Every probe still takes a token of the global limit, and once a
+	// port or the ping answers the rest are given up.
+	//
+	// The ping goes along with the ports of its address, not in a sweep of
+	// its own: on this link the kernel keeps an entry in its neighbour table,
+	// which has room for about a thousand, for every address being tried, and
+	// a sweep adds hundreds to those of the workers.
 	tcpTimeout := 1 * time.Second
-	jobs := make(chan net.IP, 256)
+	jobs := make(chan net.IP)
 	var wg sync.WaitGroup
 	workers := 64
 	isAlive := func(ip string) bool {
@@ -176,6 +181,15 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 				p.refs++
 				mu.Unlock()
 				var ports sync.WaitGroup
+				if ping != nil {
+					ports.Add(1)
+					go func() {
+						defer ports.Done()
+						if probeAcquire(p.ctx) == nil && !isAlive(ipStr) && !netutil.Excluded(ip) {
+							ping(p.ctx, ip)
+						}
+					}()
+				}
 				for _, port := range l3ProbePorts {
 					ports.Add(1)
 					go func(port int) {
@@ -209,8 +223,21 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 			}
 		}()
 	}
+	probed := func() []net.IP {
+		mu.Lock()
+		defer mu.Unlock()
+		ips := make([]net.IP, 0, len(probing)+l3Chunk)
+		for ip := range probing {
+			ips = append(ips, net.ParseIP(ip))
+		}
+		return ips
+	}
+	room := netutil.NeighborWait{What: "L3 probe"}
 feed:
-	for _, ip := range targets {
+	for i, ip := range targets {
+		if i%l3Chunk == 0 {
+			l3Wait(&room, ctx, targets[i:min(i+l3Chunk, len(targets))], probed)
+		}
 		select {
 		case jobs <- ip:
 		case <-ctx.Done():
@@ -218,20 +245,24 @@ feed:
 		}
 	}
 	close(jobs)
+	if room.Waited > time.Second {
+		logx.Infof("L3 probe waited %v in all for room in the kernel's neighbour table", room.Waited.Round(time.Millisecond))
+	}
 	wg.Wait()
-	icmpWg.Wait()
+	stopICMP(ctx, timeout)
 
 	return alive
 }
 
-// runICMPSweep is the ICMP echo sweep of l3Probe. It needs raw-socket
-// privilege and does nothing without it. Only replies from targetSet count.
-func runICMPSweep(ctx context.Context, targets []net.IP, targetSet map[string]bool, timeout time.Duration, markAlive func(ip string)) {
+// startICMP opens the raw socket for pings and marks the addresses of
+// targetSet that reply alive. ping sends one to ip, and stop returns once the
+// replies had timeout to arrive or ctx is done. Without raw-socket privilege
+// ping is nil.
+func startICMP(targetSet map[string]bool, markAlive func(ip string)) (ping func(ctx context.Context, ip net.IP), stop func(ctx context.Context, timeout time.Duration)) {
 	c, err := icmpListen()
 	if err != nil {
-		return
+		return nil, func(context.Context, time.Duration) {}
 	}
-	defer c.Close()
 	id := os.Getpid() & 0xffff
 
 	// Reader: mark echo-reply sources alive until icmpDone.
@@ -267,20 +298,15 @@ func runICMPSweep(ctx context.Context, targets []net.IP, targetSet map[string]bo
 		}
 	}()
 
-	for i, ip := range targets {
-		if netutil.Excluded(ip) {
-			continue
-		}
-		if netutil.ProbeAcquireContext(ctx) != nil {
-			break
-		}
+	var seq atomic.Uint32
+	ping = func(ctx context.Context, ip net.IP) {
 		wm := icmp.Message{
 			Type: ipv4.ICMPTypeEcho, Code: 0,
-			Body: &icmp.Echo{ID: id, Seq: i & 0xffff, Data: []byte("net-finder")},
+			Body: &icmp.Echo{ID: id, Seq: int(seq.Add(1)-1) & 0xffff, Data: []byte("net-finder")},
 		}
 		b, err := wm.Marshal(nil)
 		if err != nil {
-			continue
+			return
 		}
 		// A ping to an address on this link that nobody has stays in the
 		// socket's send buffer until the kernel gives up resolving it, three
@@ -289,12 +315,14 @@ func runICMPSweep(ctx context.Context, targets []net.IP, targetSet map[string]bo
 		for {
 			_, err := c.WriteTo(b, &net.IPAddr{IP: ip})
 			if !errors.Is(err, syscall.ENOBUFS) || !sleepContext(ctx, pingRetryWait) {
-				break
+				return
 			}
 		}
 	}
-	// Give replies time to arrive, then stop the reader.
-	sleepContext(ctx, timeout)
-	close(icmpDone)
-	<-readerDone
+	return ping, func(ctx context.Context, timeout time.Duration) {
+		sleepContext(ctx, timeout)
+		close(icmpDone)
+		<-readerDone
+		c.Close()
+	}
 }

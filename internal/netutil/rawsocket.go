@@ -200,15 +200,46 @@ func NeighborRoom(ips []net.IP) int {
 	if len(ips) == 0 {
 		return 0
 	}
-	family := byte(unix.AF_INET)
-	if ips[0].To4() == nil {
-		family = unix.AF_INET6
-	}
+	family := neighborFamily(ips[0])
 	msgs, err := neighborDump(family)
 	if err != nil {
 		return len(ips)
 	}
 	return neighborRoom(ips, heldNeighbors(msgs), neighborLimit(family))
+}
+
+// NeighborsFit reports whether the kernel's neighbour table can take in all
+// of ips, addresses of one family, now and still have room for spare more
+// hosts (a quarter of the table at most) beside the quarter NeighborRoom
+// leaves to the machine. Those that have an entry take no room. It is true
+// when the table cannot be read.
+func NeighborsFit(ips []net.IP, spare int) bool {
+	if len(ips) == 0 {
+		return true
+	}
+	family := neighborFamily(ips[0])
+	msgs, err := neighborDump(family)
+	if err != nil {
+		return true
+	}
+	return neighborsFit(ips, spare, heldNeighbors(msgs), neighborLimit(family))
+}
+
+func neighborsFit(ips []net.IP, spare int, held map[string]bool, limit int) bool {
+	need := 0
+	for _, ip := range ips {
+		if !held[ip.String()] {
+			need++
+		}
+	}
+	return need == 0 || need+len(held)+min(spare, limit/4) <= limit-limit/4
+}
+
+func neighborFamily(ip net.IP) byte {
+	if ip.To4() == nil {
+		return unix.AF_INET6
+	}
+	return unix.AF_INET
 }
 
 func neighborRoom(ips []net.IP, held map[string]bool, limit int) int {

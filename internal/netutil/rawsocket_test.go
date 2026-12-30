@@ -134,3 +134,42 @@ func TestNeighborRoom(t *testing.T) {
 		}
 	}
 }
+
+// NeighborsFit leaves the machine a quarter of the table and the spare the
+// caller asks for, itself a quarter at most, and counts no address twice that
+// has an entry already.
+func TestNeighborsFit(t *testing.T) {
+	ip := func(i int) net.IP { return net.IPv4(198, 18, byte(i>>8), byte(i)) }
+	held := func(n int) map[string]bool {
+		m := map[string]bool{}
+		for i := range n {
+			m[ip(i).String()] = true
+		}
+		return m
+	}
+	ips := func(from, n int) (out []net.IP) {
+		for i := range n {
+			out = append(out, ip(from+i))
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name        string
+		ips         []net.IP
+		spare, held int
+		limit       int
+		want        bool
+	}{
+		{"the last that fits", ips(5000, 16), 128, 624, 1024, true},
+		{"one too many", ips(5000, 17), 128, 624, 1024, false},
+		{"held already", ips(0, 640), 128, 1000, 1024, true},
+		{"part of them held", ips(624, 32), 128, 640, 1024, false},
+		{"no spare", ips(5000, 16), 0, 752, 1024, true},
+		{"small table", ips(5000, 16), 128, 48, 128, true},
+		{"small table full", ips(5000, 17), 128, 48, 128, false},
+	} {
+		if got := neighborsFit(c.ips, c.spare, held(c.held), c.limit); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
