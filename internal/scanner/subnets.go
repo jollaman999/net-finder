@@ -123,6 +123,8 @@ type Subnets struct {
 // to find.
 func FindSubnets(iface *net.Interface, v4, v6 bool, given string, listen time.Duration) Subnets {
 	var found Subnets
+	link, err := netutil.ReadLink(iface.Name)
+	found.own = ownIPs(link)
 	if given != "" {
 		found.given = true
 		if v4 {
@@ -133,12 +135,10 @@ func FindSubnets(iface *net.Interface, v4, v6 bool, given string, listen time.Du
 		}
 		return found
 	}
-	link, err := netutil.ReadLink(iface.Name)
 	if err != nil {
 		logx.Warnf("Failed to read the addresses of %s: %v", iface.Name, err)
 		return found
 	}
-	found.own = ownIPs(link)
 	if v4 {
 		addrs := link.SubnetsV4()
 		netutil.WarnTooWide(addrs)
@@ -234,11 +234,12 @@ func (s *Scanner) SetSubnets(found Subnets) {
 	s.subnetsV6Mu.Lock()
 	s.family6.info = found.info6
 	s.subnetsV6Mu.Unlock()
+	s.ownAddrs.Store(&found.own)
+	s.readMachineMACs()
 	if found.given {
 		s.onlyGiven = true
 		return
 	}
-	s.ownAddrs.Store(&found.own)
 	s.follow4 = s.mode() != models.IPModeIPv6
 	s.follow6 = s.mode() != models.IPModeIPv4
 }
@@ -550,6 +551,9 @@ func (s *Scanner) matchSubnets(link netutil.LinkState, atOnce bool) (again time.
 	if len(gone) > 0 || len(changes[0].added)+len(changes[1].added) > 0 {
 		s.updateLeftScan()
 		s.leaveSubnetsLocked(gone)
+	}
+	if bg != nil {
+		s.listSelfLocked()
 	}
 	s.state.Mu.Unlock()
 

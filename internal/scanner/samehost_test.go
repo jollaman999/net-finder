@@ -178,7 +178,7 @@ func TestClassifyConflictsSameHostVerdict(t *testing.T) {
 		{IP: "192.0.2.21", MACs: []string{"02:00:00:00:21:01", "06:00:00:00:21:02"}, SameHost: protocol.SameHostDifferent},
 		{IP: "192.0.2.22", MACs: []string{"0a:00:00:00:22:01", "0e:00:00:00:22:02"}, SameHost: protocol.SameHostUnknown},
 	}
-	classifyConflicts(conflicts, nil)
+	classifyConflicts(conflicts, nil, nil)
 	want := [][2]string{{"likely", "same_host"}, {"conflict", ""}, {"likely", "all_laa"}}
 	for i, c := range conflicts {
 		if c.Kind != want[i][0] || c.Reason != want[i][1] {

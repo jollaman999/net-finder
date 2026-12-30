@@ -432,7 +432,7 @@ func TestStoppedReverifyKeepsTheConflictKind(t *testing.T) {
 				{IP: "192.0.2.61", MAC: b, IPVersion: 4},
 			}
 			s.state.Conflicts = []models.ConflictEntry{{IP: "192.0.2.60", MACs: []string{a, b}}}
-			classifyConflicts(s.state.Conflicts, s.state.Hosts)
+			classifyConflicts(s.state.Conflicts, s.state.Hosts, nil)
 			s.state.Mu.Unlock()
 
 			ctx, cancel := stopContext(bg)

@@ -215,7 +215,7 @@ func (s *Scanner) sameHostQueue(ips []string) {
 // in place and queues the checks they need. The caller holds state.Mu.
 func (s *Scanner) classifyLocked(conflicts []models.ConflictEntry, hosts []models.HostEntry) {
 	s.sameHostQueue(s.sameHostSync(conflicts, s.ssh.opened, s.sshSeenByLocked(conflicts)))
-	classifyConflicts(conflicts, hosts)
+	classifyConflicts(conflicts, hosts, s.isSelfAt)
 }
 
 // sshSeenByLocked returns the SSH targets that see the address of each

@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bytes"
 	"context"
 	crand "crypto/rand"
 	"encoding/binary"
@@ -412,11 +411,7 @@ func ReprobeRemoteIPs(ctx context.Context, iface *net.Interface, subnets []*net.
 		readARPResponses(sock, result, done)
 	}()
 	answered := func(ip net.IP, but net.HardwareAddr) bool {
-		result.Mu.Lock()
-		defer result.Mu.Unlock()
-		return slices.ContainsFunc(result.Entries[ip.String()], func(m net.HardwareAddr) bool {
-			return !bytes.Equal(m, but)
-		})
+		return result.heardFromOther(ip, but, iface.HardwareAddr)
 	}
 
 	func() {

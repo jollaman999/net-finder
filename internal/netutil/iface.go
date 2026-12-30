@@ -728,3 +728,15 @@ func SortCIDRStrings(cidrs []string) {
 		return onesA < onesB
 	})
 }
+
+// InterfaceMACs returns the MACs of the machine's interfaces, in lower case.
+func InterfaceMACs() map[string]bool {
+	macs := make(map[string]bool)
+	ifaces, _ := net.Interfaces()
+	for _, i := range ifaces {
+		if len(i.HardwareAddr) > 0 {
+			macs[i.HardwareAddr.String()] = true
+		}
+	}
+	return macs
+}

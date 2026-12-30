@@ -45,8 +45,12 @@ type Scanner struct {
 	// the routing table. Set by SetSubnets, before Start.
 	onlyGiven        bool
 	follow4, follow6 bool
-	ownAddrs         atomic.Pointer[[]net.IP] // see senderAddrs
-	times            subnetTimes
+	ownAddrs         atomic.Pointer[[]net.IP] // all of the interface's, see senderAddrs and isSelf
+	// machineMACs are the MACs of all interfaces of this machine, read by
+	// readMachineMACs from interfaceMACs, which tests replace.
+	machineMACs   atomic.Pointer[map[string]bool]
+	interfaceMACs func() map[string]bool
+	times         subnetTimes
 	// linkMu lets one matchLink run at a time. It is taken before the others.
 	linkMu sync.Mutex
 	// limits says which addresses have left the scan with their subnet, nil
@@ -262,6 +266,7 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 	s.sameHost.init()
 	s.sameHost.check = s.probeSameHost
 	s.routes = netutil.RoutedSubnets
+	s.interfaceMACs = netutil.InterfaceMACs
 	s.readLink = netutil.ReadLink
 	s.watchLink = netutil.WatchLink
 	s.times = defaultSubnetTimes
@@ -1052,55 +1057,6 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	go s.reverifyLoop(gen, bg)
 }
 
-// isSelf reports whether ip is one of the scan interface's own addresses.
-func (s *Scanner) isSelf(ip string) bool {
-	addr := net.ParseIP(ip)
-	if addr == nil {
-		return false
-	}
-	for _, own := range []net.IP{s.localIP, s.localIPv6, s.linkLocalIPv6} {
-		if own != nil && own.Equal(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-// selfHost returns the scanner's own host entry for IP version v, or false
-// when it has no address of that version inside a scanned subnet. The
-// scanner does not answer its own ARP or NDP probes, so without this it is
-// missing from the host list it shows. Of the IPv6 addresses the global one
-// is used when there is one, as the NDP results drop a host's link-local
-// address when it has a global one. Its vendor is what is known without
-// asking online; the caller looks the rest up as for the hosts it lists.
-func (s *Scanner) selfHost(v int) (models.HostEntry, bool) {
-	ip := s.localIP
-	if v == 6 {
-		ip = s.localIPv6
-		if ip == nil {
-			ip = s.linkLocalIPv6
-		}
-	}
-	if ip == nil || s.localMAC == nil {
-		return models.HostEntry{}, false
-	}
-	subnet := s.findSubnet(ip)
-	if subnet == "" {
-		return models.HostEntry{}, false
-	}
-	vendor := "Unknown"
-	if db := s.ouiDB(); db != nil {
-		vendor, _ = db.LookupCached(s.localMAC)
-	}
-	return models.HostEntry{
-		IP:        ip.String(),
-		MAC:       s.localMAC.String(),
-		Vendor:    vendor,
-		Subnet:    subnet,
-		IPVersion: v,
-	}, true
-}
-
 // arpAnswered is how many addresses answered an ARP scan.
 func arpAnswered(result *protocol.ARPResult) int {
 	result.Mu.Lock()
@@ -1113,8 +1069,10 @@ func arpAnswered(result *protocol.ARPResult) int {
 // Vendors only an online lookup knows are listed as Unknown and looked up in
 // the background, and the mails wait for them.
 func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
+	s.readMachineMACs()
 	result.Mu.Lock()
 	defer result.Mu.Unlock()
+	s.claimSelf(result.Entries)
 
 	var hosts []models.HostEntry
 	var conflicts []models.ConflictEntry
@@ -1168,8 +1126,8 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 
 		hosts = append(hosts, host)
 	}
-	alertHosts := hosts
-	if self, ok := s.selfHost(4); ok {
+	alertHosts := s.notSelf(hosts)
+	for _, self := range s.selfHosts(4) {
 		if _, found := result.Entries[self.IP]; !found {
 			hosts = append(hosts, self)
 		}
@@ -1194,7 +1152,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 	seenBy := s.sshSeenByLocked(conflicts)
 	s.state.Mu.RUnlock()
 	unchecked := s.sameHostSync(conflicts, nil, seenBy)
-	classifyConflicts(conflicts, sorted)
+	classifyConflicts(conflicts, sorted, s.isSelfAt)
 	// Send alerts for discovered hosts (the scanner itself is not one), and
 	// only for genuine conflicts, not VIP/bond/SDN patterns.
 	mail := sshChanges{added: alertHosts, conflicts: filterRealConflicts(conflicts)}
@@ -1207,7 +1165,7 @@ func (s *Scanner) processARPResults(gen uint64, result *protocol.ARPResult) {
 		// host an SSH target sees stays too, and keeps its sources.
 		var keep []models.HostEntry
 		for _, h := range s.state.Hosts {
-			if _, scanned := result.Entries[h.IP]; h.IPVersion != 4 || (!scanned && (h.MAC == "" || netutil.ExcludedHost(h.IP, h.MAC) || len(h.Sources) > 0)) {
+			if _, scanned := ipIndex[h.IP]; h.IPVersion != 4 || (!scanned && (h.MAC == "" || netutil.ExcludedHost(h.IP, h.MAC) || len(h.Sources) > 0)) {
 				keep = append(keep, h)
 			}
 		}
@@ -2661,9 +2619,9 @@ func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[st
 		if !netutil.SweepableIPv4(ip) {
 			continue
 		}
-		// Skip our own IP and any traffic sourced from our own MAC
+		// Skip our own IPs and any traffic sourced from our own MAC
 		// (e.g. the synthesized source IPs we emit while sweeping).
-		if s.localIP != nil && ip.Equal(s.localIP) {
+		if s.isSelfIP(ip) {
 			continue
 		}
 		if macStr == localMACStr {
@@ -3194,7 +3152,8 @@ func (s *Scanner) mergeL3IPs(gen uint64, ips []string) []models.HostEntry {
 	var hosts []models.HostEntry
 	for _, ipStr := range ips {
 		ip := net.ParseIP(ipStr)
-		if ip == nil || ip.To4() == nil {
+		// The kernel answers for our own addresses itself.
+		if ip == nil || ip.To4() == nil || s.isSelfIP(ip) {
 			continue
 		}
 		hosts = append(hosts, models.HostEntry{
@@ -3219,7 +3178,9 @@ func (s *Scanner) mergeL3IPs(gen uint64, ips []string) []models.HostEntry {
 // the existing state additively (unlike processARPResults, which rebuilds the
 // whole IPv4 host list). Only newly-added entries trigger alerts.
 func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
+	s.readMachineMACs()
 	result.Mu.Lock()
+	s.claimSelf(result.Entries)
 	var hosts []models.HostEntry
 	var conflicts []models.ConflictEntry
 	vendors, unknown := s.scanVendors(result.Entries, false)
@@ -3281,7 +3242,7 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 		}
 		realAdded = s.reclassifyLocked(addedIPs)
 	}
-	m := s.queueSSHMailLocked(sshChanges{added: addedHosts, conflicts: realAdded})
+	m := s.queueSSHMailLocked(sshChanges{added: s.notSelf(addedHosts), conflicts: realAdded})
 	s.state.Mu.Unlock()
 
 	s.lookupScanVendors(gen, ips, unknown, m)
@@ -3332,8 +3293,7 @@ func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[
 			continue
 		}
 		// Skip our own addresses and traffic sourced from our own MAC.
-		if (s.localIPv6 != nil && ip.Equal(s.localIPv6)) ||
-			(s.linkLocalIPv6 != nil && ip.Equal(s.linkLocalIPv6)) {
+		if s.isSelfIP(ip) {
 			continue
 		}
 		if macStr == localMACStr {
@@ -3437,7 +3397,9 @@ func (s *Scanner) sweepV6(gen uint64, bg <-chan struct{}) {
 // newly-added hosts trigger alerts. Link-local addresses are skipped when the
 // same MAC already has a global address.
 func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
+	s.readMachineMACs()
 	result.Mu.Lock()
+	s.claimSelf(result.Entries)
 	globalMACs := make(map[string]bool)
 	for ipStr, macs := range result.Entries {
 		ip := net.ParseIP(ipStr)
@@ -3492,7 +3454,7 @@ func (s *Scanner) mergeNDPResult(gen uint64, result *protocol.NDPResult) {
 	}
 	s.answeredIn(6, ipsOf(hosts))
 	added := s.addHostsLocked(hosts)
-	m := s.queueSSHMailLocked(sshChanges{added: added})
+	m := s.queueSSHMailLocked(sshChanges{added: s.notSelf(added)})
 	s.state.Mu.Unlock()
 
 	s.lookupScanVendors(gen, hostIPs(added), unknown, m)
@@ -3610,20 +3572,34 @@ func (s *Scanner) addConflictsLocked(conflicts []models.ConflictEntry) []models.
 //
 // A genuine accidental collision - two unrelated global-vendor MACs, appearing on
 // a single IP with no repeated pattern - keeps kind "conflict".
-func classifyConflicts(conflicts []models.ConflictEntry, hosts []models.HostEntry) {
+//
+// The scanner's own MAC in a conflict on one of its own addresses (selfAt,
+// nil for none) is no such signal at another: it is known to be the scanner,
+// however many addresses it has, and the other device to be another.
+func classifyConflicts(conflicts []models.ConflictEntry, hosts []models.HostEntry, selfAt func(ip, mac string) bool) {
 	if len(conflicts) == 0 {
 		return
 	}
 
+	// At an address of ours the pair says nothing: we know our own side of it.
+	atSelf := func(ip string, macs []string) bool {
+		return selfAt != nil && slices.ContainsFunc(macs, func(m string) bool { return selfAt(ip, m) })
+	}
 	macIPs := make(map[string]map[string]bool)    // mac -> set of IPs
 	ouiSetIPs := make(map[string]map[string]bool) // sorted OUI-set -> set of IPs
 	for _, c := range conflicts {
 		macs := lowerMACs(c.MACs)
 		for _, m := range macs {
+			if selfAt != nil && selfAt(c.IP, m) {
+				continue
+			}
 			if macIPs[m] == nil {
 				macIPs[m] = make(map[string]bool)
 			}
 			macIPs[m][c.IP] = true
+		}
+		if atSelf(c.IP, macs) {
+			continue
 		}
 		key := ouiSetKey(macs)
 		if ouiSetIPs[key] == nil {
@@ -3659,6 +3635,9 @@ func classifyConflicts(conflicts []models.ConflictEntry, hosts []models.HostEntr
 		}
 		sharedMAC := false
 		for _, m := range macs {
+			if selfAt != nil && selfAt(c.IP, m) {
+				continue
+			}
 			if len(macIPs[m]) > 1 {
 				sharedMAC = true
 				break
@@ -3673,7 +3652,7 @@ func classifyConflicts(conflicts []models.ConflictEntry, hosts []models.HostEntr
 				break
 			}
 		}
-		sharedPair := len(ouiSetIPs[ouiSetKey(macs)]) > 1
+		sharedPair := !atSelf(c.IP, macs) && len(ouiSetIPs[ouiSetKey(macs)]) > 1
 
 		allLAA, anyNeutron := true, false
 		for _, m := range macs {
@@ -4265,6 +4244,9 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 		return
 	}
 	s.scanAnsweredSetLocked(currentMACs)
+	if !cut {
+		s.claimSelfConflictsLocked(currentMACs, ips)
+	}
 
 	// Update miss counts for IPv4 hosts and decide removals
 	var removeHost map[string]bool
@@ -4634,6 +4616,13 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 		backoff.ok("ARP monitor")
 		s.watched(4, gen, begin)
 
+		if len(alerts) > 0 {
+			s.readMachineMACs()
+			alerts = slices.DeleteFunc(alerts, func(a models.ARPSpoofAlert) bool {
+				return a.AlertType == "spoof" && s.isSelfAt(a.IP, a.NewMAC)
+			})
+		}
+
 		// Passively learn newly-appeared hosts and subnets from observed traffic.
 		s.ingestObserved(gen, bg, observed, baseline)
 
@@ -4741,8 +4730,10 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 
 // processNDPResults converts NDPResult into Hosts (IPv6)
 func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
+	s.readMachineMACs()
 	result.Mu.Lock()
 	defer result.Mu.Unlock()
+	s.claimSelf(result.Entries)
 
 	// Build set of MACs that have a global (non-link-local) address
 	globalMACs := make(map[string]bool)
@@ -4797,7 +4788,7 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 
 		hosts = append(hosts, host)
 	}
-	if self, ok := s.selfHost(6); ok {
+	for _, self := range s.selfHosts(6) {
 		if _, found := result.Entries[self.IP]; !found {
 			hosts = append(hosts, self)
 		}
@@ -4825,7 +4816,7 @@ func (s *Scanner) processNDPResults(gen uint64, result *protocol.NDPResult) {
 		// the excluded hosts found before: nothing is sent to them now.
 		var keep []models.HostEntry
 		for _, h := range s.state.Hosts {
-			if _, scanned := result.Entries[h.IP]; h.IPVersion != 6 || (!scanned && (netutil.ExcludedHost(h.IP, h.MAC) || len(h.Sources) > 0)) {
+			if _, scanned := ipIndex[h.IP]; h.IPVersion != 6 || (!scanned && (netutil.ExcludedHost(h.IP, h.MAC) || len(h.Sources) > 0)) {
 				keep = append(keep, h)
 			}
 		}
@@ -4905,6 +4896,13 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 		}
 		backoff.ok("NDP monitor")
 		s.watched(6, gen, begin)
+
+		if len(alerts) > 0 {
+			s.readMachineMACs()
+			alerts = slices.DeleteFunc(alerts, func(a models.NDPSpoofAlert) bool {
+				return a.AlertType == "spoof" && s.isSelfAt(a.IP, a.NewMAC)
+			})
+		}
 
 		// Passively learn newly-appeared IPv6 hosts and subnets.
 		s.ingestObservedV6(gen, bg, observed, baseline)

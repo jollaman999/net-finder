@@ -29,7 +29,7 @@ func TestClassifyConflicts(t *testing.T) {
 		{IP: "10.0.0.5", MACs: []string{"00:11:22:33:44:55", "08:00:27:ab:cd:ef"}},
 	}
 
-	classifyConflicts(conflicts, nil)
+	classifyConflicts(conflicts, nil, nil)
 
 	want := map[string][2]string{
 		"192.168.130.132": {"likely", "oui_pair"},
@@ -75,7 +75,7 @@ func TestClassifyConflictsHostListedMAC(t *testing.T) {
 		{IP: "192.0.2.20", MACs: []string{other, "00:12:34:00:00:21"}},
 		{IP: "192.0.2.30", MACs: []string{v6mac, "00:56:78:00:00:31"}},
 	}
-	classifyConflicts(conflicts, hosts)
+	classifyConflicts(conflicts, hosts, nil)
 
 	want := map[string][2]string{
 		"192.0.2.10": {"likely", "shared_mac"},
@@ -105,7 +105,7 @@ func TestReclassifyLiveDropsGoneHosts(t *testing.T) {
 		{IP: "192.0.2.61", MAC: b, IPVersion: 4},
 	}
 	s.state.Conflicts = []models.ConflictEntry{{IP: "192.0.2.60", MACs: []string{a, b}}}
-	classifyConflicts(s.state.Conflicts, s.state.Hosts)
+	classifyConflicts(s.state.Conflicts, s.state.Hosts, nil)
 	if c := s.state.Conflicts[0]; c.Kind != "likely" || c.Reason != "shared_mac" {
 		t.Fatalf("on add: kind=%q reason=%q, want likely shared_mac", c.Kind, c.Reason)
 	}

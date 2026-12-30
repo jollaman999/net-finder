@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -288,7 +289,7 @@ func ARPScan(ctx context.Context, iface *net.Interface, localIP net.IP, localMAC
 		return result, nil
 	}
 
-	send := func(ip net.IP) { sendARPRequest(sock, iface, localIP, localMAC, ip) }
+	send := func(ip net.IP) { sendARPRequest(sock, iface, askingFrom(localIP, ip), localMAC, ip) }
 
 	// Round 1: full sweep (globally rate-limited to stay under DAI thresholds)
 	sendEach(ctx, targets, send)
@@ -411,7 +412,7 @@ func ProbeIPs(ctx context.Context, iface *net.Interface, localIP net.IP, localMA
 		return result, nil
 	}
 
-	send := func(ip net.IP) { sendARPRequest(sock, iface, localIP, localMAC, ip) }
+	send := func(ip net.IP) { sendARPRequest(sock, iface, askingFrom(localIP, ip), localMAC, ip) }
 
 	// Round 1: full sweep (rate-limited)
 	sendEach(ctx, localIPs, send)
@@ -420,13 +421,11 @@ func ProbeIPs(ctx context.Context, iface *net.Interface, localIP net.IP, localMA
 	// Rounds 2-3: retry only missing IPs
 	for retry := 0; retry < 2 && ctx.Err() == nil; retry++ {
 		var missing []net.IP
-		result.Mu.Lock()
 		for _, ip := range localIPs {
-			if _, ok := result.Entries[ip.String()]; !ok {
+			if !result.heardFromOther(ip, localMAC) {
 				missing = append(missing, ip)
 			}
 		}
-		result.Mu.Unlock()
 
 		if len(missing) == 0 {
 			break
@@ -494,6 +493,27 @@ func resolveGatewaysViaKernel(iface *net.Interface, targets []net.IP, result *AR
 		}
 	}
 	return rest
+}
+
+// heardFromOther reports whether a MAC other than ours was heard at ip. What
+// this machine's kernel sends from its own address is heard as well, and is no
+// answer of another device that uses it.
+func (r *ARPResult) heardFromOther(ip net.IP, ours ...net.HardwareAddr) bool {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	return slices.ContainsFunc(r.Entries[ip.String()], func(m net.HardwareAddr) bool {
+		return !slices.ContainsFunc(ours, func(o net.HardwareAddr) bool { return bytes.Equal(m, o) })
+	})
+}
+
+// askingFrom is the sender address of an ARP request for target: none for our
+// own address (an RFC 5227 probe), which another device that uses it answers.
+// Asked from the address itself, it takes the request for its own.
+func askingFrom(localIP, target net.IP) net.IP {
+	if target.Equal(localIP) {
+		return net.IPv4zero
+	}
+	return localIP
 }
 
 func sendARPRequest(sock *netutil.RawSocket, iface *net.Interface, srcIP net.IP, srcMAC net.HardwareAddr, dstIP net.IP) error {
