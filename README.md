@@ -125,7 +125,7 @@ sudo ./net-finder [options]
 | `-p` | `9090` | Web dashboard port (1-65535) |
 | `-auto` | `true` | Start scanning automatically on launch |
 | `-mode` | `both` | IP version mode: `ipv4`, `ipv6`, or `both` |
-| `-arp-rate` | `10` | Max ARP packets/sec (kept low to stay under Dynamic ARP Inspection thresholds), 1-1000 |
+| `-arp-rate` | `10` | Max ARP packets/sec (kept low to stay under Dynamic ARP Inspection thresholds), 1-1000. It takes in the ARP requests the kernel would send for the L3 probe, the hostname lookups and the service scan: the kernel is given the MACs the scan has heard, and where it has to ask itself, that request counts too |
 | `-probe-rate` | `300` | Max routed L3 liveness probes/sec, 1-10000 |
 | `-syn-rate` | `50000` | SYN-scan send rate (packets/sec) for the background service scan, 1-100000. The hosts scanned together (for the common ports every host, or as many as the kernel's neighbour table has room for; then up to 128 at a time for the rest) take turns, so each gets a share of it; a host scanned on its own gets all of it |
 | `-portscan-rate` | `500` | Ceiling for the latency-adaptive connect-scan rate (conns/sec), used when the interface has no address of the family being scanned, 1-10000 |

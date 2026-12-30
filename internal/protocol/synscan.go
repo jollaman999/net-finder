@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -204,6 +205,7 @@ type synSendTally struct {
 	sent, failed int
 	first        error
 	waited       time.Duration // spent waiting while no SYN went out
+	flags        int           // of sendto, for the next SYN
 }
 
 // A SYN the kernel has no buffer for is sent again, synResends times at
@@ -252,14 +254,14 @@ func growSendBuffer(fd int) {
 
 // send sends one SYN and counts it.
 func (t *synSendTally) send(fd int, seg []byte, to syscall.Sockaddr) {
-	err := sendtoFn(fd, seg, 0, to)
+	err := sendtoFn(fd, seg, t.flags, to)
 	for n := 0; n < synResends && err == syscall.ENOBUFS; n++ {
 		idle := synResendWait << n
 		if t.waited+idle > maxSynResendWait {
 			break
 		}
 		t.waitBuffer(fd, idle)
-		err = sendtoFn(fd, seg, 0, to)
+		err = sendtoFn(fd, seg, t.flags, to)
 	}
 	t.note(err)
 }
@@ -320,16 +322,89 @@ func sendSYNv4(fd int, src4 net.IP, hosts []net.IP, ports []int, stopCh <-chan s
 		copy(addrs[i].Addr[:], ip4.To4())
 	}
 	var tally synSendTally
+	arp := synARP{hosts: hosts, dev: netutil.ScanInterface()}
 	send := func(i, port int) {
 		if netutil.SourceGone(src4) {
 			return
+		}
+		tally.flags = 0
+		if arp.confirmed(i) {
+			tally.flags = syscall.MSG_CONFIRM
 		}
 		seg := buildSYN(src4, hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
 		tally.send(fd, seg, &addrs[i])
 	}
 	hops := func() []string { return nextHopsFn(hosts, src4, 0) }
+	send = arp.askFirst(ports, stopCh, send)
 	sendSYNRounds(hosts, ports, stopCh, resolveFirst(syscall.AF_INET, hosts, hops, ports, stopCh, send))
 	tally.warn("IPv4")
+}
+
+// synARP keeps the ARP requests the kernel sends for the hosts of an IPv4 SYN
+// scan within -arp-rate. The SYNs go to a hundred hosts at once, and the
+// kernel used to ask for all of them within milliseconds, and again whenever
+// their entries lapsed. It is given the MACs the scan has heard, and told with
+// the SYNs (MSG_CONFIRM) of those that are still heard: the re-check asks every
+// host over ARP all through the scan, and one that no longer answers, or
+// answers at another MAC, is left to the kernel again.
+type synARP struct {
+	hosts []net.IP
+	dev   string
+	at    time.Time
+	state []netutil.LinkNeighbor
+}
+
+// synARPEvery is how often the neighbour table is gone through for the hosts.
+const synARPEvery = 2 * time.Second
+
+// Replaced in tests.
+var fillNeighbors = netutil.FillNeighbors
+
+// confirmed reports whether the kernel need not check its entry for host i.
+func (a *synARP) confirmed(i int) bool {
+	if a.dev == "" {
+		return false
+	}
+	if now := time.Now(); a.state == nil || now.Sub(a.at) >= synARPEvery {
+		a.at, a.state = now, fillNeighbors(a.hosts, a.dev)
+	}
+	return a.state[i].Confirmed
+}
+
+// askFirst sends the first SYN to each host the kernel has to ask for, a
+// token of the ARP limit each, and returns the send that leaves those SYNs
+// out.
+func (a *synARP) askFirst(ports []int, stopCh <-chan struct{}, send func(host, port int)) func(host, port int) {
+	if a.dev == "" {
+		return send
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	sent := make(map[int]bool)
+	for i, n := range fillNeighbors(a.hosts, a.dev) {
+		if !n.Asks || n.Confirmed || netutil.Excluded(a.hosts[i]) {
+			continue
+		}
+		if arpAcquire(ctx) != nil {
+			break
+		}
+		netutil.SYNScanAcquire()
+		send(i, ports[0])
+		sent[i] = true
+	}
+	return func(i, port int) {
+		if port == ports[0] && sent[i] {
+			return
+		}
+		send(i, port)
+	}
 }
 
 // synHeldMin is how many SYNs the kernel holds at least for a next hop it is
