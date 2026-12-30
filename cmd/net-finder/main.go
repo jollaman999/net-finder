@@ -309,7 +309,7 @@ func main() {
 				subnets = netutil.ParseSubnets(run.Subnets, iface)
 			} else {
 				subnets = netutil.ParseSubnets("", iface)
-				discovered, err := protocol.DiscoverSubnets(iface, 5*time.Second)
+				discovered, err := protocol.DiscoverSubnets(iface, subnets, 5*time.Second)
 				if err == nil {
 					// A /24 inside the interface's own wider subnet is
 					// already scanned with it.

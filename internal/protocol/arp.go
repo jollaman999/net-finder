@@ -74,7 +74,51 @@ func (r *ARPResult) Add(ip net.IP, mac net.HardwareAddr) {
 	addAnswer(r.Entries, ip, mac, maxARPAddrs)
 }
 
-func DiscoverSubnets(iface *net.Interface, duration time.Duration) ([]*net.IPNet, error) {
+// maxStartSubnets bounds the subnets DiscoverSubnets returns. It is what the
+// ARP watch learns in all later on (maxLearnedSubnets in the scanner).
+const maxStartSubnets = 64
+
+// subnetsHeard collects the /24 of each ARP sender, at most maxStartSubnets
+// of them in the order they were heard: each one becomes a subnet to scan,
+// and any device on the link can send ARP from any address. A /24 inside one
+// of known is scanned with it and is left out.
+type subnetsHeard struct {
+	known []*net.IPNet
+	seen  map[string]bool
+	list  []*net.IPNet
+	over  bool // a subnet was left out for the bound
+}
+
+func (h *subnetsHeard) add(addr []byte) {
+	ip := net.IP(addr).To4()
+	if ip == nil || !netutil.SweepableIPv4(ip) {
+		return
+	}
+	for _, k := range h.known {
+		if ones, bits := k.Mask.Size(); bits == 32 && ones <= 24 && k.Contains(ip) {
+			return
+		}
+	}
+	mask := net.CIDRMask(24, 32)
+	subnet := &net.IPNet{IP: ip.Mask(mask), Mask: mask}
+	key := subnet.String()
+	if h.seen[key] {
+		return
+	}
+	if len(h.list) >= maxStartSubnets {
+		h.over = true
+		return
+	}
+	if h.seen == nil {
+		h.seen = make(map[string]bool)
+	}
+	h.seen[key] = true
+	h.list = append(h.list, subnet)
+}
+
+// DiscoverSubnets listens to the ARP on iface for duration and returns the
+// /24 of each sender outside known, at most maxStartSubnets of them.
+func DiscoverSubnets(iface *net.Interface, known []*net.IPNet, duration time.Duration) ([]*net.IPNet, error) {
 	sock, err := netutil.NewRawSocket(iface.Name)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open socket: %v", err)
@@ -85,7 +129,7 @@ func DiscoverSubnets(iface *net.Interface, duration time.Duration) ([]*net.IPNet
 		return nil, fmt.Errorf("failed to set BPF filter: %v", err)
 	}
 
-	seen := make(map[string]bool)
+	heard := subnetsHeard{known: known}
 	deadline := time.Now().Add(duration)
 
 	for time.Now().Before(deadline) {
@@ -108,26 +152,13 @@ func DiscoverSubnets(iface *net.Interface, duration time.Duration) ([]*net.IPNet
 			continue
 		}
 
-		ip := net.IP(arp.SourceProtAddress).To4()
-		if ip == nil || !netutil.SweepableIPv4(ip) {
-			continue
-		}
-
-		subnet := fmt.Sprintf("%d.%d.%d.0/24", ip[0], ip[1], ip[2])
-		if !seen[subnet] {
-			seen[subnet] = true
-		}
+		heard.add(arp.SourceProtAddress)
+	}
+	if heard.over {
+		logx.Warnf("ARP on %s names more than %d subnets; the first %d are scanned", iface.Name, maxStartSubnets, maxStartSubnets)
 	}
 
-	var subnets []*net.IPNet
-	for s := range seen {
-		_, ipnet, err := net.ParseCIDR(s)
-		if err == nil {
-			subnets = append(subnets, ipnet)
-		}
-	}
-
-	return subnets, nil
+	return heard.list, nil
 }
 
 // ARPScan sweeps the subnets this host is attached to with ARP requests from

@@ -94,3 +94,26 @@ func TestSweepNotesMACsForTheExclusionList(t *testing.T) {
 		t.Fatal("the address is not excluded by the MAC it answered from")
 	}
 }
+
+// Forged ARP during the start made a subnet to scan of every sender.
+func TestStartSubnetsBounded(t *testing.T) {
+	var h subnetsHeard
+	h.add([]byte{192, 0, 2, 9})
+	h.add([]byte{192, 0, 2, 10})
+	h.add([]byte{127, 0, 0, 1})
+	if len(h.list) != 1 || h.list[0].String() != "192.0.2.0/24" || h.over {
+		t.Fatalf("got %v, over %v; want 192.0.2.0/24 only", h.list, h.over)
+	}
+	// A /24 of a subnet that is scanned anyway does not take up the bound.
+	h.known = cidrs(t, "203.0.113.0/24")
+	h.add([]byte{203, 0, 113, 1})
+	if len(h.list) != 1 || h.over {
+		t.Fatalf("got %v, over %v; want no /24 of a known subnet", h.list, h.over)
+	}
+	for i := range 5000 {
+		h.add([]byte{100, byte(i >> 8), byte(i), 1})
+	}
+	if len(h.list) != maxStartSubnets || !h.over || h.list[0].String() != "192.0.2.0/24" {
+		t.Fatalf("%d subnets, over %v; want %d with the first heard kept", len(h.list), h.over, maxStartSubnets)
+	}
+}
