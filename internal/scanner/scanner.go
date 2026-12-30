@@ -38,6 +38,9 @@ type Scanner struct {
 	// learnedV4/learnedV6: subnets learned from passive ARP/NDP, guarded by
 	// subnetsMu/subnetsV6Mu, bounded by maxLearnedSubnets.
 	learnedV4, learnedV6 int
+	// heardAtStart: subnets heard in ARP before the first scan
+	// (SetHeardSubnets), guarded by subnetsMu.
+	heardAtStart []*net.IPNet
 	// ouiDB is replaced by each scan while a replaced scan may still be
 	// reading it: read it through ouiDB().
 	ouiPtr     atomic.Pointer[oui.OUIDatabase]
@@ -1595,8 +1598,9 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 	}
 
 	scanned := make(map[string]bool)
+	queuedFirst := func() []string { return s.scanQueuedFirst(gen, bg, scanned) }
 	v4ips, v6ips := s.noteTargets(hosts, scanned)
-	retry := s.resolveNotes(gen, bg, v4ips, v6ips)
+	retry := s.resolveNotesAnd(gen, bg, v4ips, v6ips, queuedFirst)
 	for _, ip := range retry {
 		delete(scanned, ip)
 	}
@@ -1634,7 +1638,7 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 		// with this pass.
 		queued = append(queued, s.hostsAt(retry)...)
 		v4ips, v6ips = s.noteTargets(queued, scanned)
-		retry = s.resolveNotes(gen, bg, v4ips, v6ips)
+		retry = s.resolveNotesAnd(gen, bg, v4ips, v6ips, queuedFirst)
 		for _, ip := range retry {
 			delete(scanned, ip)
 		}
@@ -1815,12 +1819,25 @@ func (s *Scanner) noteTargets(hosts []models.HostEntry, scanned map[string]bool)
 // them to the note scan's counters. It returns the hosts the SYN scan could
 // not send to, which were not scanned and are left for a later pass.
 func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []string) (retry []string) {
+	return s.resolveNotesAnd(gen, bg, v4ips, v6ips, func() []string { return nil })
+}
+
+// resolveNotesAnd is resolveNotes that runs between before each batch of the
+// other ports, and adds the hosts it returns to its own. between may scan
+// other hosts with resolveNotes. The hosts of the subnets set to be scanned
+// go before those of learned ones (noteOrder).
+func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips []string, between func() (retry []string)) (retry []string) {
 	totalIPs := len(v4ips) + len(v6ips)
 	if totalIPs == 0 {
 		return nil
 	}
+	total6 := len(v6ips)
+	order := s.noteOrder()
+	v4ips, _ = order.arrange(v4ips, nil)
+	v6ips, first6 := order.arrange(v6ips, nil)
 
 	s.noteScanMu.Lock()
+	outer := s.noteScanRunning // the pass this one runs in between of
 	if s.noteScanGen == gen {
 		s.noteScanTotal += totalIPs
 		s.noteScanRunning = true
@@ -1885,6 +1902,9 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 			return false
 		}
 	}
+
+	// ahead, when set, runs before the first batch of learned hosts only.
+	var ahead func()
 
 	begin := time.Now()
 	var pass noteScanLog
@@ -1987,7 +2007,15 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		pass.commonDone(version, reached, topOpen, synTook, probeTook)
 
 		rest := hostname.RemainingPorts()
+		reached, first := order.arrange(reached, topOpen)
 		for start := 0; start < len(reached) && !bgStopped(); start += noteBatchSize {
+			if run := ahead; run != nil && start >= first {
+				ahead = nil
+				run()
+			}
+			if retry = append(retry, between()...); bgStopped() {
+				break
+			}
 			batch := reached[start:min(start+noteBatchSize, len(reached))]
 			if neighWait.room(batch, bg) == 0 {
 				break
@@ -2018,6 +2046,23 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 		}
 	}
 
+	syn6 := func(targets []net.IP, ports []int) (map[string][]int, error) {
+		return synScanIPv6Fn(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
+	}
+	// The IPv6 hosts of the subnets set to be scanned do not wait for the
+	// IPv4 hosts of learned ones.
+	if first6 > 0 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
+		ahead = func() {
+			missed, err := synMissed, synErr
+			synMissed, synErr = 0, nil
+			pass.batches += noteBatches(first6) + noteBatches(len(v6ips)-first6) - noteBatches(len(v6ips))
+			synSteps(6, v6ips[:first6], syn6)
+			missed6 = warnSYN("IPv6", first6)
+			v6ips = v6ips[first6:]
+			synMissed, synErr = missed, err
+		}
+	}
+
 	// Phase 1: IPv4 hosts. A fast SYN scan finds open ports across all hosts at
 	// once (no per-port connect timeout), then each host's open ports are probed
 	// for HTTP/HTTPS/DB services. Falls back to connect scanning when the
@@ -2037,21 +2082,20 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 	// from our link-local address and global ones from the global address, so the
 	// scan runs whenever the interface has either. Falls back to connect scanning
 	// when it has neither.
+	ahead = nil
 	if len(v6ips) > 0 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
-		synSteps(6, v6ips, func(targets []net.IP, ports []int) (map[string][]int, error) {
-			return synScanIPv6Fn(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
-		})
-		missed6 = warnSYN("IPv6", len(v6ips))
+		synSteps(6, v6ips, syn6)
+		missed6 += warnSYN("IPv6", len(v6ips))
 	} else if len(v6ips) > 0 {
 		connectBegin := time.Now()
 		resolveNotesStreamFn(v6ips, bg, setNote, incBoth)
 		pass.connect += time.Since(connectBegin)
 	}
-	pass.complete(len(v4ips)-missed4, len(v6ips)-missed6, time.Since(begin), bgStopped())
+	pass.complete(len(v4ips)-missed4, total6-missed6, time.Since(begin), bgStopped())
 
 	s.noteScanMu.Lock()
 	if s.noteScanGen == gen {
-		s.noteScanRunning = false
+		s.noteScanRunning = outer
 	}
 	s.noteScanMu.Unlock()
 	return retry

@@ -298,7 +298,7 @@ func main() {
 
 	var localIP net.IP
 	var localMAC net.HardwareAddr
-	var subnets []*net.IPNet
+	var subnets, heard []*net.IPNet
 
 	// IPv4 init (if mode != IPv6)
 	if mode != models.IPModeIPv6 {
@@ -320,6 +320,7 @@ func main() {
 					for _, s := range discovered {
 						if !coveredBy(s, subnets) {
 							subnets = append(subnets, s)
+							heard = append(heard, s)
 						}
 					}
 				}
@@ -395,6 +396,7 @@ func main() {
 		logx.Fatalf("SSH targets: %v", err)
 	}
 	sc := scanner.NewScanner(iface, localIP, localIPv6, linkLocalIPv6, localMAC, subnets, subnetsV6, mode, alertMgr)
+	sc.SetHeardSubnets(heard)
 
 	// The SSH targets are collected from while a scan runs. A net-finder
 	// built without `make agents` holds no nf-agent, and its Linux targets
