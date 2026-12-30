@@ -173,7 +173,7 @@ func TestOnlineVendorLookupHoldsNoLock(t *testing.T) {
 					r.Entries[v4] = []net.HardwareAddr{mustMAC(t, unknownMAC1)}
 					return r, nil
 				}
-				l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
+				l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 				t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
 				done := make(chan struct{})
 				go func() { defer close(done); s.reverifyIPv4(context.Background(), 0) }()

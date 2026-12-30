@@ -73,7 +73,7 @@ func TestMonitorsDoNotWaitForOnlineVendor(t *testing.T) {
 		r.Entries[v4b] = []net.HardwareAddr{mustMAC(t, moved)}
 		return r, nil
 	}
-	l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
+	l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
 	start := time.Now()
 	s.reverifyIPv4(context.Background(), 0)

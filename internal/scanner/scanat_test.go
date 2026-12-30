@@ -20,7 +20,7 @@ func TestReverifyRecordsListedAddressesOnly(t *testing.T) {
 	s.state.Conflicts = []models.ConflictEntry{{IP: "192.0.2.11", MACs: []string{"00:11:22:00:00:02", "00:11:22:00:00:03"}}}
 	oldProbe, oldL3 := probeIPsFn, l3ProbeIPsFn
 	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
-	l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
+	l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 	probeIPsFn = func(context.Context, *net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, []net.IP, time.Duration) (*protocol.ARPResult, error) {
 		r := protocol.NewARPResult()
 		for i := range 250 {

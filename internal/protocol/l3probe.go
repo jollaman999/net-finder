@@ -72,8 +72,10 @@ func L3ProbeScanStream(ctx context.Context, subnets []*net.IPNet, localIP net.IP
 // L3ProbeIPs probes a specific set of IPs for liveness via routed TCP connects
 // and a best-effort ICMP echo sweep, from our real source IP. Used both for
 // initial remote discovery and for cheap re-verification of known remote hosts.
-func L3ProbeIPs(targets []net.IP, timeout time.Duration) map[string]bool {
-	return l3Probe(context.Background(), targets, timeout, nil)
+// Once ctx is done no further probe is sent and it returns what has answered
+// so far.
+func L3ProbeIPs(ctx context.Context, targets []net.IP, timeout time.Duration) map[string]bool {
+	return l3Probe(ctx, targets, timeout, nil)
 }
 
 func l3Probe(ctx context.Context, targets []net.IP, timeout time.Duration, onAlive func(ip string)) map[string]bool {

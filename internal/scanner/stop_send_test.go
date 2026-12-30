@@ -340,7 +340,7 @@ func TestStoppedReverifyCountsNoMisses(t *testing.T) {
 						probe(ctx, res.Add)
 						return res, nil
 					}
-					l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
+					l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 				} else {
 					s.SetIPMode(models.IPModeIPv6)
 					s.linkLocalIPv6 = net.ParseIP("fe80::1")
@@ -423,7 +423,7 @@ func TestStoppedReverifyKeepsTheConflictKind(t *testing.T) {
 				res.Add(net.IPv4(192, 0, 2, 60), mustMAC(t, b))
 				return res, nil
 			}
-			l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
+			l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 
 			bg := liveGen(s)
 			s.state.Mu.Lock()

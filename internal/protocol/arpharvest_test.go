@@ -154,3 +154,16 @@ func TestHarvestRetryTargetsConcurrent(t *testing.T) {
 	}
 	<-done
 }
+
+// The source a re-check sends from is no address that answered, nor that of a
+// listed host, also one that is not asked over ARP: it may only be asleep.
+func TestFreeSourceLeavesListedHostsAlone(t *testing.T) {
+	cands := ipList("192.0.2.253", "192.0.2.252", "192.0.2.251", "192.0.2.250")
+	answered := func(ip net.IP) bool { return ip.String() == "192.0.2.253" }
+	if got := freeSource(cands, ipList("192.0.2.252", "192.0.2.9"), answered); got.String() != "192.0.2.251" {
+		t.Errorf("source = %v, want 192.0.2.251", got)
+	}
+	if got := freeSource(cands, cands, answered); got != nil {
+		t.Errorf("source = %v with every candidate listed, want none", got)
+	}
+}

@@ -243,7 +243,7 @@ func TestL3ProbeSkipsAddressesRoutedOffTheScanInterface(t *testing.T) {
 	pinged := recordICMPTargets(t)
 	in := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2), net.IPv4(127, 0, 0, 3)}
 
-	alive := L3ProbeIPs(in, 10*time.Millisecond)
+	alive := L3ProbeIPs(context.Background(), in, 10*time.Millisecond)
 	if want := map[string]bool{"127.0.0.2": true, "127.0.0.3": true}; !reflect.DeepEqual(alive, want) {
 		t.Errorf("L3ProbeIPs alive = %v, want %v", alive, want)
 	}
@@ -262,11 +262,67 @@ func TestL3ProbeSkipsAddressesRoutedOffTheScanInterface(t *testing.T) {
 func TestL3ProbeKeepsAllWithoutScanInterface(t *testing.T) {
 	fakeRoutes(t, "", map[string]string{"127.0.0.1": "wg0", "127.0.0.2": "wg0"})
 	pinged := recordICMPTargets(t)
-	alive := L3ProbeIPs([]net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2)}, 10*time.Millisecond)
+	alive := L3ProbeIPs(context.Background(), []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2)}, 10*time.Millisecond)
 	if want := map[string]bool{"127.0.0.1": true, "127.0.0.2": true}; !reflect.DeepEqual(alive, want) {
 		t.Errorf("alive = %v, want %v", alive, want)
 	}
 	if got := pinged(); len(got) != 2 {
 		t.Errorf("pinged = %v, want both", got)
+	}
+}
+
+// The re-check goes through L3ProbeIPs. Stop used to leave it probing until
+// it was through every host; now nothing is sent once ctx is done, and what
+// answered before is still returned.
+func TestL3ProbeIPsStopsWithItsContext(t *testing.T) {
+	stubICMPSweep(t, func(_ context.Context, _ []net.IP, _ map[string]bool, _ time.Duration, markAlive func(string)) {
+		markAlive("192.0.2.1")
+	})
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	// Tokens are handed out and the stop is made under one lock, so granted
+	// is final once stopped: a probe with a token by then may still go out.
+	var mu sync.Mutex
+	granted, late, stopped := 0, 0, false
+	var dials atomic.Int64
+	dial := l3Dial
+	t.Cleanup(func() { l3Dial = dial })
+	l3Dial = func(context.Context, string, time.Duration) (net.Conn, error) {
+		if dials.Add(1) == 10 {
+			mu.Lock()
+			defer mu.Unlock()
+			stop()
+			stopped = true
+		}
+		return nil, os.ErrDeadlineExceeded
+	}
+	acquire := probeAcquire
+	t.Cleanup(func() { probeAcquire = acquire })
+	probeAcquire = func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if stopped {
+			late++
+			return nil
+		}
+		granted++
+		return nil
+	}
+	var ips []net.IP
+	for i := range 200 {
+		ips = append(ips, net.IPv4(192, 0, 2, byte(1+i)))
+	}
+	alive := L3ProbeIPs(ctx, ips, 10*time.Millisecond)
+	if late != 0 {
+		t.Errorf("%d probes got a token after the stop", late)
+	}
+	if n := dials.Load(); n < 10 || n > int64(granted) {
+		t.Errorf("%d connects, want 10 up to the %d with a token at the stop", n, granted)
+	}
+	if !alive["192.0.2.1"] {
+		t.Errorf("alive = %v, want the host that answered before the stop", alive)
 	}
 }

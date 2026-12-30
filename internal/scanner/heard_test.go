@@ -22,13 +22,13 @@ func TestHeardHostStaysListed(t *testing.T) {
 	s.iface = &net.Interface{Name: "lo"}
 	oldProbe, oldL3, oldRemote := probeIPsFn, l3ProbeIPsFn, reprobeRemoteFn
 	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn, reprobeRemoteFn = oldProbe, oldL3, oldRemote })
-	reprobeRemoteFn = func(context.Context, *net.Interface, []*net.IPNet, []net.IP, *protocol.SubnetIdentityStore, time.Duration) *protocol.ARPResult {
+	reprobeRemoteFn = func(context.Context, *net.Interface, []*net.IPNet, []net.IP, []net.IP, *protocol.SubnetIdentityStore, time.Duration) *protocol.ARPResult {
 		return nil
 	}
 	probeIPsFn = func(context.Context, *net.Interface, net.IP, net.HardwareAddr, []*net.IPNet, []net.IP, time.Duration) (*protocol.ARPResult, error) {
 		return protocol.NewARPResult(), nil
 	}
-	l3ProbeIPsFn = func([]net.IP, time.Duration) map[string]bool { return nil }
+	l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 
 	const ip = "198.51.100.30"
 	hear := func() {

@@ -256,10 +256,11 @@ func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net
 // ReprobeRemoteIPs asks for the MACs of ips, hosts of subnets HarvestRemoteMACs
 // sweeps, the same way: over ARP from the identity kept for each subnet. An
 // address in none of subnets is left out, as is a subnet with no free source
-// address. It takes at most three times timeout beyond the time to send.
+// address; those in listed, hosts that may only be asleep, count as taken.
+// It takes at most three times timeout beyond the time to send.
 // Once ctx is done it sends nothing more and returns what has answered so
 // far. It returns nil when there is nothing to ask or no socket.
-func ReprobeRemoteIPs(ctx context.Context, iface *net.Interface, subnets []*net.IPNet, ips []net.IP, store *SubnetIdentityStore, timeout time.Duration) *ARPResult {
+func ReprobeRemoteIPs(ctx context.Context, iface *net.Interface, subnets []*net.IPNet, ips, listed []net.IP, store *SubnetIdentityStore, timeout time.Duration) *ARPResult {
 	type group struct {
 		key   string
 		mac   net.HardwareAddr
@@ -337,13 +338,7 @@ func ReprobeRemoteIPs(ctx context.Context, iface *net.Interface, subnets []*net.
 		}
 		src := make(map[*group]net.IP)
 		for _, g := range groups {
-			for _, c := range g.cands {
-				// A listed host may only be asleep; its address is not free.
-				if !answered(c, g.mac) && !slices.ContainsFunc(g.ips, c.Equal) {
-					src[g] = c
-					break
-				}
-			}
+			src[g] = freeSource(g.cands, listed, func(ip net.IP) bool { return answered(ip, g.mac) })
 			// nil when all are taken: the next call picks another.
 			store.SetSrcIP(g.key, src[g])
 		}
@@ -385,6 +380,17 @@ func ReprobeRemoteIPs(ctx context.Context, iface *net.Interface, subnets []*net.
 		}
 	}
 	return result
+}
+
+// freeSource returns the first of cands that did not answer and is no listed
+// host's, or nil.
+func freeSource(cands, listed []net.IP, answered func(net.IP) bool) net.IP {
+	for _, c := range cands {
+		if !answered(c) && !slices.ContainsFunc(listed, c.Equal) {
+			return c
+		}
+	}
+	return nil
 }
 
 // harvestRetryTargets returns the targets of one subnet, other than srcIP,

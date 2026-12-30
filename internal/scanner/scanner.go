@@ -3778,6 +3778,11 @@ func (s *Scanner) reverifyIPv6(ctx context.Context, gen uint64) {
 		s.forgetHosts(slices.Collect(maps.Keys(rm)))
 	}
 
+	if cut {
+		// As in reverifyIPv4: a part of the answers settles nothing.
+		s.adoptReprobedMACs(6, s.undisputedLocked(currentMACs), vendors)
+		return
+	}
 	s.adoptReprobedMACs(6, currentMACs, vendors)
 	hostMAC := make(map[string]string)
 	for _, h := range s.state.Hosts {
@@ -3811,10 +3816,45 @@ func (s *Scanner) reverifyIPv6(ctx context.Context, gen uint64) {
 	pruneMailed(s.emailedNDPKeys, time.Now())
 }
 
+// undisputedLocked returns the answers of currentMACs for the addresses with
+// no conflict and no spoof alert. The caller holds s.state.Mu.
+func (s *Scanner) undisputedLocked(currentMACs map[string]map[string]bool) map[string]map[string]bool {
+	out := maps.Clone(currentMACs)
+	for _, c := range s.state.Conflicts {
+		delete(out, c.IP)
+	}
+	for _, a := range s.state.ARPAlerts {
+		delete(out, a.IP)
+	}
+	for _, a := range s.state.NDPAlerts {
+		delete(out, a.IP)
+	}
+	return out
+}
+
+// l3OnlyLocked reports whether the IPv4 host h was found with the L3 probe
+// only: no MAC is known for it. One whose MAC an SSH target saw is not among
+// them, as another device may answer for its address on this link. The
+// caller holds s.state.Mu.
+func (s *Scanner) l3OnlyLocked(h models.HostEntry) bool {
+	return h.IPVersion == 4 && h.MAC == "" && len(s.ssh.scanAt[h.IP]) == 0
+}
+
 func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 
 	s.state.Mu.RLock()
 	var ips []net.IP
+	// l3Only holds the hosts found with the L3 probe only.
+	l3Only := make(map[string]bool)
+	s.hostMissMu.Lock()
+	for _, h := range s.state.Hosts {
+		// One about to leave the list is asked over ARP all the same,
+		// unless its subnet is routed: it may be on this link after all.
+		if s.l3OnlyLocked(h) && s.hostMissCount[h.IP] < maxHostMisses-1 {
+			l3Only[h.IP] = true
+		}
+	}
+	s.hostMissMu.Unlock()
 	for _, h := range s.state.Hosts {
 		// The scanner's own entry is not probed: an ARP request for its own
 		// address from its own address is a gratuitous ARP.
@@ -3826,6 +3866,7 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 		}
 	}
 	for _, c := range s.state.Conflicts {
+		delete(l3Only, c.IP)
 		if ip := net.ParseIP(c.IP); ip != nil {
 			// Avoid duplicate
 			already := false
@@ -3842,6 +3883,7 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 	}
 	// Include ARP spoof alert IPs so stale alerts can be reverified/removed
 	for _, a := range s.state.ARPAlerts {
+		delete(l3Only, a.IP)
 		if ip := net.ParseIP(a.IP); ip != nil {
 			already := false
 			for _, x := range ips {
@@ -3886,8 +3928,9 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 	// from the subnet's synthetic identity: they are often routed out of
 	// another interface, where the L3 probe sends nothing, and were taken
 	// off the list without having been asked. Routed hosts have no MAC and
-	// can't be ARP-probed; the L3 probe re-checks those and the ones that did
-	// not answer.
+	// can't be ARP-probed (l3Only: the routes do not tell a subnet reached
+	// over the default route from one on this link); the L3 probe re-checks
+	// those and the ones that did not answer.
 	subs := s.snapshotSubnets()
 	isAttached := func(ip net.IP) bool {
 		for _, sn := range subs {
@@ -3897,24 +3940,27 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 		}
 		return false
 	}
-	var remoteIPs []net.IP
+	var remoteIPs, arpIPs []net.IP
 	for _, ip := range ips {
 		if !isAttached(ip) {
 			remoteIPs = append(remoteIPs, ip)
+			if !l3Only[ip.String()] {
+				arpIPs = append(arpIPs, ip)
+			}
 		}
 	}
-	if len(remoteIPs) > 0 && ctx.Err() == nil {
+	if len(arpIPs) > 0 && ctx.Err() == nil {
 		_, onLink := splitRemote(subs, s.localIP, routedSubnets(s.iface.Name))
-		if res := reprobeRemoteFn(ctx, s.iface, onLink, remoteIPs, s.subnetIDs, 2*time.Second); res != nil {
+		if res := reprobeRemoteFn(ctx, s.iface, onLink, arpIPs, remoteIPs, s.subnetIDs, 2*time.Second); res != nil {
 			addAnswers(res)
 		}
 		remoteIPs = slices.DeleteFunc(remoteIPs, func(ip net.IP) bool { return currentMACs[ip.String()] != nil })
 	}
-	cut := ctx.Err() != nil
 	var aliveL3 map[string]bool
-	if !cut {
-		aliveL3 = l3ProbeIPsFn(remoteIPs, 2*time.Second)
+	if ctx.Err() == nil {
+		aliveL3 = l3ProbeIPsFn(ctx, remoteIPs, 2*time.Second)
 	}
+	cut := ctx.Err() != nil
 	isLive := func(ip string) bool {
 		if _, ok := currentMACs[ip]; ok {
 			return true
@@ -3948,7 +3994,13 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 	}
 
 	// Resolve conflicts: keep if multiple MACs still respond, or if we got no
-	// response at all, or while an SSH target still sees the other MAC.
+	// response at all, or while an SSH target still sees the other MAC. A
+	// re-check cut short may have missed the other MAC's answer, so it
+	// resolves no conflict and clears no alert.
+	if cut {
+		s.adoptReprobedMACs(4, s.undisputedLocked(currentMACs), vendors)
+		return
+	}
 	resolved, keptConflicts, resolvedEntries := s.resolveConflictsLocked(currentMACs, vendors)
 
 	// Apply host removals
@@ -3970,12 +4022,7 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 	}
 
 	s.adoptReprobedMACs(4, currentMACs, vendors)
-	// reclassifyLive takes a host that did not answer for gone, which a cut
-	// re-check cannot tell.
-	var flipped []models.ConflictEntry
-	if !cut {
-		flipped = s.reclassifyLive(currentMACs, time.Now())
-	}
+	flipped := s.reclassifyLive(currentMACs, time.Now())
 
 	// Clean up ARP spoof alerts. Drop an alert when any of:
 	//   - its IP's conflict has resolved,
