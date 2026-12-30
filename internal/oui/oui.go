@@ -406,6 +406,15 @@ func blockKey(prefix, line string) string {
 	return ""
 }
 
+// markShared records that the IEEE has split the 3-byte prefix into blocks
+// of several companies.
+func (db *OUIDatabase) markShared(prefix string) {
+	if db.shared == nil {
+		db.shared = make(map[string]bool)
+	}
+	db.shared[prefix] = true
+}
+
 func (db *OUIDatabase) parseIEEEData(data []byte) error {
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	// The prefix and vendor of the last "(hex)" line. Whether they are for
@@ -424,10 +433,7 @@ func (db *OUIDatabase) parseIEEEData(data []byte) error {
 		if hexVendor != "" {
 			if key := blockKey(hexPrefix, line); key != "" {
 				db.Vendors[key] = hexVendor
-				if db.shared == nil {
-					db.shared = make(map[string]bool)
-				}
-				db.shared[hexPrefix] = true
+				db.markShared(hexPrefix)
 				hexVendor = ""
 				continue
 			}
@@ -484,6 +490,7 @@ func (db *OUIDatabase) parseIEEEData(data []byte) error {
 			}
 			if key != "" {
 				db.Vendors[key] = vendor
+				db.markShared(key[:8])
 			}
 			continue
 		}

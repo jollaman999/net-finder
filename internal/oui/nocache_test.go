@@ -275,3 +275,40 @@ func TestNoCacheVendorsStillLookedUpOnline(t *testing.T) {
 	}
 	waitAPIIdle(t, db)
 }
+
+// Wireshark's list, the last source of oui.txt, names the blocks of a shared
+// prefix by a mask. A block it does not name is of no known company, and the
+// online lookup, which asks by the prefix, must not name one.
+func TestBlocksOfASharedPrefixInWiresharkList(t *testing.T) {
+	s, _ := serveLists(t)
+	var b strings.Builder
+	for i := range minOUIEntries {
+		fmt.Fprintf(&b, "3C:%02X:%02X\tFiller\tFiller\n", i>>8, i&0xff)
+	}
+	b.WriteString("C8:5C:E2\tIEEERegistra\tIEEE Registration Authority\n" +
+		"C8:5C:E2:70:00:00/28\tSeven\tSeven Ltd.\n" +
+		"8c-1f-64-af-a0-00/36\tSmallOne\tSmall One\n" +
+		"00:11:22\tWhole\tWhole Prefix Inc.\n")
+	s.set("/manuf", b.String())
+	db, _ := s.load(t)
+
+	for _, c := range []struct {
+		mac, want string
+		final     bool
+	}{
+		{"c8:5c:e2:71:00:01", "Seven Ltd.", true},
+		{"c8:5c:e2:11:00:01", "Unknown", true},
+		{"8c:1f:64:af:a0:01", "Small One", true},
+		{"8c:1f:64:11:10:01", "Unknown", true},
+		{"00:11:22:33:44:55", "Whole Prefix Inc.", true},
+		{"00:11:23:33:44:55", "Unknown", false}, // not shared: asked online
+	} {
+		mac, err := net.ParseMAC(c.mac)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v, final := db.LookupCached(mac); v != c.want || final != c.final {
+			t.Errorf("%s: %q (final %v), want %q (final %v)", c.mac, v, final, c.want, c.final)
+		}
+	}
+}
