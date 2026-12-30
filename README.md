@@ -385,7 +385,7 @@ The time and the result of every check, Check now or the timer, failed or not, a
 
 1. **OUI database load** - Downloads and caches the IEEE OUI vendor database. With a cached copy older than 7 days the scan starts at once with that copy; the new one is downloaded in the background, and the vendors already listed are then updated from it. Without a copy the scan waits for the download
 2. **Parallel scanning** - Runs all discovery phases concurrently (based on `-mode`):
-   - ARP scan across attached IPv4 subnets, MAC harvest / L3 probes across remote subnets, and/or NDP scan across IPv6 subnets, followed by hostname resolution
+   - ARP scan across attached IPv4 subnets, MAC harvest / L3 probes across remote subnets, and/or NDP scan across IPv6 subnets, followed by hostname resolution. The names of the hosts of subnets learned from ARP or NDP are looked up in the background, 200 hosts at a time, and appear in the list as they are found: neither the end of the scan nor the monitoring and the service scan after it wait for them
    - DHCP/DHCPv6 server detection, followed by DNS spoofing checks
    - Protocol listeners for HSRP, VRRP, LLDP, and CDP in 30-second capture windows, started with the scan and kept running after it; the scan does not wait for a window to end, and what a window hears is added when it ends
 3. **Background monitoring** - After the initial scan completes, continuously listens for:

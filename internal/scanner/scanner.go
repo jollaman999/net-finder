@@ -110,11 +110,12 @@ type Scanner struct {
 	// nameJobs counts the name lookups started on goroutines of their own,
 	// so tests can wait for them before they end.
 	nameJobs sync.WaitGroup
-	// One name lookup runs at a time for the hosts the ARP and NDP watches
-	// add; a request while it runs makes it go round once more.
-	watchNamesMu sync.Mutex
-	watchNaming  bool
-	watchAgain   bool
+	// watchNames looks up the names of the hosts the ARP and NDP watches
+	// add, sshNames of those SSH sightings add, and learnedNames of those of
+	// learned subnets.
+	watchNames   nameLoop
+	sshNames     nameLoop
+	learnedNames nameLoop
 	// When a spoofing alert (IP:new MAC) or a conflict resolution was last
 	// mailed, guarded by state.Mu. The same one is mailed again only after
 	// repeatMailWindow: an IP handed to another device (DHCP, a replaced
@@ -168,6 +169,9 @@ type Scanner struct {
 
 	// listen holds the HSRP/VRRP/LLDP/CDP captures; tests replace them.
 	listen protocolListeners
+	// routes returns the subnets routed past an interface, for noteOrder;
+	// tests replace it.
+	routes func(iface string) []*net.IPNet
 }
 
 // protocolListenWindow is how long one HSRP/VRRP/LLDP/CDP capture listens.
@@ -240,6 +244,7 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 	}
 	s.sameHost.init()
 	s.sameHost.check = s.probeSameHost
+	s.routes = netutil.RoutedSubnets
 	s.listen = protocolListeners{
 		hsrp: protocol.ListenHSRP,
 		vrrp: protocol.ListenVRRP,
@@ -406,7 +411,7 @@ func closed(ch <-chan struct{}) bool {
 // stopContext returns a context that is done once stop is closed or cancel is
 // called. A nil stop never closes.
 func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), stopKey{}, stop))
 	if stop != nil {
 		go func() {
 			select {
@@ -442,13 +447,18 @@ func (s *Scanner) genContext(gen uint64) (context.Context, context.CancelFunc) {
 // once the generation live now ends, and never done while none is live, as
 // before the first Start or after Stop.
 func (s *Scanner) liveContext() (context.Context, context.CancelFunc) {
+	return stopContext(s.liveStop())
+}
+
+// liveStop returns the channel that ends the generation live now, or nil
+// while none is.
+func (s *Scanner) liveStop() <-chan struct{} {
 	s.runMu.Lock()
-	live, bg := s.active, s.bgStopCh
-	s.runMu.Unlock()
-	if !live {
-		return context.WithCancel(context.Background())
+	defer s.runMu.Unlock()
+	if !s.active {
+		return nil
 	}
-	return stopContext(bg)
+	return s.bgStopCh
 }
 
 // writeResult runs write under state.Mu when generation gen's results are
@@ -941,8 +951,9 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		return
 	}
 
-	// Hostname resolution after all host discovery is done
-	s.setProgress(gen, "hostname_resolving", 90, len(s.GetHosts()))
+	// Hostname resolution after all host discovery is done, but for the
+	// hosts of learned subnets, whose names nothing below waits for.
+	s.setProgress(gen, "hostname_resolving", 90, s.namedFirst())
 	nameCtx, cancelNames := stopContext(stop)
 	s.resolveHostnames(nameCtx)
 	cancelNames()
@@ -1262,15 +1273,15 @@ func (s *Scanner) processDHCPResults(gen uint64, servers []models.DHCPServerInfo
 	s.lookupScanVendors(gen, nil, unknown, m)
 }
 
-// resolveHostnames resolves DNS PTR for all discovered hosts.
+// lookupNames resolves DNS PTR for the discovered hosts.
 // Safe to call concurrently from multiple goroutines - only resolves
 // IPs not yet in hostnameMap and merges results.
 // Also shares hostnames across IPv4/IPv6 hosts with the same MAC.
 // hostnameRetry is how long an IP whose name lookup came back empty is left
-// alone before resolveHostnames asks again.
-const hostnameRetry = 10 * time.Minute
+// alone before lookupNames asks again.
+var hostnameRetry = 10 * time.Minute
 
-// resolveHostnamesFn is the network lookup resolveHostnames uses; tests
+// resolveHostnamesFn is the network lookup lookupNames uses; tests
 // replace it so they send nothing.
 var resolveHostnamesFn = hostname.ResolveHostnames
 
@@ -1371,9 +1382,13 @@ func (s *Scanner) staleNameLocked(ip string, start uint64) bool {
 	return s.namesCleared > start || s.forgotSinceLocked(ip, start)
 }
 
-// resolveHostnames is described above hostnameRetry. In IPv6-only mode it
-// first ARP-scans the IPv4 subnets; that scan sends nothing once ctx is done.
-func (s *Scanner) resolveHostnames(ctx context.Context) {
+// lookupNames is described above hostnameRetry. It asks the hosts outside the
+// learned subnets, or with learned a batch of those in them, and returns how
+// many of the latter are left to ask. began is when the lookup these hosts
+// are asked in began. In IPv6-only mode it first ARP-scans the IPv4 subnets
+// for hosts to take part beside those in the list, and returns them; that
+// scan sends nothing once ctx is done. With learned they are given in extra.
+func (s *Scanner) lookupNames(ctx context.Context, learned bool, began time.Time, extra []models.HostEntry) (left int, extraHosts []models.HostEntry) {
 	// The lookup starts with the snapshot, so a host whose address passes
 	// to another device after it is told apart.
 	s.state.Mu.RLock()
@@ -1387,16 +1402,20 @@ func (s *Scanner) resolveHostnames(ctx context.Context) {
 
 	// In IPv6-only mode, do an internal ARP scan to obtain IPv4->MAC mappings.
 	// Hostnames resolved from IPv4 will be shared to IPv6 hosts via MAC matching.
-	if s.mode() == models.IPModeIPv6 {
-		if extra := s.arpForHostnames(ctx); len(extra) > 0 {
-			hostsCopy = append(hostsCopy, extra...)
-		}
+	if !learned && s.mode() == models.IPModeIPv6 {
+		extra = s.arpForHostnames(ctx)
+	}
+	hostsCopy = append(hostsCopy, extra...)
+	own := make(map[string]bool, len(extra)) // on the interface's own subnets
+	for _, h := range extra {
+		own[h.IP] = true
 	}
 
 	// Only resolve IPs we haven't resolved yet, and not ones that came back
 	// empty a short while ago.
 	now := time.Now()
 	var ips []string
+	missed := make(map[string]bool)
 	seen := make(map[string]bool)
 	s.hostnameMu.RLock()
 	for _, h := range hostsCopy {
@@ -1407,12 +1426,16 @@ func (s *Scanner) resolveHostnames(ctx context.Context) {
 		if _, ok := s.hostnameMap[h.IP]; ok {
 			continue
 		}
-		if t, ok := s.hostnameMiss[h.IP]; ok && now.Sub(t) < hostnameRetry {
-			continue
+		if t, ok := s.hostnameMiss[h.IP]; ok {
+			if began.Sub(t) < hostnameRetry {
+				continue
+			}
+			missed[h.IP] = true
 		}
 		ips = append(ips, h.IP)
 	}
 	s.hostnameMu.RUnlock()
+	ips, rest, left := s.noteOrder().nameTargets(ips, own, missed, learned)
 
 	if len(ips) > 0 {
 		entries := resolveHostnamesFn(ctx, ips)
@@ -1484,9 +1507,10 @@ func (s *Scanner) resolveHostnames(ctx context.Context) {
 			macHostname[mac] = name
 		}
 	}
-	// Second pass: fill missing hostnames from MAC match
+	// Second pass: fill missing hostnames from MAC match. A host still to be
+	// asked may have a name of its own.
 	for _, h := range hostsCopy {
-		if s.staleNameLocked(h.IP, start) {
+		if rest[h.IP] || s.staleNameLocked(h.IP, start) {
 			continue
 		}
 		if hn, ok := s.hostnameMap[h.IP]; (!ok || hn == "") && h.MAC != "" {
@@ -1525,36 +1549,16 @@ func (s *Scanner) resolveHostnames(ctx context.Context) {
 	}
 	s.hostnameMu.RUnlock()
 	s.state.Mu.Unlock()
+	return left, extra
 }
 
 // resolveWatchNames looks up the names of the hosts the ARP and NDP watches
 // added, in the background: the lookups can take minutes on many silent
 // hosts, and the watch that found them must go on watching meanwhile.
 func (s *Scanner) resolveWatchNames() {
-	s.watchNamesMu.Lock()
-	defer s.watchNamesMu.Unlock()
-	if s.watchNaming {
-		s.watchAgain = true
-		return
-	}
-	s.watchNaming = true
-	s.nameJobs.Add(1)
-	go func() {
-		defer s.nameJobs.Done()
-		for {
-			ctx, cancel := s.liveContext()
-			s.resolveHostnames(ctx)
-			cancel()
-			s.watchNamesMu.Lock()
-			if !s.watchAgain {
-				s.watchNaming = false
-				s.watchNamesMu.Unlock()
-				return
-			}
-			s.watchAgain = false
-			s.watchNamesMu.Unlock()
-		}
-	}()
+	s.watchNames.request(&s.nameJobs, s.liveStop(), nil, func(ctx context.Context, _ []models.HostEntry) {
+		s.resolveHostnames(ctx)
+	})
 }
 
 // backgroundResolveNotes runs a full port scan + HTTP title probe in background

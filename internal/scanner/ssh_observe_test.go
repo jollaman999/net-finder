@@ -76,9 +76,9 @@ func sshScanner(t testing.TB, am *alert.AlertManager, names map[string]string) (
 func waitSSHNames(t testing.TB, s *Scanner) {
 	t.Helper()
 	for i := 0; i < 400; i++ {
-		s.ssh.resolveMu.Lock()
-		busy := s.ssh.resolving
-		s.ssh.resolveMu.Unlock()
+		s.sshNames.mu.Lock()
+		busy := s.sshNames.running
+		s.sshNames.mu.Unlock()
 		if !busy {
 			return
 		}

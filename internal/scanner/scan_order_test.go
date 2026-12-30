@@ -661,9 +661,7 @@ func TestRoutedSubnetHeardInARPStaysFirst(t *testing.T) {
 	half := &net.IPNet{IP: net.ParseIP(hostIn(forgedNet(1), 128)).To4(), Mask: net.CIDRMask(25, 32)}
 	s.subnets = slices.Insert(s.subnets, 3, heard, plain)
 	s.SetHeardSubnets([]*net.IPNet{heard, plain})
-	old := routedSubnets
-	t.Cleanup(func() { routedSubnets = old })
-	routedSubnets = func(string) []*net.IPNet {
+	s.routes = func(string) []*net.IPNet {
 		return []*net.IPNet{heard, forgedNet(0), half}
 	}
 	order := s.noteOrder()

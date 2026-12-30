@@ -101,9 +101,9 @@ func TestStopEndsTheARPScanForHostnames(t *testing.T) {
 	answered := protocol.NewARPResult()
 	answered.Add(net.IPv4(192, 0, 2, 40), net.HardwareAddr{2, 0, 0, 0, 0, 0x40})
 	sshResolved := func(s *Scanner) bool {
-		s.ssh.resolveMu.Lock()
-		defer s.ssh.resolveMu.Unlock()
-		return !s.ssh.resolving
+		s.sshNames.mu.Lock()
+		defer s.sshNames.mu.Unlock()
+		return !s.sshNames.running
 	}
 	for _, tc := range []struct {
 		name string

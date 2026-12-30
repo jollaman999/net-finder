@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"maps"
 	"net"
 	"slices"
@@ -66,12 +67,6 @@ type sshState struct {
 	scanAt map[string]map[string]time.Time
 	agedAt time.Time
 	now    func() time.Time // replaced in tests
-
-	// One name lookup runs at a time for the hosts SSH sightings add; a
-	// request while it runs makes it go round once more.
-	resolveMu sync.Mutex
-	resolving bool
-	again     bool
 
 	// mails holds the mails of the SSH updates in the order the updates
 	// were made, each waiting for the vendor lookups it needs; mailing is
@@ -1149,30 +1144,9 @@ func (s *Scanner) sshAfter(ch sshChanges, m *sshMail, unknown map[[3]byte][]stri
 // the background: the lookups can take minutes on many silent hosts, and the
 // collector that reports them must not wait for that.
 func (s *Scanner) resolveSSHNames() {
-	st := &s.ssh
-	st.resolveMu.Lock()
-	if st.resolving {
-		st.again = true
-		st.resolveMu.Unlock()
-		return
-	}
-	st.resolving = true
-	st.resolveMu.Unlock()
-	go func() {
-		for {
-			ctx, cancel := s.liveContext()
-			s.resolveHostnames(ctx)
-			cancel()
-			st.resolveMu.Lock()
-			if !st.again {
-				st.resolving = false
-				st.resolveMu.Unlock()
-				return
-			}
-			st.again = false
-			st.resolveMu.Unlock()
-		}
-	}()
+	s.sshNames.request(&s.nameJobs, s.liveStop(), nil, func(ctx context.Context, _ []models.HostEntry) {
+		s.resolveHostnames(ctx)
+	})
 }
 
 // sshNameLocked returns a name one of h's sources heard for its address

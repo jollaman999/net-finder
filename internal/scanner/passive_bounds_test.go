@@ -114,6 +114,7 @@ func TestLearnedSubnetsLimit(t *testing.T) {
 		if v4, v6 := len(s.snapshotSubnets())-1, len(s.snapshotSubnetsV6()); v4 != want || v6 != want {
 			t.Errorf("limit %d: learned %d IPv4 and %d IPv6 subnets, want %d of each", limit, v4, v6, want)
 		}
+		s.nameJobs.Wait()
 	}
 }
 

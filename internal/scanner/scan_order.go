@@ -63,7 +63,7 @@ func (s *Scanner) noteOrder() noteOrder {
 	// The first one added counts. A subnet the routing table names is one to
 	// scan whoever sent ARP from it.
 	if s.iface != nil {
-		for _, n := range routedSubnets(s.iface.Name) {
+		for _, n := range s.routes(s.iface.Name) {
 			add(n, notLearned)
 		}
 	}
