@@ -59,16 +59,29 @@ func writeStaleCaches(t *testing.T, dir string) {
 	}
 }
 
+// loadAndRefresh loads the database as a scan does: with the lists there
+// are, and then with those due downloaded.
+func loadAndRefresh(t *testing.T) *OUIDatabase {
+	t.Helper()
+	db, err := LoadOUI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db.NeedsRefresh() {
+		if next := db.Refresh(); next != nil {
+			return next
+		}
+	}
+	return db
+}
+
 func TestLoadOUIStaleCacheFailedDownloadNotRetriedEachLoad(t *testing.T) {
 	calls, dir := failingSources(t)
 	writeStaleCaches(t, dir)
 
 	var got []int32
 	for range 3 {
-		db, err := LoadOUI()
-		if err != nil {
-			t.Fatal(err)
-		}
+		db := loadAndRefresh(t)
 		if v := db.Vendors["3C:AA:BB"]; v != "Stale Vendor" {
 			t.Fatalf("vendor from stale cache = %q, want Stale Vendor", v)
 		}
@@ -89,9 +102,7 @@ func TestLoadOUIStaleCacheRetriedAfterDelay(t *testing.T) {
 
 	load := func() int32 {
 		t.Helper()
-		if _, err := LoadOUI(); err != nil {
-			t.Fatal(err)
-		}
+		loadAndRefresh(t)
 		return calls.Load()
 	}
 	if got := load(); got != 5 {

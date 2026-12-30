@@ -383,7 +383,7 @@ The time and the result of every check, Check now or the timer, failed or not, a
 
 ## How It Works
 
-1. **OUI database load** - Downloads and caches the IEEE OUI vendor database
+1. **OUI database load** - Downloads and caches the IEEE OUI vendor database. With a cached copy older than 7 days the scan starts at once with that copy; the new one is downloaded in the background, and the vendors already listed are then updated from it. Without a copy the scan waits for the download
 2. **Parallel scanning** - Runs all discovery phases concurrently (based on `-mode`):
    - ARP scan across attached IPv4 subnets, MAC harvest / L3 probes across remote subnets, and/or NDP scan across IPv6 subnets, followed by hostname resolution
    - DHCP/DHCPv6 server detection, followed by DNS spoofing checks

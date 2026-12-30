@@ -455,6 +455,7 @@ func (s *Scanner) sshLookupVendors(unknown map[[3]byte][]string, m *sshMail) {
 // whose answer is handed to found with the prefix's MACs, and has m, when
 // not nil, wait for them.
 func (s *Scanner) lookupVendorsLater(unknown map[[3]byte][]string, m *sshMail, found func(macs []string, vendor string)) {
+	s.renameLateVendors()
 	db := s.ouiDB()
 	for _, macs := range unknown {
 		hw, err := net.ParseMAC(macs[0])

@@ -53,16 +53,13 @@ func (s *listServer) set(path, body string) {
 	s.lists[path] = body
 }
 
-// load runs LoadOUI and returns the database and the requests it made.
+// load runs loadAndRefresh and returns the database and the requests it made.
 func (s *listServer) load(t *testing.T) (*OUIDatabase, map[string]int) {
 	t.Helper()
 	s.mu.Lock()
 	s.calls = map[string]int{}
 	s.mu.Unlock()
-	db, err := LoadOUI()
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := loadAndRefresh(t)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return db, s.calls

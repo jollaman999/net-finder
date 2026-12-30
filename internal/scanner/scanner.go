@@ -40,8 +40,9 @@ type Scanner struct {
 	learnedV4, learnedV6 int
 	// ouiDB is replaced by each scan while a replaced scan may still be
 	// reading it: read it through ouiDB().
-	ouiPtr   atomic.Pointer[oui.OUIDatabase]
-	alertMgr *alert.AlertManager
+	ouiPtr     atomic.Pointer[oui.OUIDatabase]
+	ouiRefresh ouiRefresh
+	alertMgr   *alert.AlertManager
 
 	// IPv6 fields
 	localIPv6     net.IP
@@ -826,6 +827,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	if stopped() {
 		return
 	}
+	s.refreshOUI()
 
 	// All phases run in parallel after OUI load
 	s.setProgress(gen, "scan_parallel", 10, 0)

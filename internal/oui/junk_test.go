@@ -29,10 +29,7 @@ func serveOUI(t *testing.T, body string) string {
 func TestJunkAnswerKeepsTheOldList(t *testing.T) {
 	dir := serveOUI(t, "<html><body>Please log in to the network</body></html>")
 	writeStaleCaches(t, dir)
-	db, err := LoadOUI()
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := loadAndRefresh(t)
 	if v := db.Vendors["3C:AA:BB"]; v != "Stale Vendor" {
 		t.Errorf("vendor %q, want the old list's", v)
 	}
@@ -51,10 +48,7 @@ func TestDownloadedListReplacesTheOldOne(t *testing.T) {
 	}
 	dir := serveOUI(t, b.String())
 	writeStaleCaches(t, dir)
-	db, err := LoadOUI()
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := loadAndRefresh(t)
 	if v := db.Vendors["3C:00:07"]; v != "Vendor 7" {
 		t.Errorf("vendor %q, want the new list's", v)
 	}

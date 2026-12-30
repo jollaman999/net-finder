@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,14 @@ type OUIDatabase struct {
 	apiJobs   map[string]*apiJob
 	apiQueue  []string
 	apiWorker bool
+	// next is the database Refresh made of this one. The online lookups
+	// still running here give it their answers too. Guarded by apiMu.
+	next *OUIDatabase
+	// lists holds when each vendor list in the database was downloaded, in
+	// the order of loadLists; zero for one there was none of. old is
+	// whether one of them is due to be downloaded again.
+	lists []time.Time
+	old   bool
 }
 
 // apiJob is one online lookup of a prefix, and what to call with its answer.
@@ -158,22 +167,27 @@ func cachedList(path string) (list ouiList, unsaved, have bool) {
 	return list, false, have
 }
 
-// loadList returns the vendor list cached at path. One that is missing or
-// older than ouiMaxAge is downloaded; an old copy beats none, so it is used
-// when the download fails or has to wait.
-func loadList(path string, download func() ([]byte, error)) ([]byte, error) {
+// loadList returns the vendor list cached at path. One that is missing is
+// downloaded. One older than ouiMaxAge is too when refresh is set; an old
+// copy beats none, so it is used when the download fails or has to wait.
+// Without refresh it is returned at once, and old tells it is due to be
+// downloaded.
+func loadList(path string, refresh bool, download func() ([]byte, error)) (list ouiList, old bool, err error) {
 	list, unsaved, have := cachedList(path)
 	if have && ouiNow().Sub(list.at) < ouiMaxAge {
 		if unsaved {
 			saveList(path, list)
 		}
-		return list.data, nil
+		return list, false, nil
 	}
 	if !refreshDue(path, have) {
 		if have {
-			return list.data, nil
+			return list, false, nil
 		}
-		return nil, fmt.Errorf("no vendor list: its download failed less than %v ago", ouiNoListRetryDelay)
+		return ouiList{}, false, fmt.Errorf("no vendor list: its download failed less than %v ago", ouiNoListRetryDelay)
+	}
+	if have && !refresh {
+		return list, true, nil
 	}
 
 	data, err := download()
@@ -181,13 +195,14 @@ func loadList(path string, download func() ([]byte, error)) ([]byte, error) {
 		refreshFailed(path)
 		// Another scan may have got one meanwhile.
 		if list, _, have := cachedList(path); have {
-			return list.data, nil
+			return list, false, nil
 		}
-		return nil, err
+		return ouiList{}, false, err
 	}
 	refreshDone(path)
-	saveList(path, ouiList{data, ouiNow()})
-	return data, nil
+	list = ouiList{data, ouiNow()}
+	saveList(path, list)
+	return list, false, nil
 }
 
 // saveList saves list at path, or keeps it in memory when that fails, so the
@@ -248,7 +263,43 @@ AC:DE:48	Private/KVM
 42:01:0A	Google Cloud
 `
 
+// LoadOUI returns the vendor database. It waits for the download of a list
+// there is no copy of, but not for that of an old one: NeedsRefresh tells
+// there is one, and Refresh downloads it.
 func LoadOUI() (*OUIDatabase, error) {
+	lists, old := loadLists(false)
+	db := newDatabase(lists)
+	db.old = old
+	return db, nil
+}
+
+// NeedsRefresh reports whether a list in the database is due to be
+// downloaded again.
+func (db *OUIDatabase) NeedsRefresh() bool { return db.old }
+
+// Refresh downloads the lists that are due and returns the database made of
+// them, or nil when none is newer than what db holds. db itself stays as it
+// is.
+func (db *OUIDatabase) Refresh() *OUIDatabase {
+	lists, _ := loadLists(true)
+	if slices.EqualFunc(lists, db.lists, func(l ouiList, at time.Time) bool { return l.at.Equal(at) }) {
+		return nil
+	}
+	next := newDatabase(lists)
+	db.apiMu.Lock()
+	defer db.apiMu.Unlock()
+	for prefix, vendor := range db.apiCache {
+		if vendor != "" || next.apiCache[prefix] == "" {
+			next.apiCache[prefix] = vendor
+		}
+	}
+	db.next = next
+	return next
+}
+
+// newDatabase makes a database of lists, custom-oui.conf and the vendors
+// found online before.
+func newDatabase(lists []ouiList) *OUIDatabase {
 	db := &OUIDatabase{
 		Vendors:  make(map[string]string),
 		custom:   make(map[string]bool),
@@ -256,45 +307,39 @@ func LoadOUI() (*OUIDatabase, error) {
 		prefix2:  make(map[[2]byte]string),
 		apiCache: make(map[string]string),
 	}
-
-	if err := db.loadIEEE(); err != nil {
-		// IEEE OUI load failed, continue without it
-		_ = err
+	for _, l := range lists {
+		db.parseIEEEData(l.data)
+		db.lists = append(db.lists, l.at)
 	}
-
-	db.loadExtendedIEEE()
 	db.loadCustomConfig()
 	db.loadAPICache()
-
-	return db, nil
+	return db
 }
 
-func (db *OUIDatabase) loadIEEE() error {
-	data, err := loadList(ouiCachePath(), downloadOUI)
-	if err != nil {
-		return err
+// loadLists returns the IEEE list and the extended ones after it, each as
+// loadList does and empty when there is none. old is whether one of them is
+// due to be downloaded, which only happens without refresh.
+func loadLists(refresh bool) (lists []ouiList, old bool) {
+	load := func(path string, download func() ([]byte, error)) {
+		// Without a list, go on with the others.
+		l, o, _ := loadList(path, refresh, download)
+		lists = append(lists, l)
+		old = old || o
 	}
-	return db.parseIEEEData(data)
-}
+	load(ouiCachePath(), downloadOUI)
 
-func (db *OUIDatabase) loadExtendedIEEE() {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		home = "/tmp"
 	}
 	cacheDir := filepath.Join(home, ".cache", "net-finder")
-
 	client := &http.Client{Timeout: 60 * time.Second}
-
 	for _, ext := range extendedOUIURLs {
-		data, err := loadList(filepath.Join(cacheDir, ext.cache), func() ([]byte, error) {
+		load(filepath.Join(cacheDir, ext.cache), func() ([]byte, error) {
 			return fetchOUI(client, ext.url)
 		})
-		if err != nil {
-			continue
-		}
-		db.parseIEEEData(data)
 	}
+	return lists, old
 }
 
 // minOUIEntries is how many assignments a downloaded list has at least; the
@@ -731,6 +776,11 @@ func (db *OUIDatabase) setAPICacheLocked(prefix, vendor string) {
 		db.apiCache = make(map[string]string)
 	}
 	db.apiCache[prefix] = vendor
+	if db.next != nil {
+		db.next.apiMu.Lock()
+		db.next.setAPICacheLocked(prefix, vendor)
+		db.next.apiMu.Unlock()
+	}
 }
 
 // finishAPIJob ends the lookup of prefix, which found the vendor v ("" for
