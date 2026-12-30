@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,15 +79,69 @@ func (r *ARPResult) Add(ip net.IP, mac net.HardwareAddr) {
 // ARP watch learns in all later on (maxLearnedSubnets in the scanner).
 const maxStartSubnets = 64
 
+// maxLeftOutNamed bounds the left-out subnets the log line names.
+const maxLeftOutNamed = 3
+
+// cgnatRange is the shared address space of carrier-grade NAT (RFC 6598). It
+// is neither private nor reachable from the internet.
+var cgnatRange = net.IPNet{IP: net.IP{100, 64, 0, 0}, Mask: net.CIDRMask(10, 32)}
+
+// publicIPv4 reports whether ip is an address of the internet: global unicast,
+// and neither private nor in the shared address space.
+func publicIPv4(ip net.IP) bool {
+	return ip.To4() != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgnatRange.Contains(ip)
+}
+
 // subnetsHeard collects the /24 of each ARP sender, at most maxStartSubnets
 // of them in the order they were heard: each one becomes a subnet to scan,
 // and any device on the link can send ARP from any address. A /24 inside one
-// of known is scanned with it and is left out.
+// of known is scanned with it and is left out, and so is one takes refuses.
 type subnetsHeard struct {
+	own   []net.IP // the addresses of the interface listened on
 	known []*net.IPNet
 	seen  map[string]bool
 	list  []*net.IPNet
 	over  bool // a subnet was left out for the bound
+
+	leftOut     []*net.IPNet // refused by takes, at most maxStartSubnets
+	leftOutOver bool         // more were refused than leftOut holds
+}
+
+// takes reports whether a subnet is scanned because ip sent ARP. A private
+// one always is. A public one is only when own has a public address: the link
+// then carries public subnets, while elsewhere a forged or misconfigured
+// sender would have the internet scanned. A sender in the shared address
+// space is also taken when own has an address there.
+func (h *subnetsHeard) takes(ip net.IP) bool {
+	if ip.IsPrivate() {
+		return true
+	}
+	for _, a := range h.own {
+		if publicIPv4(a) || (cgnatRange.Contains(a) && cgnatRange.Contains(ip)) {
+			return true
+		}
+	}
+	return false
+}
+
+// leftOutNote is the log line on the subnets takes refused, "" for none.
+func (h *subnetsHeard) leftOutNote(iface string) string {
+	if len(h.leftOut) == 0 {
+		return ""
+	}
+	var names []string
+	for _, sn := range h.leftOut[:min(len(h.leftOut), maxLeftOutNamed)] {
+		names = append(names, sn.String())
+	}
+	if len(h.leftOut) > maxLeftOutNamed {
+		names = append(names, "...")
+	}
+	count := fmt.Sprint(len(h.leftOut))
+	if h.leftOutOver {
+		count = "more than " + count
+	}
+	return fmt.Sprintf("%s subnet(s) outside the private ranges heard in ARP on %s are not added to the scan (%s), as %s has no public address; to scan them, name every subnet to scan with -s",
+		count, iface, strings.Join(names, ", "), iface)
 }
 
 func (h *subnetsHeard) add(addr []byte) {
@@ -105,19 +160,24 @@ func (h *subnetsHeard) add(addr []byte) {
 	if h.seen[key] {
 		return
 	}
-	if len(h.list) >= maxStartSubnets {
-		h.over = true
+	list, over := &h.list, &h.over
+	if !h.takes(ip) {
+		list, over = &h.leftOut, &h.leftOutOver
+	}
+	if len(*list) >= maxStartSubnets {
+		*over = true
 		return
 	}
 	if h.seen == nil {
 		h.seen = make(map[string]bool)
 	}
 	h.seen[key] = true
-	h.list = append(h.list, subnet)
+	*list = append(*list, subnet)
 }
 
 // DiscoverSubnets listens to the ARP on iface for duration and returns the
-// /24 of each sender outside known, at most maxStartSubnets of them.
+// /24 of each sender outside known, at most maxStartSubnets of them. When
+// iface has no public address, the public ones are left out (see takes).
 func DiscoverSubnets(iface *net.Interface, known []*net.IPNet, duration time.Duration) ([]*net.IPNet, error) {
 	sock, err := netutil.NewRawSocket(iface.Name)
 	if err != nil {
@@ -129,7 +189,18 @@ func DiscoverSubnets(iface *net.Interface, known []*net.IPNet, duration time.Dur
 		return nil, fmt.Errorf("failed to set BPF filter: %v", err)
 	}
 
-	heard := subnetsHeard{known: known}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the addresses of %s: %v", iface.Name, err)
+	}
+	var own []net.IP
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok {
+			own = append(own, ipnet.IP)
+		}
+	}
+
+	heard := subnetsHeard{own: own, known: known}
 	deadline := time.Now().Add(duration)
 
 	for time.Now().Before(deadline) {
@@ -156,6 +227,9 @@ func DiscoverSubnets(iface *net.Interface, known []*net.IPNet, duration time.Dur
 	}
 	if heard.over {
 		logx.Warnf("ARP on %s names more than %d subnets; the first %d are scanned", iface.Name, maxStartSubnets, maxStartSubnets)
+	}
+	if note := heard.leftOutNote(iface.Name); note != "" {
+		logx.Warnf("%s", note)
 	}
 
 	return heard.list, nil
