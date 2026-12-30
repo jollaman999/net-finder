@@ -2,11 +2,13 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"net-finder/internal/logx"
@@ -37,6 +39,16 @@ var l3Dial = func(ctx context.Context, addr string, timeout time.Duration) (net.
 // the replies had time to arrive or ctx is done. A variable so tests can stand
 // in for the raw socket.
 var icmpSweep = runICMPSweep
+
+// icmpListen opens the raw socket of the ping sweep. A variable so tests can
+// stand in for it.
+var icmpListen = func() (net.PacketConn, error) {
+	return icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+}
+
+// pingRetryWait is how long a ping the full send buffer refused waits before
+// it is tried again.
+const pingRetryWait = 20 * time.Millisecond
 
 // addrProbe is the port probing of one address: the ctx its port goroutines
 // wait and dial with, and how many workers share it (an address listed twice
@@ -215,7 +227,7 @@ feed:
 // runICMPSweep is the ICMP echo sweep of l3Probe. It needs raw-socket
 // privilege and does nothing without it. Only replies from targetSet count.
 func runICMPSweep(ctx context.Context, targets []net.IP, targetSet map[string]bool, timeout time.Duration, markAlive func(ip string)) {
-	c, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	c, err := icmpListen()
 	if err != nil {
 		return
 	}
@@ -270,7 +282,16 @@ func runICMPSweep(ctx context.Context, targets []net.IP, targetSet map[string]bo
 		if err != nil {
 			continue
 		}
-		c.WriteTo(b, &net.IPAddr{IP: ip})
+		// A ping to an address on this link that nobody has stays in the
+		// socket's send buffer until the kernel gives up resolving it, three
+		// seconds. A few hundred of them fill the buffer, and the kernel
+		// refuses the next ping rather than make it wait.
+		for {
+			_, err := c.WriteTo(b, &net.IPAddr{IP: ip})
+			if !errors.Is(err, syscall.ENOBUFS) || !sleepContext(ctx, pingRetryWait) {
+				break
+			}
+		}
 	}
 	// Give replies time to arrive, then stop the reader.
 	sleepContext(ctx, timeout)

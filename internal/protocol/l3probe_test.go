@@ -1,16 +1,22 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"net-finder/internal/netutil"
+
+	"golang.org/x/net/ipv4"
 )
 
 // onAlive hears of each live address once, as it answers: the loopback
@@ -324,5 +330,113 @@ func TestL3ProbeIPsStopsWithItsContext(t *testing.T) {
 	}
 	if !alive["192.0.2.1"] {
 		t.Errorf("alive = %v, want the host that answered before the stop", alive)
+	}
+}
+
+// fullConn stands in for the raw socket of the ping sweep. As the kernel does,
+// it holds the pings to addresses nobody has for a while and refuses any
+// further one with ENOBUFS once it holds room of them; the others are
+// answered.
+type fullConn struct {
+	net.PacketConn
+	mu      sync.Mutex
+	silent  func(ip string) bool
+	room    int
+	held    int
+	refused int
+	pinged  map[string]int
+	replies chan []byte
+	from    chan net.Addr
+}
+
+func (c *fullConn) WriteTo(b []byte, to net.Addr) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.held >= c.room {
+		c.refused++
+		return 0, &net.OpError{Op: "write", Err: os.NewSyscallError("sendto", syscall.ENOBUFS)}
+	}
+	ip := to.String()
+	c.pinged[ip]++
+	if c.silent(ip) {
+		c.held++
+		time.AfterFunc(60*time.Millisecond, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.held--
+		})
+		return len(b), nil
+	}
+	r := bytes.Clone(b)
+	r[0] = byte(ipv4.ICMPTypeEchoReply)
+	c.replies <- r
+	c.from <- to
+	return len(b), nil
+}
+
+func (c *fullConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	select {
+	case r := <-c.replies:
+		return copy(b, r), <-c.from, nil
+	case <-time.After(10 * time.Millisecond):
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+}
+
+func (c *fullConn) SetReadDeadline(time.Time) error { return nil }
+func (c *fullConn) Close() error                    { return nil }
+
+// A host that answers only pings is found also when the pings before its own,
+// to addresses nobody has, fill the socket's send buffer. Every address is
+// pinged once, and a full buffer does not hold the sweep up after its end.
+func TestPingSweepWaitsForTheSendBuffer(t *testing.T) {
+	conn := &fullConn{room: 20, pinged: map[string]int{}, replies: make(chan []byte, 200), from: make(chan net.Addr, 200),
+		silent: func(ip string) bool { return !strings.HasSuffix(ip, "0") }}
+	old := icmpListen
+	icmpListen = func() (net.PacketConn, error) { return conn, nil }
+	t.Cleanup(func() { icmpListen = old })
+	var targets []net.IP
+	set := map[string]bool{}
+	var want []string
+	for i := 1; i <= 100; i++ {
+		ip := net.IPv4(192, 0, 2, byte(i))
+		targets = append(targets, ip)
+		set[ip.String()] = true
+		if i%10 == 0 {
+			want = append(want, ip.String())
+		}
+	}
+	var mu sync.Mutex
+	var alive []string
+	runICMPSweep(context.Background(), targets, set, 100*time.Millisecond, func(ip string) {
+		mu.Lock()
+		defer mu.Unlock()
+		alive = append(alive, ip)
+	})
+	if !slices.Equal(alive, want) {
+		t.Errorf("answered: %v, want %v", alive, want)
+	}
+	if conn.refused == 0 {
+		t.Error("the buffer was never full; the test proves nothing")
+	}
+	var wrong []string
+	for _, ip := range targets {
+		if conn.pinged[ip.String()] != 1 {
+			wrong = append(wrong, ip.String())
+		}
+	}
+	if len(wrong) > 0 {
+		t.Errorf("%d addresses not pinged exactly once, the first %s", len(wrong), wrong[0])
+	}
+
+	conn.mu.Lock()
+	conn.room = 0
+	conn.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	runICMPSweep(ctx, targets, set, time.Minute, func(string) {})
+	if took := time.Since(begin); took > 2*time.Second {
+		t.Errorf("the sweep ended %v after its context, want at once", took)
 	}
 }
