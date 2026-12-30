@@ -295,6 +295,7 @@ func TestCommonPortsCountedBeforeDone(t *testing.T) {
 	var mu sync.Mutex
 	var atRest []counts
 	var duringCommon []int
+	probes := 0
 	oldSYN := synScanIPv4Fn
 	synScanIPv4Fn = func(_ *net.Interface, _ net.IP, targets []net.IP, ports []int, _ time.Duration, _ <-chan struct{}) (map[string][]int, error) {
 		mu.Lock()
@@ -315,6 +316,7 @@ func TestCommonPortsCountedBeforeDone(t *testing.T) {
 	probeServicesFn = func(string, []int, <-chan struct{}) (string, string) {
 		_, done, _ := noteCounts(s)
 		mu.Lock()
+		probes++
 		if done == 0 {
 			duringCommon = append(duringCommon, commonCount(s))
 		}
@@ -327,12 +329,20 @@ func TestCommonPortsCountedBeforeDone(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(duringCommon) != n || slices.Max(duringCommon) == 0 {
-		t.Errorf("common ports count while no host was done: %d probes, highest %d; want %d probes and a count that rises",
-			len(duringCommon), slices.Max(append(duringCommon, 0)), n)
+	if probes != n || slices.Max(append(duringCommon, 0)) == 0 {
+		t.Errorf("%d probes, highest common ports count while no host was done %d; want %d probes and a count that rises",
+			probes, slices.Max(append(duringCommon, 0)), n)
 	}
-	if want := []counts{{n, 0}, {n, 128}, {n, 256}}; !slices.Equal(atRest, want) {
-		t.Errorf("(common, done) as each batch of the other ports began: %v, want %v", atRest, want)
+	// The probes of one SYN scan may still run in the next one, those of the
+	// scan before it do not.
+	least := []counts{{0, 0}, {n, 0}, {n, 128}}
+	if len(atRest) != len(least) {
+		t.Fatalf("%d batches of the other ports, want %d", len(atRest), len(least))
+	}
+	for i, c := range atRest {
+		if c.common < least[i].common || c.done < least[i].done || c.done > i*noteBatchSize || c.common > n || c.done > c.common {
+			t.Errorf("(common, done) as batch %d of the other ports began: %v, want at least %v", i+1, c, least[i])
+		}
 	}
 	ns := s.GetStatus()["noteScan"].(map[string]interface{})
 	if ns["commonDone"] != n || ns["done"] != n || ns["total"] != n {

@@ -75,8 +75,17 @@ func recordSYN(t *testing.T) *synLog {
 	synScanIPv6Fn = func(_ *net.Interface, _, _ net.IP, targets []net.IP, ports []int, _ time.Duration, _ <-chan struct{}) (map[string][]int, error) {
 		return scan(targets, ports)
 	}
-	probeServicesFn = func(string, []int, <-chan struct{}) (string, string) { return "", "" }
-	t.Cleanup(func() { synScanIPv4Fn, synScanIPv6Fn, probeServicesFn = old4, old6, oldProbe })
+	probeServicesFn = func(string, []int, <-chan struct{}) (string, string) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return "", ""
+	}
+	t.Cleanup(func() {
+		// Orders the last call of a fake before its removal.
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		synScanIPv4Fn, synScanIPv6Fn, probeServicesFn = old4, old6, oldProbe
+	})
 	return l
 }
 

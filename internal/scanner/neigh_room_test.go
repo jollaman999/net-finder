@@ -101,11 +101,11 @@ func roomTestHosts(t *testing.T, n int) (*Scanner, []string) {
 func TestCommonPortsWaitForNeighborRoom(t *testing.T) {
 	for _, c := range []struct {
 		hosts, size int
-		common      []int
+		first       int // hosts of the first step
 	}{
-		{400, 768, []int{400}},
-		{1200, 768, []int{768, 432}},
-		{2000, 768, []int{768, 768, 464}},
+		{400, 768, 400},
+		{1200, 768, 768},
+		{2000, 768, 768},
 	} {
 		t.Run(fmt.Sprint(c.hosts), func(t *testing.T) {
 			nt := newNeighTable(t, c.size, 5)
@@ -116,8 +116,17 @@ func TestCommonPortsWaitForNeighborRoom(t *testing.T) {
 			if nt.notFound != 0 {
 				t.Errorf("%d hosts not reached for want of room, want 0", nt.notFound)
 			}
-			if !slices.Equal(nt.common, c.common) {
-				t.Errorf("common ports scanned in steps of %v hosts, want %v", nt.common, c.common)
+			// A step leaves room for the hosts of the last one still to be
+			// probed, but is a batch at least.
+			sum := 0
+			for i, n := range nt.common {
+				sum += n
+				if n > c.size || n < noteBatchSize && i < len(nt.common)-1 {
+					t.Errorf("step %d of the common ports has %d hosts", i+1, n)
+				}
+			}
+			if nt.common[0] != c.first || sum != c.hosts {
+				t.Errorf("common ports scanned in steps of %v hosts, want %d first and %d in all", nt.common, c.first, c.hosts)
 			}
 			if c.hosts <= c.size && nt.waits != 0 {
 				t.Errorf("waited %d times, want none", nt.waits)

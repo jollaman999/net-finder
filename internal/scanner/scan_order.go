@@ -141,8 +141,9 @@ func (o noteOrder) arrange(ips []string, open map[string][]int) (ordered []strin
 // subnets, for a note scan pass that is between two batches: they would wait
 // hours for the end of a pass over thousands of made-up hosts. It takes one
 // batch of them at most, so that the pass goes on however many turn up.
-// scanned is the note scan's, and so is what it returns (see resolveNotes).
-func (s *Scanner) scanQueuedFirst(gen uint64, bg <-chan struct{}, scanned map[string]bool) (retry []string) {
+// line and scanned are the note scan's, and so is what it returns (see
+// resolveNotes).
+func (s *Scanner) scanQueuedFirst(gen uint64, bg <-chan struct{}, line *probeLine, scanned map[string]bool) (retry []string) {
 	s.noteScanMu.RLock()
 	empty := s.noteScanGen != gen || len(s.noteQueue) == 0
 	s.noteScanMu.RUnlock()
@@ -171,7 +172,7 @@ func (s *Scanner) scanQueuedFirst(gen uint64, bg <-chan struct{}, scanned map[st
 	}
 	s.noteScanMu.Unlock()
 	v4ips, v6ips := s.noteTargets(take, scanned)
-	retry = s.resolveNotes(gen, bg, v4ips, v6ips)
+	retry = s.resolveNotesAnd(gen, bg, line, v4ips, v6ips, func() []string { return nil })
 	for _, ip := range retry {
 		delete(scanned, ip)
 	}
