@@ -65,6 +65,9 @@ type fakeHost struct {
 	// writes an event of a type nobody knows, then an alive event every
 	// aliveEvery until its input ends.
 	aliveOnly bool
+	// neverEnds is how many nf-agents say hello, end their output and then
+	// leave their session open.
+	neverEnds int
 	// home is the home directory of the account. noexecTmp and noexecHome
 	// make nf-agent copied to /tmp or to the home directory fail to run, as
 	// on a mount with noexec: from a shell with status 126, through sudo
@@ -405,6 +408,17 @@ const aliveEvery = 20 * time.Millisecond
 func (h *fakeHost) agent(ch ssh.Channel, root bool) {
 	_, _ = io.WriteString(ch.Stderr(), "nf-agent: starting\n")
 	_ = agentproto.Write(ch, agentproto.Event{Type: agentproto.TypeHello, Hello: &agentproto.Hello{Version: agentproto.Version, Arch: "amd64", Root: root, SameHost: !h.oldAgent}})
+	h.mu.Lock()
+	hold := h.neverEnds > 0
+	if hold {
+		h.neverEnds--
+	}
+	h.mu.Unlock()
+	if hold {
+		_ = ch.CloseWrite()
+		_, _ = io.Copy(io.Discard, ch)
+		return
+	}
 	sc := agentproto.NewScanner(ch)
 	first := true
 	ended := make(chan struct{})

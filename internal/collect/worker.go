@@ -493,7 +493,7 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 	if sudo {
 		cmd = "sudo -n " + cmd
 	}
-	p, err := sshconn.Start(c, cmd)
+	p, err := sshconn.Start(c, cmd, tm.command)
 	if err != nil {
 		_, _ = sshconn.Output(c, "rm -f "+sshconn.Quote(path), tm.command)
 		return errors.New("could not start the collector")
@@ -548,7 +548,7 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 	said := false
 	// end tells how nf-agent ended, once its output has.
 	end := func() error {
-		err := p.Wait()
+		err := within(tm.command, p.Wait)
 		status := -1
 		var exit *ssh.ExitError
 		if errors.As(err, &exit) {
@@ -572,8 +572,14 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 		return errors.New("the collector ended")
 	}
 
+	send := func(v any) error {
+		return within(tm.command, func() error { return agentproto.Write(p.Stdin, v) })
+	}
 	sent := w.lines
-	if err := agentproto.Write(p.Stdin, w.config()); err != nil {
+	if err := send(w.config()); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return errors.New("could not send the settings to the collector")
+		}
 		// One that could not be run may have ended before the settings
 		// were written; how it ended tells why.
 		t := time.NewTimer(tm.command)
@@ -619,13 +625,13 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 				return errExcluded
 			}
 			if !slices.Equal(lines, sent) {
-				if err := agentproto.Write(p.Stdin, w.config()); err != nil {
+				if err := send(w.config()); err != nil {
 					return errors.New("could not send the settings to the collector")
 				}
 				sent = lines
 			}
 		case req := <-w.sameHost:
-			if err := agentproto.Write(p.Stdin, req); err != nil {
+			if err := send(req); err != nil {
 				pending[req.ID] = req.IP
 				return errors.New("could not send a same-host request to the collector")
 			}
@@ -681,6 +687,23 @@ func (w *worker) runAgent(ctx context.Context, c *ssh.Client, path string, sudo 
 				logx.Debugf("SSH target %q: the collector reported an error (%d bytes)", w.name, len(ev.Message))
 			}
 		}
+	}
+}
+
+// within runs fn, which waits on the target, and gives up on it after d. A
+// target that stopped reading, or never ends a session, would hold it for as
+// long as the connection stands. An fn given up on ends once the connection
+// is closed.
+func within(d time.Duration, fn func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.C:
+		return os.ErrDeadlineExceeded
 	}
 }
 

@@ -110,7 +110,7 @@ func TestQuote(t *testing.T) {
 func TestStartEchoesAndCloseEndsTheRemoteInput(t *testing.T) {
 	s, c := connect(t)
 
-	p, err := Start(c, "echo-stdin")
+	p, err := Start(c, "echo-stdin", testTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestStartEchoesAndCloseEndsTheRemoteInput(t *testing.T) {
 func TestStartWaitReturnsTheExitStatus(t *testing.T) {
 	_, c := connect(t)
 
-	p, err := Start(c, "fail")
+	p, err := Start(c, "fail", testTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,6 +24,10 @@ type fakeServer struct {
 	ln     net.Listener
 	addr   string
 	signer ssh.Signer
+	// hold, when set, makes a jump host stop passing on what a direct-tcpip
+	// channel brings from the client once it reports true, until ended.
+	hold  func() bool
+	ended chan struct{}
 
 	mu        sync.Mutex
 	logins    int
@@ -104,6 +108,7 @@ func startServer(t *testing.T, auth serverAuth) *fakeServer {
 		ln:        ln,
 		addr:      ln.Addr().String(),
 		signer:    newSigner(t),
+		ended:     make(chan struct{}),
 		received:  map[string][]byte{},
 		connEnded: make(chan struct{}, 16),
 		stdinEOF:  make(chan struct{}, 16),
@@ -155,7 +160,10 @@ func startServer(t *testing.T, auth serverAuth) *fakeServer {
 		}
 	}()
 
-	t.Cleanup(func() { _ = ln.Close() })
+	t.Cleanup(func() {
+		close(s.ended)
+		_ = ln.Close()
+	})
 
 	return s
 }
@@ -234,8 +242,21 @@ func (s *fakeServer) direct(nc ssh.NewChannel) {
 		_, _ = io.Copy(ch, target)
 		_ = ch.Close()
 	}()
-	_, _ = io.Copy(target, ch)
+	_, _ = io.Copy(target, heldReader{ch, s})
 	_ = target.Close()
+}
+
+type heldReader struct {
+	io.Reader
+	s *fakeServer
+}
+
+func (r heldReader) Read(b []byte) (int, error) {
+	if r.s.hold != nil && r.s.hold() {
+		<-r.s.ended
+		return 0, io.EOF
+	}
+	return r.Reader.Read(b)
 }
 
 func exitWith(ch ssh.Channel, status uint32) {
