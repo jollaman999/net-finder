@@ -1823,7 +1823,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 }
 
 // resolveNotesAnd is resolveNotes that runs between before each batch of the
-// other ports, and adds the hosts it returns to its own. between may scan
+// other ports and between two steps of the common ones, and adds the hosts it returns to its own. between may scan
 // other hosts with resolveNotes. The hosts of the subnets set to be scanned
 // go before those of learned ones (noteOrder).
 func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips []string, between func() (retry []string)) (retry []string) {
@@ -1833,7 +1833,7 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips [
 	}
 	total6 := len(v6ips)
 	order := s.noteOrder()
-	v4ips, _ = order.arrange(v4ips, nil)
+	v4ips, first4 := order.arrange(v4ips, nil)
 	v6ips, first6 := order.arrange(v6ips, nil)
 
 	s.noteScanMu.Lock()
@@ -1980,6 +1980,11 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips [
 		probe := func(ip string, ports []int) (string, string) { return probes[ip](ports, bg) }
 		var synTook, probeTook time.Duration
 		for start := 0; start < len(ips) && !bgStopped(); {
+			if start > 0 {
+				if retry = append(retry, between()...); bgStopped() {
+					break
+				}
+			}
 			n := neighWait.room(ips[start:], bg)
 			if n == 0 {
 				break
@@ -2046,6 +2051,27 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips [
 		}
 	}
 
+	// synGroups is synSteps for hosts of which the first ones are outside the
+	// learned subnets. When their common ports take more than one step, each
+	// of which waits for the one before, the learned hosts come after every
+	// port of the others.
+	synGroups := func(version int, ips []string, first int, syn func(targets []net.IP, ports []int) (map[string][]int, error)) {
+		if first == 0 || first == len(ips) || neighborRoomFn(parseIPs(ips)) == len(ips) {
+			synSteps(version, ips, syn)
+			return
+		}
+		pass.batches += noteBatches(first) + noteBatches(len(ips)-first) - noteBatches(len(ips))
+		synSteps(version, ips[:first], syn)
+		if run := ahead; run != nil && !bgStopped() {
+			ahead = nil
+			run()
+		}
+		if !bgStopped() {
+			retry = append(retry, between()...)
+		}
+		synSteps(version, ips[first:], syn)
+	}
+
 	syn6 := func(targets []net.IP, ports []int) (map[string][]int, error) {
 		return synScanIPv6Fn(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
 	}
@@ -2058,7 +2084,7 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips [
 			pass.batches += noteBatches(first6) + noteBatches(len(v6ips)-first6) - noteBatches(len(v6ips))
 			synSteps(6, v6ips[:first6], syn6)
 			missed6 = warnSYN("IPv6", first6)
-			v6ips = v6ips[first6:]
+			v6ips, first6 = v6ips[first6:], 0
 			synMissed, synErr = missed, err
 		}
 	}
@@ -2068,7 +2094,7 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips [
 	// for HTTP/HTTPS/DB services. Falls back to connect scanning when the
 	// interface has no IPv4 address.
 	if len(v4ips) > 0 && s.localIP != nil {
-		synSteps(4, v4ips, func(targets []net.IP, ports []int) (map[string][]int, error) {
+		synGroups(4, v4ips, first4, func(targets []net.IP, ports []int) (map[string][]int, error) {
 			return synScanIPv4Fn(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
 		})
 		missed4 = warnSYN("IPv4", len(v4ips))
@@ -2084,7 +2110,7 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, v4ips, v6ips [
 	// when it has neither.
 	ahead = nil
 	if len(v6ips) > 0 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
-		synSteps(6, v6ips, syn6)
+		synGroups(6, v6ips, first6, syn6)
 		missed6 += warnSYN("IPv6", len(v6ips))
 	} else if len(v6ips) > 0 {
 		connectBegin := time.Now()

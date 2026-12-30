@@ -679,3 +679,94 @@ func TestRoutedSubnetHeardInARPStaysFirst(t *testing.T) {
 		}
 	}
 }
+
+// smallNeighTable leaves room for size hosts in each step of the common
+// ports.
+func smallNeighTable(t *testing.T, size int) {
+	t.Helper()
+	old := neighborRoomFn
+	neighborRoomFn = func(ips []net.IP) int { return min(size, len(ips)) }
+	t.Cleanup(func() { neighborRoomFn = old })
+}
+
+// With more hosts than the kernel's neighbour table holds, every step of the
+// common ports waits for the one before it. The hosts of the subnets set to
+// be scanned do not wait for the steps of learned ones, on either IP version.
+func TestStepsOfForgedHostsDoNotDelayRealOnes(t *testing.T) {
+	l := recordSYN(t)
+	smallNeighTable(t, 200)
+	s, own := orderScanner(t, 8)
+	forged := addForged(s, 8, 250)
+	all := slices.Clone(forged)
+	var real []string
+	for i := range 90 {
+		ip := hostIn(own[i%3], 1+i/3)
+		real = append(real, ip)
+		s.state.Hosts = append(s.state.Hosts, models.HostEntry{IP: ip, IPVersion: 4})
+	}
+	for i := range 30 {
+		ip := fmt.Sprintf("2001:db8::%x", 1+i)
+		real = append(real, ip)
+		s.state.Hosts = append(s.state.Hosts, models.HostEntry{IP: ip, IPVersion: 6})
+	}
+	all = append(all, real...)
+	var early int // learned hosts sent anything before the last real one was done
+	l.during = func(n int) {
+		if n != 2 {
+			return
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for _, ip := range forged {
+			early += l.common[ip]
+		}
+	}
+
+	runNoteScan(t, s)
+	waitNotes(t, s, len(all))
+
+	for _, ip := range real {
+		if b := l.batchOf(ip); b > 2 {
+			t.Fatalf("%s was in batch %d, want the real hosts in the first 2", ip, b)
+		}
+	}
+	if early != 0 {
+		t.Errorf("%d learned hosts were scanned before the real ones were done, want none", early)
+	}
+	l.checkOnce(t, all)
+}
+
+// A host of the subnets set to be scanned that turns up while the common
+// ports of learned hosts go in steps is scanned after the step that runs.
+func TestNewRealHostScannedBetweenSteps(t *testing.T) {
+	l := recordSYN(t)
+	smallNeighTable(t, 200)
+	s, own := orderScanner(t, 8)
+	all := addForged(s, 8, 250)
+	late := hostIn(own[0], 7)
+	all = append(all, late)
+	scan := synScanIPv4Fn
+	steps, before := 0, -1
+	synScanIPv4Fn = func(iface *net.Interface, src net.IP, targets []net.IP, ports []int, wait time.Duration, bg <-chan struct{}) (map[string][]int, error) {
+		if slices.Equal(ports, hostname.TopPorts()) {
+			steps++
+			if targets[0].String() == late {
+				before = steps - 1
+			}
+			if steps == 2 {
+				s.noteScanMu.Lock()
+				s.noteQueue = append(s.noteQueue, models.HostEntry{IP: late, IPVersion: 4})
+				s.noteScanMu.Unlock()
+			}
+		}
+		return scan(iface, src, targets, ports, wait, bg)
+	}
+
+	runNoteScan(t, s)
+	waitNotes(t, s, len(all))
+
+	if before != 2 {
+		t.Errorf("the new host was scanned after %d steps of the common ports, want 2", before)
+	}
+	l.checkOnce(t, all)
+}
