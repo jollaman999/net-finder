@@ -135,6 +135,12 @@ func (s *Scanner) wanted() (v4, v6 bool) {
 
 func sameMAC(a, b net.HardwareAddr) bool { return strings.EqualFold(a.String(), b.String()) }
 
+// samePrefix6 reports whether the IPv6 addresses a and b are of the same /64.
+func samePrefix6(a, b net.IP) bool {
+	mask := net.CIDRMask(64, 128)
+	return a != nil && b != nil && a.Mask(mask).Equal(b.Mask(mask))
+}
+
 // pickIdentity is what to send from as the interface is now: the addresses
 // of me it still has, and for the others the one a start would take.
 func pickIdentity(me *identity, link netutil.LinkState) *identity {
@@ -180,7 +186,10 @@ func missing(me, next *identity) bool {
 // matchIdentity takes up a change of what the scan sends from. It reports
 // whether the scan is to begin anew: the interface is another one, its MAC
 // changed, or an address the scan sent from gave way to another or came to
-// where there was none. Addresses beside those say nothing.
+// where there was none. Addresses beside those say nothing. A global IPv6
+// address that gives way to one of the same /64 is no reason after the scan
+// phase: the system retires temporary addresses every few days, and the hosts
+// found are the same from the next one.
 //
 // One that is missing with no other in its place, as while DHCP renews it,
 // is waited for as long as for a subnet (times.grace), and is then given up
@@ -205,7 +214,8 @@ func (s *Scanner) matchIdentity(link netutil.LinkState, atOnce bool) (anew bool,
 	}
 	other := func(was, is net.IP) bool { return is != nil && !is.Equal(was) }
 	device := is.iface.Index != me.iface.Index || !sameMAC(is.mac, me.mac)
-	anew = (device || other(me.ip, is.ip) || other(me.ip6, is.ip6) || other(me.ll6, is.ll6)) &&
+	other6 := other(me.ip6, is.ip6) && (!samePrefix6(me.ip6, is.ip6) || s.IsRunning())
+	anew = (device || other(me.ip, is.ip) || other6 || other(me.ll6, is.ll6)) &&
 		(is.ip != nil || is.ip6 != nil || is.ll6 != nil)
 	if anew && !atOnce && !s.link.switched.IsZero() {
 		if left := s.times.grace - now.Sub(s.link.switched); left > 0 {

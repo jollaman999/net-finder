@@ -61,7 +61,8 @@ func TestIdentityChange(t *testing.T) {
 		{"nothing", start, "", 0, false, "192.0.2.5", "2001:db8:1::5"},
 		{"another address beside", []string{"192.0.2.4/24", addrA, addrB, "2001:db8:1::4/64", addr6, "fe80::4/64", "fe80::5/64"}, "", 0, false, "192.0.2.5", "2001:db8:1::5"},
 		{"another IPv4 address", []string{"192.0.2.6/24", addr6, "fe80::5/64"}, "", 0, true, "192.0.2.6", "2001:db8:1::5"},
-		{"another IPv6 address", []string{addrA, "2001:db8:1::6/64", "fe80::5/64"}, "", 0, true, "192.0.2.5", "2001:db8:1::6"},
+		{"another IPv6 address of the subnet", []string{addrA, "2001:db8:1::6/64", "fe80::5/64"}, "", 0, false, "192.0.2.5", "2001:db8:1::6"},
+		{"an IPv6 address of another subnet", []string{addrA, "2001:db8:9::6/64", "fe80::5/64"}, "", 0, true, "192.0.2.5", "2001:db8:9::6"},
 		{"another link-local address", []string{addrA, addr6, "fe80::6/64"}, "", 0, true, "192.0.2.5", "2001:db8:1::5"},
 		{"another MAC", start, mac2, 0, true, "192.0.2.5", "2001:db8:1::5"},
 		{"made anew", start, "", 9, true, "192.0.2.5", "2001:db8:1::5"},
@@ -86,7 +87,7 @@ func TestIdentityChange(t *testing.T) {
 			if me.ip.String() != c.ip || me.ip6.String() != c.ip6 || !sameMAC(me.mac, l.mac) || me.iface.Index != l.link.Index {
 				t.Errorf("it sends from %v on %d, want %s and %s", me, me.iface.Index, c.ip, c.ip6)
 			}
-			if !c.anew && me != before {
+			if !c.anew && me != before && c.ip6 == before.ip6.String() {
 				t.Error("the identity was replaced for nothing")
 			}
 			if before.ip.String() != "192.0.2.5" || before.iface.Index == 9 {
@@ -146,6 +147,35 @@ func TestLostAddressIsWaitedFor(t *testing.T) {
 	s.matchLink(false)
 	if me := s.me(); genOf(s) != 3 || me.ip.String() != "192.0.2.8" {
 		t.Errorf("later it sends from %v in scan %d", me, genOf(s))
+	}
+}
+
+// The system retires a temporary IPv6 address every few days. The next one of
+// the subnet is taken up without a new scan, but for one that is still in its
+// scan phase, whose NDP scan sends from the address.
+func TestRetiredTemporaryAddress(t *testing.T) {
+	const next = "2001:db8:1::6/64"
+	for _, c := range []struct {
+		what    string
+		running bool
+		scan    uint64
+	}{{"after the scan phase", false, 1}, {"in the scan phase", true, 2}} {
+		t.Run(c.what, func(t *testing.T) {
+			s, l, _ := linkScanner(t, []string{addrA, next, addr6}, nil)
+			quietScan(t, s)
+			l.set(t, []string{addrA, addr6, next}, nil)
+			s.self.Store(&identity{iface: s.me().iface, mac: s.me().mac, ip: s.me().ip, ip6: net.ParseIP("2001:db8:1::5")})
+			s.genSelf, s.running = s.me(), c.running
+			old := s.me()
+			l.set(t, []string{addrA, next}, nil)
+			s.matchLink(false)
+			if s.me().ip6.String() != "2001:db8:1::6" || genOf(s) != c.scan {
+				t.Errorf("it sends from %v in scan %d, want scan %d", s.me(), genOf(s), c.scan)
+			}
+			if !netutil.SourceGone(old.ip6) || held() {
+				t.Errorf("old address gone: %v, sends held: %v", netutil.SourceGone(old.ip6), held())
+			}
+		})
 	}
 }
 
