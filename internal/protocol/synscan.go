@@ -132,6 +132,8 @@ func SYNScanIPv4(iface *net.Interface, srcIP net.IP, hosts []net.IP, ports []int
 		return result, &SYNScanError{Hosts: keys, Err: fmt.Errorf("%s: %w", what, err)}
 	}
 
+	defer netutil.HoldNeighbors(v4hosts...)()
+
 	// Receive socket: capture TCP responses addressed to our scan source port.
 	recv, err := netutil.NewRawSocket(iface.Name)
 	if err != nil {

@@ -17,6 +17,7 @@ var (
 	waitNextHops     = NextHops
 	waitNeighborsFit = NeighborsFit
 	waitNeighborRoom = NeighborRoom
+	waitDropIdle     = DropIdleNeighbors
 	neighborWaitPoll = 250 * time.Millisecond
 	// neighborSpareMax is how long a NeighborWait waits to leave
 	// neighborSpare, and neighborRoomMax how long, after that, for any room.
@@ -59,7 +60,7 @@ func (w *NeighborWait) Wait(ctx context.Context, next []net.IP, others func() []
 	defer func() { w.Waited += time.Since(begin) }()
 	for {
 		ips := append(others(), direct...)
-		if waitNeighborsFit(ips, neighborSpare) {
+		if waitNeighborsFit(ips, neighborSpare) || waitDropIdle(ips) > 0 && waitNeighborsFit(ips, neighborSpare) {
 			w.filling, w.gaveUp = false, false
 			return
 		}

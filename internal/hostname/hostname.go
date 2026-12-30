@@ -183,11 +183,13 @@ func ResolveHostnames(ctx context.Context, ips []string) []models.HostnameEntry 
 					continue
 				}
 				hostname := ""
+				release := netutil.HoldNeighbors(net.ParseIP(ip))
 				for _, ask := range nameMethods {
 					if hostname = ask(ctx, ip); hostname != "" || ctx.Err() != nil {
 						break
 					}
 				}
+				release()
 
 				if hostname != "" {
 					mu.Lock()

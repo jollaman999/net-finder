@@ -115,21 +115,30 @@ func TestNeighborRoom(t *testing.T) {
 		held  map[string]bool
 		limit int
 		want  int
+		// how many of held do not lapse
+		lasting int
 	}{
-		{400, held(0, true), 1024, 400},
-		{400, held(400, true), 1024, 400}, // all fit beside the machine's own
-		{400, held(496, true), 1024, 400},
-		{400, held(497, true), 1024, 271},
-		{896, held(0, true), 1024, 896},
-		{897, held(0, true), 1024, 768},
-		{1000, held(0, true), 1024, 768},
-		{1000, held(100, true), 1024, 668},
-		{1000, held(900, true), 1024, 0},
-		{1000, held(768, false), 1024, 768}, // those there take no more room
-		{700, held(700, false), 1024, 700},
-		{1000, held(0, true), 8192, 1000},
+		{400, held(0, true), 1024, 400, 0},
+		{400, held(400, true), 1024, 400, 0}, // all fit beside the machine's own
+		{400, held(496, true), 1024, 400, 0},
+		{400, held(497, true), 1024, 271, 0},
+		{896, held(0, true), 1024, 896, 0},
+		{897, held(0, true), 1024, 768, 0},
+		{1000, held(0, true), 1024, 768, 0},
+		{1000, held(100, true), 1024, 668, 0},
+		{1000, held(900, true), 1024, 0, 0},
+		{1000, held(768, false), 1024, 768, 0}, // those there take no more room
+		{700, held(700, false), 1024, 700, 0},
+		{1000, held(0, true), 8192, 1000, 0},
+		// Entries that do not lapse: half of what they leave is the machine's.
+		{1000, held(400, true), 1024, 368, 400},
+		{1000, held(874, true), 1024, 75, 874},
+		{1000, held(900, true), 1024, 49, 874},
+		{75, held(874, true), 1024, 75, 874},
+		{1000, held(874, false), 1024, 949, 874},
+		{1000, held(1024, true), 1024, 0, 1024},
 	} {
-		if got := neighborRoom(ips[:c.ips], c.held, c.limit); got != c.want {
+		if got := neighborRoom(ips[:c.ips], c.held, c.lasting, c.limit); got != c.want {
 			t.Errorf("%d hosts, %d entries, limit %d: room for %d, want %d", c.ips, len(c.held), c.limit, got, c.want)
 		}
 	}
@@ -159,16 +168,21 @@ func TestNeighborsFit(t *testing.T) {
 		spare, held int
 		limit       int
 		want        bool
+		lasting     int
 	}{
-		{"the last that fits", ips(5000, 16), 128, 624, 1024, true},
-		{"one too many", ips(5000, 17), 128, 624, 1024, false},
-		{"held already", ips(0, 640), 128, 1000, 1024, true},
-		{"part of them held", ips(624, 32), 128, 640, 1024, false},
-		{"no spare", ips(5000, 16), 0, 752, 1024, true},
-		{"small table", ips(5000, 16), 128, 48, 128, true},
-		{"small table full", ips(5000, 17), 128, 48, 128, false},
+		{"the last that fits", ips(5000, 16), 128, 624, 1024, true, 0},
+		{"one too many", ips(5000, 17), 128, 624, 1024, false, 0},
+		{"held already", ips(0, 640), 128, 1000, 1024, true, 0},
+		{"part of them held", ips(624, 32), 128, 640, 1024, false, 0},
+		{"no spare", ips(5000, 16), 0, 752, 1024, true, 0},
+		{"small table", ips(5000, 16), 128, 48, 128, true, 0},
+		{"small table full", ips(5000, 17), 128, 48, 128, false, 0},
+		{"entries that do not lapse", ips(5000, 16), 0, 874, 1024, true, 874},
+		{"more than half of what they leave", ips(5000, 76), 0, 874, 1024, false, 874},
+		{"beside them, with a spare", ips(5000, 38), 128, 874, 1024, true, 874},
+		{"beside them, too many for the spare", ips(5000, 39), 128, 874, 1024, false, 874},
 	} {
-		if got := neighborsFit(c.ips, c.spare, held(c.held), c.limit); got != c.want {
+		if got := neighborsFit(c.ips, c.spare, held(c.held), c.lasting, c.limit); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}

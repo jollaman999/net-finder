@@ -2014,13 +2014,19 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 		jobs := make([]probeJob, len(hosts))
 		for i, ip := range hosts {
 			ports, probe := open[ip], probes[ip]
+			release := func() {}
+			if len(ports) > 0 {
+				release = netutil.HoldNeighbors(net.ParseIP(ip))
+			}
 			jobs[i] = probeJob{ip: ip, connects: len(ports) > 0, run: func() {
+				defer release()
 				if bgStopped() {
 					return
 				}
 				if len(ports) > 0 {
 					part.change(0, 1)
 					pass.clock.change(0, 1)
+					netutil.RefillNeighbor(net.ParseIP(ip), netutil.ScanInterface())
 					note, name := probe(ports, bg)
 					part.change(0, -1)
 					pass.clock.change(0, -1)
@@ -2101,7 +2107,8 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 
 		rest := hostname.RemainingPorts()
 		reached, first := order.arrange(reached, topOpen)
-		for start := 0; start < len(reached) && !bgStopped(); start += noteBatchSize {
+		var batch []string
+		for start := 0; start < len(reached) && !bgStopped(); start += len(batch) {
 			if run := ahead; run != nil && start >= first {
 				ahead = nil
 				run()
@@ -2109,11 +2116,14 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 			if retry = append(retry, between()...); bgStopped() {
 				break
 			}
-			batch := reached[start:min(start+noteBatchSize, len(reached))]
+			batch = reached[start:min(start+noteBatchSize, len(reached))]
 			probesOut.makeRoom()
-			if neighWait.room(batch, bg) == 0 || bgStopped() {
+			n := neighWait.room(batch, bg)
+			if n == 0 || bgStopped() {
 				break
 			}
+			pass.expect(1 + noteBatches(len(reached)-start-n) - noteBatches(len(reached)-start))
+			batch = batch[:n]
 			part := new(scanClock)
 			openMap, err := timed(part, batch, rest)
 			covered, missed := synScanMissed(batch, err)
@@ -2229,8 +2239,11 @@ const noteBatchSize = 128
 // its total at info. Replaced in tests.
 var noteBatchInfoMax = 8
 
-// neighborRoomFn is replaced in tests.
-var neighborRoomFn = netutil.NeighborRoom
+// Replaced in tests.
+var (
+	neighborRoomsFn = netutil.NeighborRooms
+	dropIdleFn      = netutil.DropIdleNeighbors
+)
 
 // The kernel keeps an entry of its neighbour table for up to 45 seconds
 // after the host last answered (1.5 times base_reachable_time) and 5 more,
@@ -2254,35 +2267,45 @@ type neighWaiter struct {
 // beside the hosts the service probes in the line connect to: a probe takes
 // an entry again when the kernel has dropped the one the SYN scan left.
 func (w *neighWaiter) now(addrs []net.IP) int {
-	n, _ := w.beside(addrs)
+	n, _, _ := w.beside(addrs)
 	return n
 }
 
-func (w *neighWaiter) beside(addrs []net.IP) (n, probed int) {
+// beside also returns how many of addrs there is room for at most however
+// long it waits, which is once the probes have ended, and the number of hosts
+// these connect to. The entries the scan has added and no longer uses make
+// way first.
+func (w *neighWaiter) beside(addrs []net.IP) (n, most, probed int) {
 	var others []net.IP
 	if w.line != nil && len(addrs) > 0 {
 		others = w.line.toConnect(addrs[0], addrs)
 	}
-	return max(neighborRoomFn(slices.Concat(others, addrs))-len(others), 0), len(others)
+	all := slices.Concat(others, addrs)
+	now, later := neighborRoomsFn(all)
+	if now < len(all) && dropIdleFn(all[:min(len(others)+noteBatchSize, len(all))]) > 0 {
+		now, later = neighborRoomsFn(all)
+	}
+	return max(now-len(others), 0), min(later, len(addrs)), len(others)
 }
 
 // room returns how many of ips, from the front, to scan now: those there is
-// room for, once that is a batch (noteBatchSize) or all of them. When no such
-// room comes within neighWaitMax it is a batch anyway, and the pass does not
-// wait again until there has been room. The time does not count while probes
-// in the line end. It returns 0 when bg closes.
+// room for, once that is a batch (noteBatchSize) or all of them. Where entries
+// that do not lapse leave no room for a batch, half of what they do leave will
+// do. When no such room comes within neighWaitMax it is a batch anyway, and
+// the pass does not wait again until there has been room. The time does not
+// count while probes in the line end. It returns 0 when bg closes.
 func (w *neighWaiter) room(ips []string, bg <-chan struct{}) int {
 	enough := min(noteBatchSize, len(ips))
 	addrs := parseIPs(ips)
 	begin := time.Now()
 	probedBefore := 0
 	for {
-		n, probed := w.beside(addrs)
+		n, most, probed := w.beside(addrs)
 		if probed < probedBefore {
 			begin = time.Now()
 		}
 		probedBefore = probed
-		if n >= enough || n >= len(addrs) {
+		if n >= enough || n >= len(addrs) || n > 0 && most < enough && n >= most/2 {
 			w.gaveUp = false
 			if n >= len(addrs) {
 				return len(ips)

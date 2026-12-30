@@ -37,6 +37,18 @@ func PaceKernelARP(ip net.IP, dev string) {
 	}
 }
 
+// RefillNeighbor readies the kernel for a connection to an IPv4 host the scan
+// has sent to before, in case its entry has been dropped since. An entry the
+// kernel would check is left to it: the connection itself confirms it.
+func RefillNeighbor(ip net.IP, dev string) {
+	if ip.To4() == nil || dev == "" {
+		return
+	}
+	if n := FillNeighbors([]net.IP{ip}, dev)[0]; n.Asks && !n.Lapsed {
+		ARPAcquire()
+	}
+}
+
 // sendARPAsk sends one ARP request for ip from src out of dev.
 func sendARPAsk(src, ip net.IP, dev string) {
 	ifi, err := net.InterfaceByName(dev)
@@ -83,6 +95,7 @@ var (
 	neighborTable  = readNeighbors
 	addNeighbor    = addReachable
 	askARP         = sendARPAsk
+	dropNeighbor   = deleteNeighbor
 )
 
 // FillNeighbors gives the kernel the MACs the scan has heard for those of ips
@@ -112,6 +125,7 @@ func FillNeighbors(ips []net.IP, dev string) []LinkNeighbor {
 			mac = nil
 		}
 		if !known && err == nil && mac != nil && addNeighbor(ip, mac, ifi.Index) == nil {
+			noteOwnNeighbor(ip, mac, ifi.Index)
 			out[i].Confirmed = true
 			continue
 		}
@@ -156,8 +170,15 @@ func readNeighbors(ifindex int) (map[string]neighborEntry, error) {
 }
 
 // addReachable adds an entry for ip to the neighbour table, as if the kernel
-// had just had an answer from mac. It fails when there is one.
+// had just had an answer from mac. It fails when there is one: NLM_F_EXCL has
+// the kernel refuse it where an entry has come up since the table was read.
 func addReachable(ip net.IP, mac net.HardwareAddr, ifindex int) error {
+	return neighborChange(neighborRequest(unix.RTM_NEWNEIGH, unix.NLM_F_CREATE|unix.NLM_F_EXCL, ip, mac, ifindex))
+}
+
+// neighborChange sends req, a message of neighborRequest, and returns what the
+// kernel says to it.
+func neighborChange(req []byte) error {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
 	if err != nil {
 		return err
@@ -165,7 +186,7 @@ func addReachable(ip net.IP, mac net.HardwareAddr, ifindex int) error {
 	defer unix.Close(fd)
 	tv := unix.Timeval{Sec: 1}
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
-	if err := unix.Sendto(fd, neighborRequest(ip, mac, ifindex), 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return err
 	}
 	buf := make([]byte, 1<<12)
@@ -188,14 +209,16 @@ func addReachable(ip net.IP, mac net.HardwareAddr, ifindex int) error {
 	return errors.New("no answer from the kernel")
 }
 
-// neighborRequest is the message of addReachable. NLM_F_EXCL has the kernel
-// refuse it where an entry has come up since the table was read.
-func neighborRequest(ip net.IP, mac net.HardwareAddr, ifindex int) []byte {
+// neighborRequest is the message that adds a reachable entry for ip at mac, or
+// that drops the one of ip, with mac nil.
+func neighborRequest(typ, flags uint16, ip net.IP, mac net.HardwareAddr, ifindex int) []byte {
 	b := make([]byte, unix.NLMSG_HDRLEN+unix.SizeofNdMsg)
 	nd := b[unix.NLMSG_HDRLEN:]
 	nd[0] = unix.AF_INET
 	binary.NativeEndian.PutUint32(nd[4:], uint32(ifindex))
-	binary.NativeEndian.PutUint16(nd[8:], unix.NUD_REACHABLE)
+	if mac != nil {
+		binary.NativeEndian.PutUint16(nd[8:], unix.NUD_REACHABLE)
+	}
 	attr := func(typ uint16, val []byte) {
 		b = binary.NativeEndian.AppendUint16(b, uint16(unix.SizeofRtAttr+len(val)))
 		b = binary.NativeEndian.AppendUint16(b, typ)
@@ -203,10 +226,12 @@ func neighborRequest(ip net.IP, mac net.HardwareAddr, ifindex int) []byte {
 		b = append(b, make([]byte, align4(len(b))-len(b))...)
 	}
 	attr(unix.NDA_DST, ip.To4())
-	attr(unix.NDA_LLADDR, mac)
+	if mac != nil {
+		attr(unix.NDA_LLADDR, mac)
+	}
 	binary.NativeEndian.PutUint32(b[0:], uint32(len(b)))
-	binary.NativeEndian.PutUint16(b[4:], unix.RTM_NEWNEIGH)
-	binary.NativeEndian.PutUint16(b[6:], unix.NLM_F_REQUEST|unix.NLM_F_ACK|unix.NLM_F_CREATE|unix.NLM_F_EXCL)
+	binary.NativeEndian.PutUint16(b[4:], typ)
+	binary.NativeEndian.PutUint16(b[6:], unix.NLM_F_REQUEST|unix.NLM_F_ACK|flags)
 	return b
 }
 

@@ -350,10 +350,10 @@ func TestPassTimesCountOverlapOnce(t *testing.T) {
 // The hosts that probes in the line will connect to take room in the
 // neighbour table beside those about to be scanned.
 func TestNeighborRoomCountsProbes(t *testing.T) {
-	old := neighborRoomFn
-	t.Cleanup(func() { neighborRoomFn = old })
+	old := neighborRoomsFn
+	t.Cleanup(func() { neighborRoomsFn = old })
 	const size = 60
-	neighborRoomFn = func(ips []net.IP) int { return min(len(ips), size) }
+	neighborRoomsFn = func(ips []net.IP) (int, int) { return min(len(ips), size), len(ips) }
 	line := newProbeLine()
 	release := make(chan struct{})
 	out := passProbes{line: line}
@@ -386,11 +386,11 @@ func TestNeighborRoomCountsProbes(t *testing.T) {
 // A wait for room that goes on because probes are still out does not end as
 // one for a table that stays full.
 func TestNeighborWaitOutlastsProbes(t *testing.T) {
-	oldRoom, oldMax, oldPoll := neighborRoomFn, neighWaitMax, neighWaitPoll
-	t.Cleanup(func() { neighborRoomFn, neighWaitMax, neighWaitPoll = oldRoom, oldMax, oldPoll })
+	oldRoom, oldMax, oldPoll := neighborRoomsFn, neighWaitMax, neighWaitPoll
+	t.Cleanup(func() { neighborRoomsFn, neighWaitMax, neighWaitPoll = oldRoom, oldMax, oldPoll })
 	neighWaitMax, neighWaitPoll = 400*time.Millisecond, 5*time.Millisecond
 	const size = 5
-	neighborRoomFn = func(ips []net.IP) int { return min(len(ips), size) }
+	neighborRoomsFn = func(ips []net.IP) (int, int) { return min(len(ips), size), len(ips) }
 	line := newProbeLine()
 	out := passProbes{line: line}
 	var jobs []probeJob

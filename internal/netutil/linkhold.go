@@ -37,6 +37,7 @@ func HoldSends(on bool) {
 		close(*p)
 	} else if on && p == nil {
 		forgetHeard()
+		forgetOwnNeighbors()
 		ch := make(chan struct{})
 		hold.Store(&ch)
 	}
@@ -75,6 +76,7 @@ func SetGoneSources(ips []net.IP, macs []net.HardwareAddr) {
 		byMAC[string(mac)] = true
 	}
 	forgetHeard()
+	forgetOwnNeighbors()
 	goneIPs.Store(&byIP)
 	goneMACs.Store(&byMAC)
 }

@@ -692,9 +692,9 @@ func TestRoutedSubnetHeardInARPStaysFirst(t *testing.T) {
 // ports.
 func smallNeighTable(t *testing.T, size int) {
 	t.Helper()
-	old := neighborRoomFn
-	neighborRoomFn = func(ips []net.IP) int { return min(size, len(ips)) }
-	t.Cleanup(func() { neighborRoomFn = old })
+	old := neighborRoomsFn
+	neighborRoomsFn = func(ips []net.IP) (int, int) { return min(size, len(ips)), len(ips) }
+	t.Cleanup(func() { neighborRoomsFn = old })
 }
 
 // With more hosts than the kernel's neighbour table holds, every step of the

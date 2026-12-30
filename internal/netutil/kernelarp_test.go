@@ -170,7 +170,7 @@ func TestPaceKernelARPOtherSubnet(t *testing.T) {
 // The kernel is to refuse an entry where it has one, and to treat ours as one
 // of its own.
 func TestNeighborRequest(t *testing.T) {
-	b := neighborRequest(net.ParseIP("198.51.100.7"), macA, 3)
+	b := neighborRequest(unix.RTM_NEWNEIGH, unix.NLM_F_CREATE|unix.NLM_F_EXCL, net.ParseIP("198.51.100.7"), macA, 3)
 	if n := int(binary.NativeEndian.Uint32(b)); n != len(b) || n%4 != 0 {
 		t.Fatalf("length %d of %d", n, len(b))
 	}

@@ -191,31 +191,47 @@ func neighborLimit(family byte) int {
 // (USER_HZ, 1/100s).
 const neighborTTL = 5 * 100
 
+// neighborRevived is how much later than its last use an entry must have been
+// confirmed to count as one that does not lapse, in the same units. An answer
+// to what the kernel sent itself comes within seconds.
+const neighborRevived = 10 * 100
+
 // NeighborRoom returns how many hosts of ips, from the front, the kernel's
 // neighbour table can take in now. A full table (net.ipv4.neigh.default.
 // gc_thresh3, 1024 unless set) takes no new host, and packets to one are
 // dropped. A host that has an entry takes no room. Beside the entries that
 // are there, an eighth of the table is left to the rest of the machine when
 // all of ips fit in what remains, and a quarter when they do not and have to
-// wait for each other anyway. When the table cannot be read there is room
-// for all.
+// wait for each other anyway; no more than half of what the entries that do
+// not lapse leave, though. When the table cannot be read there is room for
+// all.
 func NeighborRoom(ips []net.IP) int {
+	now, _ := NeighborRooms(ips)
+	return now
+}
+
+// NeighborRooms is NeighborRoom, and later how many of ips there is room for
+// once all the entries that lapse have gone. Waiting gets no more than that.
+func NeighborRooms(ips []net.IP) (now, later int) {
 	if len(ips) == 0 {
-		return 0
+		return 0, 0
 	}
 	family := neighborFamily(ips[0])
 	msgs, err := neighborDump(family)
 	if err != nil {
-		return len(ips)
+		return len(ips), len(ips)
 	}
-	return neighborRoom(ips, heldNeighbors(msgs), neighborLimit(family))
+	held, limit := heldNeighbors(msgs), neighborLimit(family)
+	lasting := lastingNeighbors(msgs, held)
+	return neighborRoom(ips, held, len(lasting), limit), neighborRoom(ips, lasting, len(lasting), limit)
 }
 
 // NeighborsFit reports whether the kernel's neighbour table can take in all
 // of ips, addresses of one family, now and still have room for spare more
-// hosts (a quarter of the table at most) beside the quarter NeighborRoom
-// leaves to the machine. Those that have an entry take no room. It is true
-// when the table cannot be read.
+// hosts beside what NeighborRoom leaves to the machine: a quarter of the table
+// at most, and half of the room there is beside entries that do not lapse.
+// Those that have an entry take no room. It is true when the table cannot be
+// read.
 func NeighborsFit(ips []net.IP, spare int) bool {
 	if len(ips) == 0 {
 		return true
@@ -225,17 +241,27 @@ func NeighborsFit(ips []net.IP, spare int) bool {
 	if err != nil {
 		return true
 	}
-	return neighborsFit(ips, spare, heldNeighbors(msgs), neighborLimit(family))
+	held := heldNeighbors(msgs)
+	return neighborsFit(ips, spare, held, len(lastingNeighbors(msgs, held)), neighborLimit(family))
 }
 
-func neighborsFit(ips []net.IP, spare int, held map[string]bool, limit int) bool {
+// neighborReserve is how many entries of a table of limit are left to the
+// rest of the machine, with lasting of them taken by entries that do not
+// lapse: a quarter, or half of what those leave.
+func neighborReserve(lasting, limit int) int {
+	return min(limit/4, max(limit-lasting, 0)/2)
+}
+
+func neighborsFit(ips []net.IP, spare int, held map[string]bool, lasting, limit int) bool {
 	need := 0
 	for _, ip := range ips {
 		if !held[ip.String()] {
 			need++
 		}
 	}
-	return need == 0 || need+len(held)+min(spare, limit/4) <= limit-limit/4
+	reserve := neighborReserve(lasting, limit)
+	spare = min(spare, limit/4, max(limit-reserve-lasting, 0)/2)
+	return need == 0 || need+len(held)+spare <= limit-reserve
 }
 
 func neighborFamily(ip net.IP) byte {
@@ -245,17 +271,18 @@ func neighborFamily(ip net.IP) byte {
 	return unix.AF_INET
 }
 
-func neighborRoom(ips []net.IP, held map[string]bool, limit int) int {
+func neighborRoom(ips []net.IP, held map[string]bool, lasting, limit int) int {
+	reserve := neighborReserve(lasting, limit)
 	need := 0
 	for _, ip := range ips {
 		if !held[ip.String()] {
 			need++
 		}
 	}
-	if need <= limit-limit/8-len(held) {
+	if need <= limit-min(limit/8, reserve)-len(held) {
 		return len(ips)
 	}
-	room := limit - limit/4 - len(held)
+	room := limit - reserve - len(held)
 	for i, ip := range ips {
 		if held[ip.String()] {
 			continue

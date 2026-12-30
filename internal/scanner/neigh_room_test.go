@@ -23,6 +23,7 @@ type neighTable struct {
 	entries  map[string]bool
 	asked    int   // since the last scan
 	waits    int   // times there was no room for all
+	lasting  int   // of size, taken by entries that do not go
 	common   []int // hosts of each scan of the common ports
 	sentTo   map[string]int
 	notFound int
@@ -30,11 +31,12 @@ type neighTable struct {
 
 func newNeighTable(t *testing.T, size, release int) *neighTable {
 	nt := &neighTable{size: size, release: release, entries: map[string]bool{}, sentTo: map[string]int{}}
-	oldRoom, oldSYN, oldPoll, oldProbe := neighborRoomFn, synScanIPv4Fn, neighWaitPoll, probeServicesFn
-	neighborRoomFn, synScanIPv4Fn, neighWaitPoll = nt.room, nt.scan, time.Millisecond
+	oldRoom, oldSYN, oldPoll, oldProbe := neighborRoomsFn, synScanIPv4Fn, neighWaitPoll, probeServicesFn
+	neighborRoomsFn = func(ips []net.IP) (now, later int) { return nt.room(ips), min(len(ips), nt.size-nt.lasting) }
+	synScanIPv4Fn, neighWaitPoll = nt.scan, time.Millisecond
 	probeServicesFn = func(string, []int, <-chan struct{}) (string, string) { return "", "" }
 	t.Cleanup(func() {
-		neighborRoomFn, synScanIPv4Fn, neighWaitPoll, probeServicesFn = oldRoom, oldSYN, oldPoll, oldProbe
+		neighborRoomsFn, synScanIPv4Fn, neighWaitPoll, probeServicesFn = oldRoom, oldSYN, oldPoll, oldProbe
 	})
 	return nt
 }
@@ -45,7 +47,7 @@ func (nt *neighTable) room(ips []net.IP) int {
 	if nt.asked++; nt.asked > nt.release {
 		clear(nt.entries)
 	}
-	room := nt.size - len(nt.entries)
+	room := nt.size - nt.lasting - len(nt.entries)
 	for i, ip := range ips {
 		if nt.entries[ip.String()] {
 			continue
@@ -71,7 +73,7 @@ func (nt *neighTable) scan(_ *net.Interface, _ net.IP, targets []net.IP, ports [
 	for _, ip := range targets {
 		key := ip.String()
 		nt.sentTo[key] += len(ports)
-		if !nt.entries[key] && len(nt.entries) >= nt.size {
+		if !nt.entries[key] && len(nt.entries) >= nt.size-nt.lasting {
 			nt.notFound++
 			continue
 		}
@@ -183,5 +185,100 @@ func TestStopEndsNeighborRoomWait(t *testing.T) {
 	s.resolveNotes(s.noteScanGen, bg, ips, nil)
 	if len(nt.sentTo) != 0 {
 		t.Errorf("SYNs went to %d hosts, want none", len(nt.sentTo))
+	}
+}
+
+// Entries that do not lapse leave room for less than a batch: the hosts are
+// scanned in steps of what there is, on every port, without waiting for more.
+func TestScanGoesOnBesideLastingEntries(t *testing.T) {
+	const hosts, free = 300, 40
+	nt := newNeighTable(t, 768, 3)
+	nt.lasting = nt.size - free
+	oldMax := neighWaitMax
+	neighWaitMax = 30 * time.Second
+	t.Cleanup(func() { neighWaitMax = oldMax })
+	s, ips := roomTestHosts(t, hosts)
+	ended := make(chan []string, 1)
+	go func() { ended <- s.resolveNotes(s.noteScanGen, make(chan struct{}), ips, nil) }()
+	select {
+	case retry := <-ended:
+		if len(retry) != 0 {
+			t.Fatalf("left for a later pass: %v, want none", retry)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the scan still waits for room")
+	}
+	if nt.notFound != 0 {
+		t.Errorf("%d hosts not reached for want of room, want 0", nt.notFound)
+	}
+	want := len(hostname.TopPorts()) + len(hostname.RemainingPorts())
+	for _, ip := range ips {
+		if nt.sentTo[ip] != want {
+			t.Fatalf("%s got %d SYNs, want %d", ip, nt.sentTo[ip], want)
+		}
+	}
+	if _, done, _ := noteCounts(s); done != hosts {
+		t.Errorf("%d hosts done, want %d", done, hosts)
+	}
+}
+
+// Hosts that are still being probed take room only until they are done: what
+// they leave is waited for, not scanned in a step of its own.
+func TestNeighborRoomWaitsForProbes(t *testing.T) {
+	newNeighTable(t, 0, 0) // puts back what this replaces
+	line := newProbeLine()
+	const size, probed = 768, 767
+	jobs := make([]probeJob, probed)
+	for i := range jobs {
+		jobs[i] = probeJob{ip: net.IPv4(127, 2, byte(i>>8), byte(i)).String(), connects: true}
+	}
+	line.waiting = jobs
+	asked := 0
+	neighborRoomsFn = func(ips []net.IP) (now, later int) {
+		if asked++; asked == 3 {
+			line.mu.Lock()
+			line.waiting = nil // the probes have ended
+			line.mu.Unlock()
+		}
+		return min(len(ips), size), min(len(ips), size)
+	}
+	ips := make([]string, 300)
+	for i := range ips {
+		ips[i] = net.IPv4(127, 1, byte(i>>8), byte(i)).String()
+	}
+	w := neighWaiter{line: line}
+	if n := w.room(ips, nil); n != len(ips) {
+		t.Errorf("a step of %d hosts, want all %d once the probes have ended", n, len(ips))
+	}
+}
+
+// The entries the scan no longer uses make way at once, and those of the
+// hosts it goes on to stay.
+func TestNeighborRoomDropsIdleEntriesFirst(t *testing.T) {
+	oldRooms, oldDrop, oldPoll, oldMax := neighborRoomsFn, dropIdleFn, neighWaitPoll, neighWaitMax
+	t.Cleanup(func() { neighborRoomsFn, dropIdleFn, neighWaitPoll, neighWaitMax = oldRooms, oldDrop, oldPoll, oldMax })
+	neighWaitPoll, neighWaitMax = time.Millisecond, 100*time.Millisecond
+	idle, drops := 700, 0
+	neighborRoomsFn = func(ips []net.IP) (int, int) { return min(len(ips), 768-idle), len(ips) }
+	var kept []net.IP
+	dropIdleFn = func(keep []net.IP) int {
+		n := idle
+		idle, kept = 0, keep
+		drops++
+		return n
+	}
+	ips := make([]string, 500)
+	for i := range ips {
+		ips[i] = net.IPv4(127, 1, byte(i>>8), byte(i)).String()
+	}
+	var w neighWaiter
+	if n := w.room(ips, nil); n != len(ips) || drops != 1 {
+		t.Errorf("room for %d after dropping %d times, want %d after 1", n, drops, len(ips))
+	}
+	if len(kept) != noteBatchSize || kept[0].String() != ips[0] {
+		t.Errorf("kept %d entries, want those of the first %d hosts", len(kept), noteBatchSize)
+	}
+	if w.room(ips, nil); drops != 1 {
+		t.Error("dropped entries with room for all")
 	}
 }

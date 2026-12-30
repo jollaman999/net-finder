@@ -154,7 +154,11 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 	// which has room for about a thousand, for every address being tried, and
 	// a sweep adds hundreds to those of the workers.
 	tcpTimeout := 1 * time.Second
-	jobs := make(chan net.IP)
+	type job struct {
+		ip   net.IP
+		done func() // lets go of its neighbour entry
+	}
+	jobs := make(chan job)
 	var wg sync.WaitGroup
 	workers := 64
 	isAlive := func(ip string) bool {
@@ -166,11 +170,13 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for ip := range jobs {
+			for j := range jobs {
+				ip := j.ip
 				ipStr := ip.String()
 				mu.Lock()
 				if alive[ipStr] || ctx.Err() != nil || netutil.LeftScan(ip) {
 					mu.Unlock()
+					j.done()
 					continue
 				}
 				p := probing[ipStr]
@@ -211,6 +217,7 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 					}(port)
 				}
 				ports.Wait()
+				j.done()
 				mu.Lock()
 				p.refs--
 				last := p.refs == 0
@@ -239,10 +246,12 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 			if i%l3Chunk == 0 {
 				l3Wait(&room, ctx, ips[i:min(i+l3Chunk, len(ips))], probed)
 			}
+			done := netutil.HoldNeighbors(ip)
 			before(ip)
 			select {
-			case jobs <- ip:
+			case jobs <- job{ip, done}:
 			case <-ctx.Done():
+				done()
 				return false
 			}
 		}

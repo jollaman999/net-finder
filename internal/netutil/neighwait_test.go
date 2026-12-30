@@ -125,6 +125,30 @@ func TestNeighborWaitGivesWayStepByStep(t *testing.T) {
 	}
 }
 
+// Entries the scan no longer uses are dropped before anything is waited for.
+func TestNeighborWaitDropsIdleEntries(t *testing.T) {
+	f := &fakeTable{}
+	f.use(t, time.Hour, time.Hour)
+	old := waitDropIdle
+	t.Cleanup(func() { waitDropIdle = old })
+	var kept []string
+	waitDropIdle = func(keep []net.IP) int {
+		kept = ipStrings(keep)
+		f.spare = true
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var w NeighborWait
+	w.Wait(ctx, []net.IP{onLinkIP}, func() []net.IP { return []net.IP{anotherIP} })
+	if ctx.Err() != nil || f.polls != 2 {
+		t.Errorf("asked %d times, want 2", f.polls)
+	}
+	if want := []string{anotherIP.String(), onLinkIP.String()}; strings.Join(kept, " ") != strings.Join(want, " ") {
+		t.Errorf("kept %v, want %v", kept, want)
+	}
+}
+
 func TestNeighborWaitStopsWithItsContext(t *testing.T) {
 	f := &fakeTable{}
 	f.use(t, time.Hour, time.Hour)
