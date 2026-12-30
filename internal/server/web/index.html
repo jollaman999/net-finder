@@ -1140,6 +1140,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
         </select>
       </div>
     </div>
+    <div id="scanMsg"></div>
     <ol class="scan-steps" id="scanSteps">
       <li class="scan-step"><span class="step-mark">1</span><span data-i18n="step_oui">Vendor DB</span></li>
       <li class="scan-step"><span class="step-mark">2</span><span id="stepDiscover" data-i18n="step_discover_both">ARP/NDP discovery</span></li>
@@ -1573,6 +1574,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
         </div>
       </form>
       <div id="alertMsg"></div>
+      <div id="alertListMsg"></div>
       <div class="alert-list" id="alertList" style="margin-top:16px;padding:12px 0 0"></div>
     </div>
 
@@ -1886,6 +1888,7 @@ tr.subnet-header:hover { background: var(--control-hover); }
       <h3 data-i18n="data_export_title">Export</h3>
       <p data-i18n="data_json_desc">JSON saves every list in one file. Compare below reads such a file back.</p>
       <div class="settings-actions"><button class="btn btn-primary" id="btnExportJSON" onclick="exportJSON()" data-i18n="data_json_btn">Export JSON</button></div>
+      <div id="jsonMsg"></div>
       <div class="form-group data-csv">
         <label class="form-label" for="csvList" data-i18n="data_csv_label">CSV: choose a list</label>
         <div class="data-row">
@@ -4261,10 +4264,16 @@ function setHTML(el, html) {
 // Collapse state per table: Set of collapsed subnet strings
 const collapsed = { hosts: new Set(), conflicts: new Set(), vendors: new Set() };
 
-// Subnet filter: Set of enabled (checked) subnets per panel
-const enabledSubnets = { hosts: new Set(), conflicts: new Set() };
-// Track known subnets to detect changes
-let knownSubnets = { hosts: [], conflicts: [] };
+// The subnet choices of the IPv4 and the IPv6 view, kept apart so that a
+// visit to one view does not undo the choice made in the other.
+const subnetChoices = {
+  ipv4: { enabled: { hosts: new Set(), conflicts: new Set() }, known: { hosts: [], conflicts: [] } },
+  ipv6: { enabled: { hosts: new Set(), conflicts: new Set() }, known: { hosts: [], conflicts: [] } },
+};
+// Subnet filter: Set of enabled (checked) subnets per panel, of the view shown
+let enabledSubnets = subnetChoices.ipv4.enabled;
+// Track known subnets to detect changes, of the view shown
+let knownSubnets = subnetChoices.ipv4.known;
 let scannerSubnets = []; // subnets configured in scanner
 let scannerIPMode = 'both'; // ipv4, ipv6, both
 
@@ -4492,9 +4501,17 @@ async function doSetup() {
   }
 }
 
+// A failed log out is said on the login form: the session may still be open.
 async function logout() {
-  try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
+  let failure = '';
+  try {
+    const res = await apiJSON('/api/logout', 'POST');
+    if (res.status !== 200 && res.status !== 401) failure = res.data.error || res.status;
+  } catch (e) {
+    failure = e.message;
+  }
   showLogin(false);
+  if (failure) authMsg('loginMsg', false, t('auth_error').replace('{0}', failure));
 }
 
 function openAccountSettings() {
@@ -6026,6 +6043,7 @@ async function loadGeneralSettings() {
     lock.textContent = isLocked ? t('set_locked') : '';
     if (isLocked) lock.setAttribute('data-i18n', 'set_locked'); else lock.removeAttribute('data-i18n');
   }
+  if (ifaces === undefined) authMsg('generalMsg', false, t('auth_error').replace('{0}', '/api/interfaces'));
 }
 
 function generalPatch(st) {
@@ -6497,15 +6515,52 @@ async function restartToScheme(proto) {
 }
 
 // -- Scan controls --
-async function startScan() {
-  try { await api('/api/scan/start', { method: 'POST' }); } catch(e) { console.error(e); }
+// scanRequest starts or stops the scan and says when that failed. Starting a
+// scan that already runs is refused with an error in a 200 answer.
+async function scanRequest(url) {
+  authMsg('scanMsg', true, '');
+  let failure = '';
+  try {
+    const res = await apiJSON(url, 'POST');
+    if (res.status !== 200 || res.data.error) failure = res.data.error || res.status;
+  } catch (e) {
+    failure = e.message;
+  }
+  if (failure && loggedIn) authMsg('scanMsg', false, t('auth_error').replace('{0}', failure));
 }
-async function stopScan() {
-  try { await api('/api/scan/stop', { method: 'POST' }); } catch(e) { console.error(e); }
-}
+async function startScan() { await scanRequest('/api/scan/start'); }
+async function stopScan() { await scanRequest('/api/scan/stop'); }
 
 // -- Polling --
-async function fetchJSON(url) { try { const r = await api(url); if (!r.ok) return []; return await r.json(); } catch(e) { return []; } }
+// fetchJSON returns what url answers, or undefined when the call failed. An
+// empty list may come as [] or null, so only undefined means a failure.
+async function fetchJSON(url) { try { const r = await api(url); if (!r.ok) return undefined; return await r.json(); } catch(e) { return undefined; } }
+
+// fetchAll returns what each url answers, or throws with the first url that
+// failed.
+async function fetchAll(urls) {
+  const got = await Promise.all(urls.map(url => fetchJSON(url)));
+  const failed = got.indexOf(undefined);
+  if (failed >= 0) throw new Error(urls[failed]);
+  return got;
+}
+
+const lastLists = {};           // url -> the list as it last came
+const failedLists = new Set();  // urls whose last poll failed
+
+// pollList reads a list for the dashboard. When the call fails, the list as
+// it last came stays; when the session is gone, nothing does.
+async function pollList(url) {
+  const list = await fetchJSON(url);
+  if (list !== undefined) {
+    lastLists[url] = list;
+    failedLists.delete(url);
+  } else {
+    failedLists.add(url);
+    if (!loggedIn) delete lastLists[url];
+  }
+  return lastLists[url];
+}
 
 async function pollData() {
   try {
@@ -6513,17 +6568,17 @@ async function pollData() {
     updateStatus(status && status.status ? status : null);
 
     const [hosts, conflicts, dhcp, hsrp, vrrp, lldp, cdp, arpAlerts, dnsAlerts, dhcpv6, ndpAlerts] = await Promise.all([
-      fetchJSON('/api/hosts'),
-      fetchJSON('/api/conflicts'),
-      fetchJSON('/api/dhcp'),
-      fetchJSON('/api/hsrp'),
-      fetchJSON('/api/vrrp'),
-      fetchJSON('/api/lldp'),
-      fetchJSON('/api/cdp'),
-      fetchJSON('/api/security/arp'),
-      fetchJSON('/api/security/dns'),
-      fetchJSON('/api/dhcpv6'),
-      fetchJSON('/api/security/ndp')
+      pollList('/api/hosts'),
+      pollList('/api/conflicts'),
+      pollList('/api/dhcp'),
+      pollList('/api/hsrp'),
+      pollList('/api/vrrp'),
+      pollList('/api/lldp'),
+      pollList('/api/cdp'),
+      pollList('/api/security/arp'),
+      pollList('/api/security/dns'),
+      pollList('/api/dhcpv6'),
+      pollList('/api/security/ndp')
     ]);
 
     const allHosts = hosts || [];
@@ -6533,6 +6588,8 @@ async function pollData() {
       renderProgressMeta();
     }
     const showV6 = displayMode === 'ipv6';
+    enabledSubnets = subnetChoices[displayMode].enabled;
+    knownSubnets = subnetChoices[displayMode].known;
 
     // Filter by display mode
     rawHosts = allHosts.filter(h => showV6 ? isIPv6(h.ip) : !isIPv6(h.ip));
@@ -6812,10 +6869,17 @@ function setBadge(id, count) {
 }
 
 // -- Grouping --
+// OTHER_GROUP is the key of the items without a subnet. subnetLabel gives a
+// key as it is shown, so the choice made for the group outlives a language
+// change.
+const OTHER_GROUP = '';
+function subnetKey(item) { return item.subnet || OTHER_GROUP; }
+function subnetLabel(key) { return key === OTHER_GROUP ? t('other_group') : key; }
+
 function groupBySubnet(items) {
   const groups = {}, order = [];
   items.forEach(item => {
-    const key = item.subnet || t('other_group');
+    const key = subnetKey(item);
     if (!groups[key]) { groups[key] = []; order.push(key); }
     groups[key].push(item);
   });
@@ -6863,7 +6927,7 @@ function renderSubnetFilter(panelKey, subnets) {
       html += '<label><input type="checkbox" data-panel="' + panelKey + '" data-subnet="' + escAttr(subnet) + '"'
         + (enabled.has(subnet) ? ' checked' : '')
         + ' onchange="toggleSubnetFilter(\'' + panelKey + '\',\'' + escJs(subnet) + '\', this.checked)">'
-        + ' ' + esc(subnet) + '</label>';
+        + ' ' + esc(subnetLabel(subnet)) + '</label>';
     }
   };
   if (v4.length > 0 && v6.length > 0) {
@@ -6967,7 +7031,7 @@ function renderHostsTable() {
     const isCollapsed = collapsed.hosts.has(subnet);
     const arrow = isCollapsed ? '\u25B6' : '\u25BC';
     const shown = filter ? filtered.length : items.length;
-    html += `<tr class="subnet-header" onclick="toggleSubnet('hosts','${escJs(subnet)}')"><td colspan="${cols}"><span class="collapse-arrow">${arrow}</span> ${esc(subnet)}<span class="subnet-count">${shown}${tp('hosts_count', shown)}</span></td></tr>`;
+    html += `<tr class="subnet-header" onclick="toggleSubnet('hosts','${escJs(subnet)}')"><td colspan="${cols}"><span class="collapse-arrow">${arrow}</span> ${esc(subnetLabel(subnet))}<span class="subnet-count">${shown}${tp('hosts_count', shown)}</span></td></tr>`;
 
     if (!isCollapsed) {
       const isLinkLocal = subnet.toLowerCase().startsWith('fe80');
@@ -7106,7 +7170,7 @@ function renderConflictsTable() {
 
     const isCollapsed = collapsed.conflicts.has(subnet);
     const arrow = isCollapsed ? '\u25B6' : '\u25BC';
-    html += `<tr class="subnet-header" onclick="toggleSubnet('conflicts','${escJs(subnet)}')"><td colspan="${cols}"><span class="collapse-arrow">${arrow}</span> ${esc(subnet)}<span class="subnet-count">${filtered.length}${tp('items_count', filtered.length)}</span></td></tr>`;
+    html += `<tr class="subnet-header" onclick="toggleSubnet('conflicts','${escJs(subnet)}')"><td colspan="${cols}"><span class="collapse-arrow">${arrow}</span> ${esc(subnetLabel(subnet))}<span class="subnet-count">${filtered.length}${tp('items_count', filtered.length)}</span></td></tr>`;
 
     if (!isCollapsed) {
       for (const c of filtered) {
@@ -7388,7 +7452,7 @@ let editingOriginalCfg = null;
 
 function getAlertSubnets() {
   return (scannerSubnets.length > 0 ? scannerSubnets : (knownSubnets.hosts.length > 0 ? knownSubnets.hosts : knownSubnets.conflicts))
-    .slice().sort((a, b) => { const pa = a.split('/')[0]||'', pb = b.split('/')[0]||''; return isIP(pa) && isIP(pb) ? compareIP(pa, pb) : a.localeCompare(b); });
+    .filter(s => s !== OTHER_GROUP).sort((a, b) => { const pa = a.split('/')[0]||'', pb = b.split('/')[0]||''; return isIP(pa) && isIP(pb) ? compareIP(pa, pb) : a.localeCompare(b); });
 }
 
 function populateAlertSubnets(selectedV4, selectedV6) {
@@ -7690,9 +7754,10 @@ async function saveAlert() {
     const method = editingAlertId ? 'PUT' : 'POST';
     if (editingAlertId) cfg.id = editingAlertId;
     const resp = await api('/api/alerts', { method, headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
-    const data = await resp.json();
-    if (data.status === 'error') {
-      showAlertMsg(false, data.message || 'Error');
+    let data = {};
+    try { data = await resp.json(); } catch (e) { if (resp.ok) throw e; }
+    if (!resp.ok || data.status === 'error') {
+      showAlertMsg(false, data.message || t('auth_error').replace('{0}', data.error || resp.status));
       return;
     }
     if (editingAlertId) {
@@ -7712,29 +7777,32 @@ async function saveAlert() {
   }
 }
 
-function editAlert(id) {
-  return api('/api/alerts').then(r => r.json()).then(configs => {
-    const cfg = (configs || []).find(c => c.id === id);
-    if (!cfg) return;
-    editingAlertId = id;
-    editingOriginalCfg = cfg;
-    document.getElementById('alertSmtpFrom').value = cfg.smtpFrom || '';
-    document.getElementById('alertSmtpTo').value = cfg.smtpTo || '';
-    document.getElementById('alertSmtpHost').value = cfg.smtpHost || '';
-    document.getElementById('alertSmtpPort').value = cfg.smtpPort || 465;
-    document.getElementById('alertSmtpSSL').checked = !!cfg.smtpSSL;
-    document.getElementById('alertSmtpAuth').checked = !!cfg.smtpAuth;
-    document.getElementById('alertFieldsAuth').style.display = cfg.smtpAuth ? '' : 'none';
-    document.getElementById('alertSmtpUser').value = cfg.smtpUser || '';
-    // The server never sends the password back; an empty field keeps it.
-    document.getElementById('alertSmtpPass').value = '';
-    document.getElementById('alertSmtpPass').placeholder = cfg.smtpPassSet ? t('alert_smtp_pass_keep') : '';
-    populateAlertSubnets(cfg.subnetsV4, cfg.subnetsV6);
-    populateAlertEvents(cfg.eventsV4, cfg.eventsV6);
-    setEditMode(true);
-    document.getElementById('alertMsg').innerHTML = '';
-    window.scrollTo(0, 0);
-  });
+async function editAlert(id) {
+  const configs = await fetchJSON('/api/alerts');
+  if (configs === undefined) {
+    if (loggedIn) showAlertMsg(false, t('auth_error').replace('{0}', '/api/alerts'));
+    return;
+  }
+  const cfg = (configs || []).find(c => c.id === id);
+  if (!cfg) return;
+  editingAlertId = id;
+  editingOriginalCfg = cfg;
+  document.getElementById('alertSmtpFrom').value = cfg.smtpFrom || '';
+  document.getElementById('alertSmtpTo').value = cfg.smtpTo || '';
+  document.getElementById('alertSmtpHost').value = cfg.smtpHost || '';
+  document.getElementById('alertSmtpPort').value = cfg.smtpPort || 465;
+  document.getElementById('alertSmtpSSL').checked = !!cfg.smtpSSL;
+  document.getElementById('alertSmtpAuth').checked = !!cfg.smtpAuth;
+  document.getElementById('alertFieldsAuth').style.display = cfg.smtpAuth ? '' : 'none';
+  document.getElementById('alertSmtpUser').value = cfg.smtpUser || '';
+  // The server never sends the password back; an empty field keeps it.
+  document.getElementById('alertSmtpPass').value = '';
+  document.getElementById('alertSmtpPass').placeholder = cfg.smtpPassSet ? t('alert_smtp_pass_keep') : '';
+  populateAlertSubnets(cfg.subnetsV4, cfg.subnetsV6);
+  populateAlertEvents(cfg.eventsV4, cfg.eventsV6);
+  setEditMode(true);
+  document.getElementById('alertMsg').innerHTML = '';
+  window.scrollTo(0, 0);
 }
 
 function cancelEditAlert() {
@@ -7777,16 +7845,23 @@ async function switchAlert(id, input) {
 }
 
 async function deleteAlert(id) {
+  let failure = '';
   try {
-    await api('/api/alerts?id=' + encodeURIComponent(id), { method: 'DELETE' });
-    loadAlertConfigs();
-  } catch(e) { console.error(e); }
+    const res = await apiJSON('/api/alerts?id=' + encodeURIComponent(id), 'DELETE');
+    if (res.status !== 200) failure = res.data.error || res.status;
+  } catch (e) {
+    failure = e.message;
+  }
+  if (failure && loggedIn) showAlertMsg(false, t('auth_error').replace('{0}', failure));
+  loadAlertConfigs();
 }
 
 async function loadAlertConfigs() {
   try {
     const configs = await fetchJSON('/api/alerts');
-    renderAlertList(configs || []);
+    const failed = configs === undefined && loggedIn;
+    authMsg('alertListMsg', false, failed ? t('auth_error').replace('{0}', '/api/alerts') : '');
+    if (!failed) renderAlertList(configs || []);
   } catch(e) { console.error(e); }
 }
 
@@ -7839,14 +7914,16 @@ function toggleNote(ip) {
 // and now. Nothing is stored on the server.
 const EXPORT_FORMAT = 'net-finder-export';
 
+// collectSnapshot throws when a list cannot be read: a file without it would
+// look as if the list were empty.
 async function collectSnapshot() {
-  const [status, version, hosts, conflicts, dhcp, dhcpv6, hsrp, vrrp, lldp, cdp, arpAlerts, dnsAlerts, ndpAlerts] = await Promise.all([
-    fetchJSON('/api/status'), fetchJSON('/api/version'),
-    fetchJSON('/api/hosts'), fetchJSON('/api/conflicts'),
-    fetchJSON('/api/dhcp'), fetchJSON('/api/dhcpv6'),
-    fetchJSON('/api/hsrp'), fetchJSON('/api/vrrp'),
-    fetchJSON('/api/lldp'), fetchJSON('/api/cdp'),
-    fetchJSON('/api/security/arp'), fetchJSON('/api/security/dns'), fetchJSON('/api/security/ndp')
+  const [status, version, hosts, conflicts, dhcp, dhcpv6, hsrp, vrrp, lldp, cdp, arpAlerts, dnsAlerts, ndpAlerts] = await fetchAll([
+    '/api/status', '/api/version',
+    '/api/hosts', '/api/conflicts',
+    '/api/dhcp', '/api/dhcpv6',
+    '/api/hsrp', '/api/vrrp',
+    '/api/lldp', '/api/cdp',
+    '/api/security/arp', '/api/security/dns', '/api/security/ndp'
   ]);
   const list = v => Array.isArray(v) ? v : [];
   return {
@@ -7879,7 +7956,12 @@ function downloadText(name, type, text) {
 }
 
 async function exportJSON() {
-  const snap = await collectSnapshot();
+  authMsg('jsonMsg', true, '');
+  let snap;
+  try { snap = await collectSnapshot(); } catch (e) {
+    authMsg('jsonMsg', false, t('auth_error').replace('{0}', e.message));
+    return;
+  }
   downloadText(`net-finder-${fileStamp()}.json`, 'application/json', JSON.stringify(snap, null, 2));
 }
 
@@ -7899,7 +7981,7 @@ function csvLine(cells) { return cells.map(csvCell).join(','); }
 function shownRows(tableId, panelKey, items, text) {
   const filter = (activeFilter[tableId] || '').toLowerCase();
   return items
-    .filter(x => enabledSubnets[panelKey].has(x.subnet || t('other_group')))
+    .filter(x => enabledSubnets[panelKey].has(subnetKey(x)))
     .filter(x => !filter || text(x).toLowerCase().includes(filter))
     .sort((a, b) => compareIP(a.ip, b.ip));
 }
@@ -7921,15 +8003,17 @@ const spoofRow = a => a.ip === OVERFLOW_IP
 
 // csvLists is one entry per list the CSV export offers. Lists with a url are
 // fetched when exported, whatever the dashboard is showing; rows() reads the
-// dashboard's own lists instead.
+// dashboard's own lists instead, polled from the polled url.
 const csvLists = {
   hosts: {
+    polled: '/api/hosts',
     rows: () => shownRows('hosts-table', 'hosts', rawHosts,
       h => `${h.ip} ${h.hostname||''} ${h.note||''} ${h.mac} ${h.vendor} ${(h.bondMACs||[]).join(' ')}`),
     head: ['IP', 'Hostname', 'Service', 'MAC', 'Vendor', 'Subnet', 'Bond MACs'],
     row: h => [h.ip, h.hostname, h.note, h.mac, h.vendor, h.subnet, joinList(h.bondMACs)],
   },
   conflicts: {
+    polled: '/api/conflicts',
     rows: () => shownRows('conflicts-table', 'conflicts', rawConflicts,
       c => `${c.ip} ${c.hostname||''} ${(c.macs||[]).join(' ')} ${(c.vendors||[]).join(' ')}`),
     head: ['IP', 'Hostname', 'MACs', 'Vendors', 'Subnet', 'Kind'],
@@ -7974,11 +8058,16 @@ const csvLists = {
   ndp: { url: '/api/security/ndp', head: spoofHead.concat('Subnet'), row: a => spoofRow(a).concat(a.subnet) },
 };
 
-// buildCSV returns the CSV text of a list, or '' when it has no rows.
+// buildCSV returns the CSV text of a list, or '' when it has no rows. It
+// throws when the list cannot be read.
 async function buildCSV(id) {
   const list = csvLists[id];
   if (!list) return '';
-  const data = list.url ? await fetchJSON(list.url) : list.rows();
+  if (list.polled) {
+    await pollData();
+    if (failedLists.has(list.polled)) throw new Error(list.polled);
+  }
+  const data = list.url ? (await fetchAll([list.url]))[0] : list.rows();
   const rows = Array.isArray(data) ? data : [];
   if (!rows.length) return '';
   return [csvLine(list.head)].concat(rows.map(r => csvLine(list.row(r)))).join('\r\n');
@@ -7987,7 +8076,11 @@ async function buildCSV(id) {
 async function exportCSV() {
   const id = document.getElementById('csvList').value;
   authMsg('csvMsg', true, '');
-  const out = await buildCSV(id);
+  let out;
+  try { out = await buildCSV(id); } catch (e) {
+    authMsg('csvMsg', false, t('auth_error').replace('{0}', e.message));
+    return;
+  }
   if (!out) { authMsg('csvMsg', false, t('csv_nothing')); return; }
   // A BOM so Excel reads the file as UTF-8 (hostnames, Korean vendor names).
   downloadText(`net-finder-${id}-${fileStamp()}.csv`, 'text/csv;charset=utf-8', '﻿' + out + '\r\n');
@@ -8062,8 +8155,14 @@ async function compareWithFile(file) {
     authMsg('compareMsg', false, file.name + ': ' + t('cmp_bad_file'));
     return;
   }
-  const now = await collectSnapshot();
-  compareResult = { name: file.name, before, diff: diffSnapshots(before, now) };
+  let hosts, conflicts;
+  try { [hosts, conflicts] = await fetchAll(['/api/hosts', '/api/conflicts']); } catch (e) {
+    compareResult = null;
+    renderCompare();
+    authMsg('compareMsg', false, t('auth_error').replace('{0}', e.message));
+    return;
+  }
+  compareResult = { name: file.name, before, diff: diffSnapshots(before, { hosts, conflicts }) };
   renderCompare();
 }
 
