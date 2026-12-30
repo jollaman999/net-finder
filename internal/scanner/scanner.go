@@ -2451,12 +2451,19 @@ func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[st
 
 	s.heardHosts(gen, heard)
 
-	// Register and sweep any newly-discovered subnets.
+	// Register and sweep any newly-discovered subnets. The watch of a scan
+	// that was replaced adds none: the new scan may have taken its list
+	// already, and its own watch would find the subnet known and never sweep
+	// it.
 	if len(newSubnets) > 0 {
-		s.subnetsMu.Lock()
-		s.subnets = append(s.subnets, newSubnets...)
-		s.learnedV4 += len(newSubnets)
-		s.subnetsMu.Unlock()
+		if !s.writeResult(gen, func() {
+			s.subnetsMu.Lock()
+			defer s.subnetsMu.Unlock()
+			s.subnets = append(s.subnets, newSubnets...)
+			s.learnedV4 += len(newSubnets)
+		}) {
+			return
+		}
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new subnet via passive ARP: %s", sn)
 		}
@@ -3102,11 +3109,16 @@ func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[
 
 	s.heardHosts(gen, heard)
 
+	// As in ingestObserved, a replaced scan's watch adds none.
 	if len(newSubnets) > 0 {
-		s.subnetsV6Mu.Lock()
-		s.subnetsV6 = append(s.subnetsV6, newSubnets...)
-		s.learnedV6 += len(newSubnets)
-		s.subnetsV6Mu.Unlock()
+		if !s.writeResult(gen, func() {
+			s.subnetsV6Mu.Lock()
+			defer s.subnetsV6Mu.Unlock()
+			s.subnetsV6 = append(s.subnetsV6, newSubnets...)
+			s.learnedV6 += len(newSubnets)
+		}) {
+			return
+		}
 		for _, sn := range newSubnets {
 			logx.Infof("discovered new IPv6 subnet via passive NDP: %s", sn)
 		}
