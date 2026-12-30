@@ -70,6 +70,20 @@ func (s *SubnetIdentityStore) SetSrcIP(subnet string, ip net.IP) {
 	s.getLocked(subnet).srcIP = ip
 }
 
+// claimSrcIP records ip as the source IP of subnet unless another subnet, which
+// overlaps this one, has it. It reports whether subnet has it now.
+func (s *SubnetIdentityStore) claimSrcIP(subnet string, ip net.IP) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, id := range s.ids {
+		if key != subnet && ip.Equal(id.srcIP) {
+			return false
+		}
+	}
+	s.getLocked(subnet).srcIP = ip
+	return true
+}
+
 // IsSyntheticMAC reports whether macStr belongs to one of our synthetic
 // identities, so passive monitors can ignore our own probe traffic.
 func (s *SubnetIdentityStore) IsSyntheticMAC(macStr string) bool {
@@ -133,6 +147,10 @@ func randomMAC(ouiPool [][3]byte) net.HardwareAddr {
 // yield no replies; the scanner leaves out those the routing table sends
 // through a gateway and finds their hosts with the routed L3 probe.
 //
+// Up to harvestAtOnce subnets are worked on at a time. They share the global
+// ARP limit, so no more is sent than for one after another: while one waits
+// for its answers the others send.
+//
 // Once ctx is done it sends nothing more and returns what has answered so far.
 func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net.IPNet, localIP net.IP, store *SubnetIdentityStore, timeout time.Duration) *ARPResult {
 	var remote []*net.IPNet
@@ -165,64 +183,7 @@ func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net
 	}()
 	sleepContext(ctx, 100*time.Millisecond)
 
-	synthMACs := make(map[string]bool)
-
-	for _, sn := range remote {
-		if ctx.Err() != nil {
-			break
-		}
-		key := sn.String()
-		mac := store.MAC(key)
-		synthMACs[mac.String()] = true
-
-		srcIP := store.SrcIP(key)
-		if srcIP != nil && (netutil.Excluded(srcIP) || !stillFree(ctx, sock, iface, mac, srcIP, result, timeout)) {
-			if ctx.Err() != nil {
-				break
-			}
-			// The address was free when it was picked, but a device has
-			// taken it since. Requests sent from it now would make every
-			// host that hears them map it to our synthetic MAC and cut that
-			// device off until their ARP entries expire. Pick another.
-			store.SetSrcIP(key, nil)
-			srcIP = nil
-		}
-		if srcIP == nil {
-			srcIP = pickFreeIP(ctx, sock, iface, mac, sn, result, timeout)
-			if ctx.Err() != nil {
-				break
-			}
-			if srcIP == nil {
-				// No free source IP found - skip harvesting this subnet rather
-				// than risk claiming an in-use address.
-				continue
-			}
-			store.SetSrcIP(key, srcIP)
-		}
-
-		targets := netutil.FilterExcluded(netutil.ExpandCIDR(sn))
-
-		send := func(ips []net.IP) {
-			var to []net.IP
-			for _, t := range ips {
-				if !t.Equal(srcIP) && !netutil.IsGateway(t) {
-					to = append(to, t)
-				}
-			}
-			sendEach(ctx, to, func(t net.IP) { sendARPRequest(sock, iface, srcIP, mac, t) })
-		}
-
-		send(targets)
-		if !sleepContext(ctx, timeout) {
-			break
-		}
-
-		// One retry for hosts that didn't answer the first sweep.
-		if missing := harvestRetryTargets(result, targets, srcIP); len(missing) > 0 {
-			send(missing)
-			sleepContext(ctx, timeout)
-		}
-	}
+	harvestEach(ctx, remote, func(sn *net.IPNet) { harvestSubnet(ctx, sock, iface, sn, store, result, timeout) })
 
 	close(done)
 	wg.Wait()
@@ -233,7 +194,7 @@ func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net
 	for ip, macs := range result.Entries {
 		var kept []net.HardwareAddr
 		for _, m := range macs {
-			if !synthMACs[m.String()] {
+			if !store.IsSyntheticMAC(m.String()) {
 				kept = append(kept, m)
 			}
 		}
@@ -251,6 +212,111 @@ func HarvestRemoteMACs(ctx context.Context, iface *net.Interface, subnets []*net
 	result.Mu.Unlock()
 
 	return result
+}
+
+// harvestAtOnce is how many subnets one harvest works on at a time.
+const harvestAtOnce = 4
+
+// harvestExtra holds a token for each subnet being harvested beside the first
+// of its harvest, so that several harvests at once (the scan's and those of
+// subnets learned meanwhile) go no further beyond one subnet each than one
+// harvest does.
+var harvestExtra = make(chan struct{}, harvestAtOnce-1)
+
+// harvestEach runs harvest for each of subnets, up to harvestAtOnce at a time,
+// taking them in order. It starts none once ctx is done, and returns when all
+// it started have ended.
+func harvestEach(ctx context.Context, subnets []*net.IPNet, harvest func(*net.IPNet)) {
+	next := make(chan *net.IPNet, len(subnets))
+	for _, sn := range subnets {
+		next <- sn
+	}
+	close(next)
+	allTaken := make(chan struct{})
+	var wg sync.WaitGroup
+	for range min(harvestAtOnce, len(subnets)) - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				select {
+				case harvestExtra <- struct{}{}:
+				case <-allTaken:
+					return
+				case <-ctx.Done():
+					return
+				}
+				sn, ok := <-next
+				if ok {
+					harvest(sn)
+				}
+				<-harvestExtra
+				if !ok {
+					return
+				}
+			}
+		}()
+	}
+	for sn := range next {
+		if ctx.Err() != nil {
+			break
+		}
+		harvest(sn)
+	}
+	close(allTaken)
+	wg.Wait()
+}
+
+// harvestSubnet is the harvest of one subnet: it settles on a free source
+// address, sweeps the subnet from it and asks those that did not answer once
+// more. Requests of other subnets go out between its own.
+func harvestSubnet(ctx context.Context, sock *netutil.RawSocket, iface *net.Interface, sn *net.IPNet, store *SubnetIdentityStore, result *ARPResult, timeout time.Duration) {
+	key := sn.String()
+	mac := store.MAC(key)
+
+	srcIP := store.SrcIP(key)
+	if srcIP != nil && (netutil.Excluded(srcIP) || !stillFree(ctx, sock, iface, mac, srcIP, result, timeout)) {
+		if ctx.Err() != nil {
+			return
+		}
+		// The address was free when it was picked, but a device has
+		// taken it since. Requests sent from it now would make every
+		// host that hears them map it to our synthetic MAC and cut that
+		// device off until their ARP entries expire. Pick another.
+		store.SetSrcIP(key, nil)
+		srcIP = nil
+	}
+	if srcIP == nil {
+		srcIP = pickFreeIP(ctx, sock, iface, mac, sn, store, result, timeout)
+		if srcIP == nil {
+			// No free source IP found - skip harvesting this subnet rather
+			// than risk claiming an in-use address.
+			return
+		}
+	}
+
+	targets := netutil.FilterExcluded(netutil.ExpandCIDR(sn))
+
+	send := func(ips []net.IP) {
+		var to []net.IP
+		for _, t := range ips {
+			if !t.Equal(srcIP) && !netutil.IsGateway(t) {
+				to = append(to, t)
+			}
+		}
+		sendEach(ctx, to, func(t net.IP) { sendARPRequest(sock, iface, srcIP, mac, t) })
+	}
+
+	send(targets)
+	if !sleepContext(ctx, timeout) {
+		return
+	}
+
+	// One retry for hosts that didn't answer the first sweep.
+	if missing := harvestRetryTargets(result, targets, srcIP); len(missing) > 0 {
+		send(missing)
+		sleepContext(ctx, timeout)
+	}
 }
 
 // ReprobeRemoteIPs asks for the MACs of ips, hosts of subnets HarvestRemoteMACs
@@ -458,10 +524,11 @@ func sourceCandidates(subnet *net.IPNet) []net.IP {
 
 // pickFreeIP probes a handful of high host addresses in a subnet with RFC 5227
 // ARP probes (sender IP 0.0.0.0) and returns the first that draws no reply,
-// meaning it is safe to adopt as our synthetic source IP. Common gateway
-// suffixes (.1/.254) are skipped. Returns nil if every candidate is in use or
-// ctx is done before the probes have had their time to be answered.
-func pickFreeIP(ctx context.Context, sock *netutil.RawSocket, iface *net.Interface, mac net.HardwareAddr, subnet *net.IPNet, result *ARPResult, timeout time.Duration) net.IP {
+// meaning it is safe to adopt as our synthetic source IP, and records it in
+// store as the subnet's. Common gateway suffixes (.1/.254) are skipped. Returns
+// nil if every candidate is in use or ctx is done before the probes have had
+// their time to be answered.
+func pickFreeIP(ctx context.Context, sock *netutil.RawSocket, iface *net.Interface, mac net.HardwareAddr, subnet *net.IPNet, store *SubnetIdentityStore, result *ARPResult, timeout time.Duration) net.IP {
 	cands := sourceCandidates(subnet)
 	if len(cands) == 0 {
 		return nil
@@ -475,7 +542,7 @@ func pickFreeIP(ctx context.Context, sock *netutil.RawSocket, iface *net.Interfa
 	result.Mu.Lock()
 	defer result.Mu.Unlock()
 	for _, c := range cands {
-		if _, taken := result.Entries[c.String()]; !taken {
+		if _, taken := result.Entries[c.String()]; !taken && store.claimSrcIP(subnet.String(), c) {
 			return c
 		}
 	}

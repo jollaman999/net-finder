@@ -1,9 +1,13 @@
 package protocol
 
 import (
+	"context"
 	"net"
+	"sync"
 	"testing"
+	"time"
 
+	"net-finder/internal/netutil"
 	"net-finder/internal/oui"
 )
 
@@ -165,5 +169,147 @@ func TestFreeSourceLeavesListedHostsAlone(t *testing.T) {
 	}
 	if got := freeSource(cands, cands, answered); got != nil {
 		t.Errorf("source = %v with every candidate listed, want none", got)
+	}
+}
+
+func subnetsOf(n int) (out []*net.IPNet) {
+	for i := range n {
+		out = append(out, &net.IPNet{IP: net.IPv4(198, 51, 100, byte(i*4)).To4(), Mask: net.CIDRMask(30, 32)})
+	}
+	return out
+}
+
+// Several subnets are harvested at once, four at most, and each once. A second
+// harvest beside the first works on one subnet of its own whatever the first
+// takes, and the two on no more than five in all.
+func TestHarvestEachOverlapsWithinItsLimit(t *testing.T) {
+	var mu sync.Mutex
+	running, most := 0, 0
+	done := map[string]int{}
+	start := func(n int, prefix string, hold <-chan struct{}) (began chan struct{}, ended chan struct{}) {
+		began, ended = make(chan struct{}, n), make(chan struct{})
+		go func() {
+			defer close(ended)
+			harvestEach(context.Background(), subnetsOf(n), func(sn *net.IPNet) {
+				mu.Lock()
+				running++
+				most = max(most, running)
+				done[prefix+sn.String()]++
+				mu.Unlock()
+				began <- struct{}{}
+				<-hold
+				mu.Lock()
+				running--
+				mu.Unlock()
+			})
+		}()
+		return began, ended
+	}
+	count := func(began <-chan struct{}, want int) (n int) {
+		for n < want {
+			select {
+			case <-began:
+				n++
+			case <-time.After(3 * time.Second):
+				return n
+			}
+		}
+		select {
+		case <-began:
+			return n + 1
+		case <-time.After(100 * time.Millisecond):
+			return n
+		}
+	}
+	hold := make(chan struct{})
+	began, ended := start(10, "a ", hold)
+	if n := count(began, 4); n != 4 {
+		t.Errorf("%d subnets harvested at once, want 4", n)
+	}
+	began2, ended2 := start(10, "b ", hold)
+	if n := count(began2, 1); n != 1 {
+		t.Errorf("a second harvest works on %d subnets beside the first, want 1", n)
+	}
+	close(hold)
+	for _, ch := range []chan struct{}{ended, ended2} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal("a harvest did not end")
+		}
+	}
+	if most != 5 {
+		t.Errorf("%d subnets at once in all, want 5", most)
+	}
+	if len(done) != 20 {
+		t.Errorf("%d subnets harvested, want 20", len(done))
+	}
+	for sn, n := range done {
+		if n != 1 {
+			t.Errorf("%s harvested %d times", sn, n)
+		}
+	}
+	if n := len(harvestExtra); n != 0 {
+		t.Errorf("%d tokens not given back", n)
+	}
+}
+
+// Once its context is done a harvest starts on no further subnet.
+func TestHarvestEachStopsWithItsContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	started := 0
+	harvestEach(ctx, subnetsOf(20), func(*net.IPNet) {
+		mu.Lock()
+		if started++; started == 4 {
+			cancel()
+		}
+		mu.Unlock()
+		<-ctx.Done()
+	})
+	if started != 4 {
+		t.Errorf("%d subnets started, want the 4 before the stop", started)
+	}
+	if n := len(harvestExtra); n != 0 {
+		t.Errorf("%d tokens not given back", n)
+	}
+}
+
+// Two subnets of which one holds the other never settle on one source
+// address, also when they pick at the same time.
+func TestSourceAddressBelongsToOneSubnet(t *testing.T) {
+	s := NewSubnetIdentityStore()
+	a, b := net.IPv4(198, 51, 100, 253), net.IPv4(198, 51, 100, 252)
+	if !s.claimSrcIP("198.51.100.0/24", a) || !s.claimSrcIP("198.51.100.0/24", a) {
+		t.Error("a free address was not given to the subnet that asked")
+	}
+	if s.claimSrcIP("198.51.100.128/25", a) {
+		t.Error("an address was given to two subnets")
+	}
+	if got := s.SrcIP("198.51.100.128/25"); got != nil {
+		t.Errorf("source %v kept for the refused subnet", got)
+	}
+	if !s.claimSrcIP("198.51.100.128/25", b) || !s.SrcIP("198.51.100.128/25").Equal(b) {
+		t.Error("the next address was not given")
+	}
+}
+
+// Subnets wait out their answers together, not one after another. Nothing
+// answers on the loopback, so each waits twice: for the source address and
+// for the sweep.
+func TestHarvestRemoteMACsWaitsTogether(t *testing.T) {
+	lo := loopbackForRawSocket(t)
+	netutil.SetARPRate(100000)
+	t.Cleanup(func() { netutil.SetARPRate(0) })
+	const timeout = 400 * time.Millisecond
+	begin := time.Now()
+	res := HarvestRemoteMACs(context.Background(), lo, subnetsOf(4), net.IPv4(127, 0, 0, 1), NewSubnetIdentityStore(), timeout)
+	took := time.Since(begin)
+	if took < 2*timeout || took > 5*timeout {
+		t.Errorf("four subnets took %v, want about the %v of one", took, 2*timeout)
+	}
+	if len(res.Entries) != 0 {
+		t.Errorf("our own identities came in as hosts: %v", res.Entries)
 	}
 }
