@@ -7170,10 +7170,10 @@ function renderDHCPRow(s) {
   return `<tr><td>${esc(s.serverIP)}</td><td class="mac-cell">${esc(s.serverMAC)}</td><td>${esc(s.vendor)}</td><td>${esc(s.offeredIP)}</td><td>${esc(s.subnetMask)}</td><td>${esc(s.router)}</td><td>${(s.dns||[]).map(esc).join(', ')}</td><td>${formatLease(s.leaseTime)}</td></tr>`;
 }
 function renderHSRPRow(e) {
-  return `<tr><td>v${e.version}</td><td>${e.group}</td><td>${esc(e.state)}</td><td>${e.priority}</td><td>${esc(e.virtualIP)}</td><td>${esc(e.sourceIP)}</td><td>${e.helloTime}s / ${e.holdTime}s</td><td class="datetime-cell">${esc(e.timestamp)}</td></tr>`;
+  return `<tr><td>v${e.version}</td><td>${e.group}</td><td>${esc(e.state)}</td><td>${e.priority}</td><td>${esc(e.virtualIP)}</td><td>${esc(e.sourceIP)}</td><td>${e.helloTimeMs / 1000}s / ${e.holdTimeMs / 1000}s</td><td class="datetime-cell">${esc(e.timestamp)}</td></tr>`;
 }
 function renderVRRPRow(e) {
-  return `<tr><td>v${e.version}</td><td>${e.routerID}</td><td>${e.priority}</td><td>${(e.ipAddresses||[]).map(esc).join(', ')}</td><td>${esc(e.sourceIP)}</td><td>${e.adverInt}s</td><td class="datetime-cell">${esc(e.timestamp)}</td></tr>`;
+  return `<tr><td>v${e.version}</td><td>${e.routerID}</td><td>${e.priority}</td><td>${(e.ipAddresses||[]).map(esc).join(', ')}</td><td>${esc(e.sourceIP)}</td><td>${e.adverIntMs / 1000}s</td><td class="datetime-cell">${esc(e.timestamp)}</td></tr>`;
 }
 function lookupMAC(mac) {
   if (!mac) return '';
@@ -7948,12 +7948,12 @@ const csvLists = {
   hsrp: {
     url: '/api/hsrp',
     head: ['Version', 'Group', 'State', 'Priority', 'Virtual IP', 'Source IP', 'Source MAC', 'Hello (s)', 'Hold (s)', 'Time'],
-    row: e => [e.version, e.group, e.state, e.priority, e.virtualIP, e.sourceIP, e.sourceMAC, e.helloTime, e.holdTime, e.timestamp],
+    row: e => [e.version, e.group, e.state, e.priority, e.virtualIP, e.sourceIP, e.sourceMAC, e.helloTimeMs / 1000, e.holdTimeMs / 1000, e.timestamp],
   },
   vrrp: {
     url: '/api/vrrp',
     head: ['Version', 'Router ID', 'Priority', 'Virtual IPs', 'Source IP', 'Source MAC', 'Adver Int (s)', 'Time'],
-    row: e => [e.version, e.routerID, e.priority, joinList(e.ipAddresses), e.sourceIP, e.sourceMAC, e.adverInt, e.timestamp],
+    row: e => [e.version, e.routerID, e.priority, joinList(e.ipAddresses), e.sourceIP, e.sourceMAC, e.adverIntMs / 1000, e.timestamp],
   },
   lldp: {
     url: '/api/lldp',

@@ -506,10 +506,10 @@ func (am *AlertManager) TestAlert(cfg models.AlertConfig) error {
 
 	if hasEventV4(cfg, "hsrp_vrrp") || hasEventV6(cfg, "hsrp_vrrp") {
 		testHSRP := []models.HSRPEntry{
-			{Version: 2, Group: 1, Priority: 110, State: "Active", VirtualIP: "192.0.2.254", HelloTime: 3, HoldTime: 10, SourceIP: "192.0.2.2", SourceMAC: "00:00:0C:9F:F0:01", Timestamp: time.Now().Format("15:04:05")},
+			{Version: 2, Group: 1, Priority: 110, State: "Active", VirtualIP: "192.0.2.254", HelloTime: 3, HoldTime: 10, HelloTimeMs: 3000, HoldTimeMs: 10000, SourceIP: "192.0.2.2", SourceMAC: "00:00:0C:9F:F0:01", Timestamp: time.Now().Format("15:04:05")},
 		}
 		testVRRP := []models.VRRPEntry{
-			{Version: 3, RouterID: 1, Priority: 100, IPAddresses: []string{"192.0.2.254"}, AdverInt: 1, SourceIP: "192.0.2.3", SourceMAC: "00:00:5E:00:01:01", Timestamp: time.Now().Format("15:04:05")},
+			{Version: 3, RouterID: 1, Priority: 100, IPAddresses: []string{"192.0.2.254"}, AdverInt: 1, AdverIntMs: 1000, SourceIP: "192.0.2.3", SourceMAC: "00:00:5E:00:01:01", Timestamp: time.Now().Format("15:04:05")},
 		}
 		subject := "[Net Finder] HSRP/VRRP Detected"
 		body := buildProtocolHTMLReport(testHSRP, testVRRP)
@@ -1468,7 +1468,7 @@ func buildProtocolHTMLReport(hsrp []models.HSRPEntry, vrrp []models.VRRPEntry) s
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px">%d</td>`, e.Priority))
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;font-weight:600;white-space:nowrap">%s</td>`, htmlEsc(ips)))
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(e.SourceIP)))
-			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px">%ds</td>`, e.AdverInt))
+			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px">%gs</td>`, float64(e.AdverIntMs)/1000))
 			b.WriteString(fmt.Sprintf(`<td style="padding:14px 16px;white-space:nowrap">%s</td>`, htmlEsc(e.Timestamp)))
 			b.WriteString(`</tr>`)
 		}

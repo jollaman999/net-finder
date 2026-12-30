@@ -166,11 +166,15 @@ type HSRPEntry struct {
 	Priority  int    `json:"priority"`
 	State     string `json:"state"`
 	VirtualIP string `json:"virtualIP"`
-	HelloTime int    `json:"helloTime"`
-	HoldTime  int    `json:"holdTime"`
-	SourceIP  string `json:"sourceIP"`
-	SourceMAC string `json:"sourceMAC"`
-	Timestamp string `json:"timestamp"`
+	// HelloTime and HoldTime are in whole seconds, rounded down. HSRPv2 sends
+	// milliseconds, so the exact values are in HelloTimeMs and HoldTimeMs.
+	HelloTime   int    `json:"helloTime"`
+	HoldTime    int    `json:"holdTime"`
+	HelloTimeMs int64  `json:"helloTimeMs"`
+	HoldTimeMs  int64  `json:"holdTimeMs"`
+	SourceIP    string `json:"sourceIP"`
+	SourceMAC   string `json:"sourceMAC"`
+	Timestamp   string `json:"timestamp"`
 }
 
 // VRRPEntry represents a VRRP advertisement
@@ -179,10 +183,13 @@ type VRRPEntry struct {
 	RouterID    int      `json:"routerID"`
 	Priority    int      `json:"priority"`
 	IPAddresses []string `json:"ipAddresses"`
-	AdverInt    int      `json:"adverInt"`
-	SourceIP    string   `json:"sourceIP"`
-	SourceMAC   string   `json:"sourceMAC"`
-	Timestamp   string   `json:"timestamp"`
+	// AdverInt is in whole seconds, rounded down. VRRPv3 sends hundredths of a
+	// second, so the exact value is in AdverIntMs.
+	AdverInt   int    `json:"adverInt"`
+	AdverIntMs int64  `json:"adverIntMs"`
+	SourceIP   string `json:"sourceIP"`
+	SourceMAC  string `json:"sourceMAC"`
+	Timestamp  string `json:"timestamp"`
 }
 
 // LLDPNeighbor represents an LLDP neighbor

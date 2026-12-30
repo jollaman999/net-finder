@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"time"
@@ -47,90 +48,58 @@ func vrrpKey(entry models.VRRPEntry) string {
 	return fmt.Sprintf("%d-%s", entry.RouterID, entry.SourceIP)
 }
 
+// parseVRRPPacket reads a VRRP v2 (RFC 3768) or v3 (RFC 5798) advertisement
+// from the IP payload. The VRRP layer of gopacket is not used: it reads v2
+// only, so it splits IPv6 addresses into groups of 4 bytes and takes half of
+// the v3 interval.
 func parseVRRPPacket(packet gopacket.Packet) (models.VRRPEntry, bool) {
 	var entry models.VRRPEntry
+	var payload []byte
+	ipSize := net.IPv4len
 
-	// Try gopacket VRRP layer first
-	vrrpLayer := packet.Layer(layers.LayerTypeVRRP)
-	if vrrpLayer != nil {
-		vrrp := vrrpLayer.(*layers.VRRPv2)
-		// VRRP version must be 2 or 3
-		if vrrp.Version != 2 && vrrp.Version != 3 {
-			return entry, false
-		}
-		entry.Version = int(vrrp.Version)
-		entry.RouterID = int(vrrp.VirtualRtrID)
-		entry.Priority = int(vrrp.Priority)
-		entry.AdverInt = int(vrrp.AdverInt)
-
-		for _, ip := range vrrp.IPAddress {
-			entry.IPAddresses = append(entry.IPAddresses, ip.String())
-		}
+	if ip, ok := packet.Layer(layers.LayerTypeIPv4).(*layers.IPv4); ok {
+		payload = ip.Payload
+		entry.SourceIP = ip.SrcIP.String()
+	} else if ip6, ok := packet.Layer(layers.LayerTypeIPv6).(*layers.IPv6); ok {
+		payload = ip6.Payload
+		entry.SourceIP = ip6.SrcIP.String()
+		ipSize = net.IPv6len
 	} else {
-		// Manual parse: try IPv4 first, then IPv6
-		ipLayer := packet.Layer(layers.LayerTypeIPv4)
-		ip6Layer := packet.Layer(layers.LayerTypeIPv6)
-
-		var payload []byte
-		var isIPv6 bool
-
-		if ipLayer != nil {
-			ip := ipLayer.(*layers.IPv4)
-			payload = ip.Payload
-		} else if ip6Layer != nil {
-			ip6 := ip6Layer.(*layers.IPv6)
-			payload = ip6.Payload
-			isIPv6 = true
-		} else {
-			return entry, false
-		}
-
-		if len(payload) < 8 {
-			return entry, false
-		}
-
-		entry.Version = int(payload[0] >> 4)
-		vrrpType := int(payload[0] & 0x0f)
-
-		// VRRP version must be 2 or 3, type must be 1 (Advertisement)
-		if (entry.Version != 2 && entry.Version != 3) || vrrpType != 1 {
-			return entry, false
-		}
-
-		entry.RouterID = int(payload[1])
-		entry.Priority = int(payload[2])
-		countIPs := int(payload[3])
-
-		ipSize := 4
-		if isIPv6 {
-			ipSize = 16
-		}
-
-		if countIPs == 0 || 8+countIPs*ipSize > len(payload) {
-			return entry, false
-		}
-
-		entry.AdverInt = int(payload[5])
-
-		offset := 8
-		for i := 0; i < countIPs; i++ {
-			ipAddr := net.IP(payload[offset : offset+ipSize]).String()
-			entry.IPAddresses = append(entry.IPAddresses, ipAddr)
-			offset += ipSize
-		}
+		return entry, false
 	}
 
-	// Get source IP/MAC (try IPv4 first, then IPv6)
-	ipLayer := packet.Layer(layers.LayerTypeIPv4)
-	if ipLayer != nil {
-		ip := ipLayer.(*layers.IPv4)
-		entry.SourceIP = ip.SrcIP.String()
+	if len(payload) < 8 {
+		return entry, false
+	}
+
+	entry.Version = int(payload[0] >> 4)
+	vrrpType := int(payload[0] & 0x0f)
+
+	// VRRP version must be 2 or 3, type must be 1 (Advertisement)
+	if (entry.Version != 2 && entry.Version != 3) || vrrpType != 1 {
+		return entry, false
+	}
+
+	entry.RouterID = int(payload[1])
+	entry.Priority = int(payload[2])
+	countIPs := int(payload[3])
+
+	if countIPs == 0 || 8+countIPs*ipSize > len(payload) {
+		return entry, false
+	}
+
+	if entry.Version == 3 {
+		// 4 reserved bits, then 12 bits of hundredths of a second
+		entry.AdverIntMs = int64(binary.BigEndian.Uint16(payload[4:6])&0x0fff) * 10
 	} else {
-		ip6Layer := packet.Layer(layers.LayerTypeIPv6)
-		if ip6Layer != nil {
-			ip6 := ip6Layer.(*layers.IPv6)
-			entry.SourceIP = ip6.SrcIP.String()
-		}
+		// authentication type, then the interval in seconds
+		entry.AdverIntMs = int64(payload[5]) * 1000
+	}
+	entry.AdverInt = int(entry.AdverIntMs / 1000)
+
+	for i := range countIPs {
+		offset := 8 + i*ipSize
+		entry.IPAddresses = append(entry.IPAddresses, net.IP(payload[offset:offset+ipSize]).String())
 	}
 
 	ethLayer := packet.Layer(layers.LayerTypeEthernet)

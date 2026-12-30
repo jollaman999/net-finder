@@ -1,7 +1,9 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"time"
 
@@ -13,7 +15,7 @@ import (
 	"golang.org/x/net/bpf"
 )
 
-// HSRP state names
+// HSRP v1 state names
 var hsrpStateNames = map[byte]string{
 	0:  "Initial",
 	1:  "Learn",
@@ -22,6 +24,29 @@ var hsrpStateNames = map[byte]string{
 	8:  "Standby",
 	16: "Active",
 }
+
+// HSRP v2 numbers the states one by one instead of using bits.
+var hsrp2StateNames = map[byte]string{
+	1: "Initial",
+	2: "Learn",
+	3: "Listen",
+	4: "Speak",
+	5: "Standby",
+	6: "Active",
+}
+
+func hsrpStateName(names map[byte]string, state byte) string {
+	if name, ok := names[state]; ok {
+		return name
+	}
+	return fmt.Sprintf("Unknown(%d)", state)
+}
+
+// The HSRP v2 group state TLV: its type and the length of its value.
+const (
+	hsrp2GroupState    = 1
+	hsrp2GroupStateLen = 40
+)
 
 // ListenHSRP listens for HSRP packets on the given interface
 func ListenHSRP(ifaceName string, duration time.Duration, stopCh <-chan struct{}, mode ...models.IPMode) ([]models.HSRPEntry, error) {
@@ -106,12 +131,9 @@ func parseHSRPPacket(packet gopacket.Packet) (models.HSRPEntry, bool) {
 	if payload[0] == 0x00 {
 		// HSRP v1 - fixed 20-byte format
 		return parseHSRPv1(payload, entry)
-	} else if payload[0] == 0x02 {
-		// HSRP v2 - TLV format
-		return parseHSRPv2(payload, entry)
 	}
-
-	return entry, false
+	// HSRP v2 - TLV format, the first byte is the type of the first TLV
+	return parseHSRPv2(payload, entry)
 }
 
 func parseHSRPv1(data []byte, entry models.HSRPEntry) (models.HSRPEntry, bool) {
@@ -127,17 +149,14 @@ func parseHSRPv1(data []byte, entry models.HSRPEntry) (models.HSRPEntry, bool) {
 		return entry, false
 	}
 	// byte 2: state
-	state := data[2]
-	if name, ok := hsrpStateNames[state]; ok {
-		entry.State = name
-	} else {
-		entry.State = fmt.Sprintf("Unknown(%d)", state)
-	}
+	entry.State = hsrpStateName(hsrpStateNames, data[2])
 
 	// byte 3: hello time
 	entry.HelloTime = int(data[3])
 	// byte 4: hold time
 	entry.HoldTime = int(data[4])
+	entry.HelloTimeMs = int64(entry.HelloTime) * 1000
+	entry.HoldTimeMs = int64(entry.HoldTime) * 1000
 	// byte 5: priority
 	entry.Priority = int(data[5])
 	// byte 6: group
@@ -152,48 +171,56 @@ func parseHSRPv1(data []byte, entry models.HSRPEntry) (models.HSRPEntry, bool) {
 	return entry, true
 }
 
+// parseHSRPv2 reads the first group state TLV of an HSRP v2 message. Each TLV
+// is a type byte, a length byte and that many bytes of value. The interface
+// state and authentication TLVs are skipped.
 func parseHSRPv2(data []byte, entry models.HSRPEntry) (models.HSRPEntry, bool) {
-	if len(data) < 4 {
-		return entry, false
-	}
-
-	entry.Version = 2
-
-	// TLV parsing
-	offset := 0
-	for offset+3 < len(data) {
-		tlvType := data[offset]
-		tlvLen := int(data[offset+1])<<8 | int(data[offset+2])
-
-		if offset+3+tlvLen > len(data) {
+	for len(data) >= 2 {
+		tlvType, tlvLen := data[0], int(data[1])
+		if 2+tlvLen > len(data) {
 			break
 		}
-
-		tlvData := data[offset+3 : offset+3+tlvLen]
-		offset += 3 + tlvLen
-
-		if tlvType == 0x01 && len(tlvData) >= 10 { // Group State
-			entry.Group = int(tlvData[1])<<8 | int(tlvData[2])
-			entry.Priority = int(tlvData[3])
-
-			state := tlvData[4]
-			if name, ok := hsrpStateNames[state]; ok {
-				entry.State = name
-			} else {
-				entry.State = fmt.Sprintf("Unknown(%d)", state)
-			}
-
-			entry.HelloTime = int(tlvData[5])<<8 | int(tlvData[6])
-			entry.HoldTime = int(tlvData[7])<<8 | int(tlvData[8])
-
-			if len(tlvData) >= 26 {
-				// Try 16-byte IPv6 virtual IP at offset 10
-				entry.VirtualIP = net.IP(tlvData[10:26]).String()
-			} else if len(tlvData) >= 14 {
-				entry.VirtualIP = net.IP(tlvData[10:14]).String()
-			}
+		value := data[2 : 2+tlvLen]
+		data = data[2+tlvLen:]
+		if tlvType == hsrp2GroupState && fillHSRPv2(value, &entry) {
+			return entry, true
 		}
 	}
+	return entry, false
+}
 
-	return entry, entry.State != ""
+// fillHSRPv2 fills entry from the value of a group state TLV and reports
+// whether the value is one:
+//
+//	byte 0: version (2)
+//	byte 1: opcode (0=Hello, 1=Coup, 2=Resign)
+//	byte 2: state
+//	byte 3: IP version of the virtual IP (4 or 6)
+//	bytes 4-5: group
+//	bytes 6-11: identifier (a MAC of the sender)
+//	bytes 12-15: priority
+//	bytes 16-19: hello time in milliseconds
+//	bytes 20-23: hold time in milliseconds
+//	bytes 24-39: virtual IP, an IPv4 one in the first 4 bytes
+func fillHSRPv2(v []byte, entry *models.HSRPEntry) bool {
+	if len(v) < hsrp2GroupStateLen || v[0] != 2 || v[1] > 2 {
+		return false
+	}
+	switch v[3] {
+	case 4:
+		entry.VirtualIP = net.IP(v[24:28]).String()
+	case 6:
+		entry.VirtualIP = net.IP(v[24:40]).String()
+	default:
+		return false
+	}
+	entry.Version = 2
+	entry.State = hsrpStateName(hsrp2StateNames, v[2])
+	entry.Group = int(binary.BigEndian.Uint16(v[4:6]))
+	entry.Priority = int(min(binary.BigEndian.Uint32(v[12:16]), math.MaxInt32))
+	entry.HelloTimeMs = int64(binary.BigEndian.Uint32(v[16:20]))
+	entry.HoldTimeMs = int64(binary.BigEndian.Uint32(v[20:24]))
+	entry.HelloTime = int(entry.HelloTimeMs / 1000)
+	entry.HoldTime = int(entry.HoldTimeMs / 1000)
+	return true
 }
