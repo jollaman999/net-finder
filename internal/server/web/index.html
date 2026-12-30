@@ -6805,15 +6805,21 @@ function renderBackgroundRows() {
   const data = lastGoodStatus || {};
   const ns = data.noteScan || {};
   const noteRow = document.getElementById('noteScanRow');
-  noteRow.hidden = !(data.status !== 'running' && scanKind(data) !== 'idle' && ns.total > 0);
+  noteRow.hidden = !(scanKind(data) !== 'idle' && ns.total > 0);
   if (!noteRow.hidden) {
-    const state = ns.running ? 'running' : (data.status === 'done' || ns.done >= ns.total) ? 'done' : 'stopped';
+    // While the scan looks for hosts there may be more to come, also when
+    // all found so far are done; a scan stopped then did not get to them.
+    const cutShort = scanKind(data) === 'stopped' && lastRun.step >= 0 && lastRun.step < 4;
+    const state = ns.running || data.status === 'running' ? 'running'
+      : data.status === 'done' || (ns.done >= ns.total && !cutShort) ? 'done' : 'stopped';
     noteRow.className = 'bg-row' + (state === 'running' ? '' : ' finished');
     document.getElementById('noteScanDot').className = 'live-dot ' + { running: 'busy', done: 'on', stopped: 'warn' }[state];
     document.getElementById('noteScanStatus').textContent = t('note_scan_' + state);
     const nbar = document.getElementById('noteScanBar');
     nbar.className = 'progress-bar' + { running: ' live', done: ' ok', stopped: ' halted' }[state];
     nbar.style.width = Math.min(100, Math.round(ns.done * 100 / ns.total)) + '%';
+    // The hosts are still being counted then, and the bar would step back.
+    nbar.parentElement.style.visibility = data.status === 'running' ? 'hidden' : '';
     document.getElementById('noteScanCount').textContent = ns.commonDone > ns.done
       ? t('note_scan_count_steps').replace('{0}', ns.commonDone).replace('{1}', ns.total).replace('{2}', ns.done).replace('{3}', ns.total)
       : t('note_scan_count').replace('{0}', ns.done).replace('{1}', ns.total);

@@ -139,13 +139,20 @@ type Scanner struct {
 	noteScanRunning bool
 	noteScanGen     uint64
 	noteScanMu      sync.RWMutex
-	// Hosts added after the scan phase, waiting for the note scan of
+	// Hosts added after the note scan started, waiting for the note scan of
 	// noteScanGen; noteQueueSig is nil while no note scan takes them.
 	noteQueue    []models.HostEntry
 	noteQueueSig chan struct{}
 	// noteForget: addresses whose device changed or went away, to be
 	// service-scanned again when they are next queued.
 	noteForget map[string]bool
+
+	// directL3 keeps the scan phase's L3 probe of addresses the kernel
+	// reaches without a gateway apart from the IPv4 SYN scans: each address
+	// takes an entry of the neighbour table as each SYN-scanned host does,
+	// and a full table drops the packets of both. A SYN scan holds it for
+	// reading, so that no further one starts once the probe waits for it.
+	directL3 sync.RWMutex
 
 	// Count of in-flight background scan tasks (passive-discovery sweeps and
 	// periodic host/conflict reverification) surfaced in the UI status.
@@ -506,7 +513,7 @@ func (s *Scanner) GetStatus() map[string]interface{} {
 	defer s.state.Mu.RUnlock()
 	s.noteScanMu.RLock()
 	noteProgress := map[string]interface{}{
-		"running":    s.noteScanRunning,
+		"running":    s.noteScanRunning || len(s.noteQueue) > 0,
 		"total":      s.noteScanTotal,
 		"done":       s.noteScanDone,
 		"commonDone": s.noteScanCommon,
@@ -846,10 +853,15 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	s.setProgress(gen, "scan_parallel", 10, 0)
 
 	var scanWg sync.WaitGroup
+	// listed is done once the ARP and NDP scans have made the host list and
+	// the routed subnets are probed. The MAC harvest, a minute a subnet, and
+	// the L3 probe after it only add to the list.
+	var listed sync.WaitGroup
 
 	// -- ARP Scan (IPv4, parallel branch 1) --
 	if s.mode() != models.IPModeIPv6 && s.localIP != nil {
 		scanWg.Add(1)
+		listed.Add(1)
 		go func() {
 			defer scanWg.Done()
 			ctx, cancel := stopContext(stop)
@@ -869,7 +881,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				}()
 			}
 			arpBegin := time.Now()
-			result, err := protocol.ARPScan(ctx, s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
+			result, err := arpScanFn(ctx, s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
 			if err != nil {
 				logx.Errorf("ARP scan failed: %v", err)
 			} else {
@@ -877,6 +889,10 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 					time.Since(arpBegin).Round(time.Millisecond), arpAnswered(result))
 				s.applyARPScan(ctx, gen, result)
 			}
+			go func() {
+				routedWg.Wait()
+				listed.Done()
+			}()
 			// Remote subnets: discover via L3 probes, never ARP spoofing.
 			s.probeRemoteSubnets(ctx, gen, onLink)
 			routedWg.Wait()
@@ -887,8 +903,10 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	// -- NDP Scan (IPv6, parallel branch 1b) --
 	if s.mode() != models.IPModeIPv4 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
 		scanWg.Add(1)
+		listed.Add(1)
 		go func() {
 			defer scanWg.Done()
+			defer listed.Done()
 			srcIPv6 := s.localIPv6
 			if srcIPv6 == nil {
 				srcIPv6 = s.linkLocalIPv6
@@ -945,6 +963,21 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		}()
 	}
 
+	// -- Service scan (full port scan -> HTTP title) --
+	// It goes on in the background after the scan phase; hosts found from
+	// here on are queued for it (addHosts). Only this generation's own, and
+	// not once it was stopped: checked under runMu as the hand-over below.
+	scanWg.Add(1)
+	go func() {
+		defer scanWg.Done()
+		listed.Wait()
+		s.runMu.Lock()
+		defer s.runMu.Unlock()
+		if s.gen == gen && !stopped() {
+			go s.backgroundResolveNotes(gen, bg)
+		}
+	}()
+
 	scanWg.Wait()
 
 	if stopped() {
@@ -993,9 +1026,6 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	// returns at once when there was no ARP scan (no IPv4 address, or the
 	// scan failed), and then IPv6 hosts and alerts were never re-checked.
 	go s.reverifyLoop(gen, bg)
-
-	// Background note resolution (full port scan -> HTTP title)
-	go s.backgroundResolveNotes(gen, bg)
 }
 
 // isSelf reports whether ip is one of the scan interface's own addresses.
@@ -1562,11 +1592,12 @@ func (s *Scanner) resolveWatchNames() {
 }
 
 // backgroundResolveNotes runs a full port scan + HTTP title probe in background
-// for generation gen: first on every host known when the scan phase ended,
-// then on each host added after that (passive ARP/NDP, the sweep of a newly
-// seen subnet, re-verification), as addHosts queues them. Its counters and
-// notes are written only while gen is still the note scan's generation.
-// Results are applied incrementally as they are discovered.
+// for generation gen: first on every host the ARP and NDP scans and the probe
+// of the routed subnets have listed, then on each host added after that (the
+// MAC harvest, passive ARP/NDP, the sweep of a newly seen subnet,
+// re-verification), as addHosts queues them. Its counters and notes are
+// written only while gen is still the note scan's generation. Results are
+// applied incrementally as they are discovered.
 func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 	// Open the queue before taking the host snapshot, so a host added in
 	// between is queued rather than missed; scanned drops the repeat.
@@ -1578,15 +1609,27 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 	}
 	s.noteQueue = nil
 	s.noteQueueSig = sig
+	s.noteScanRunning = true
 	s.noteScanMu.Unlock()
 	defer func() {
 		s.noteScanMu.Lock()
 		if s.noteScanGen == gen {
 			s.noteQueue = nil
 			s.noteQueueSig = nil
+			s.noteScanRunning = false
 		}
 		s.noteScanMu.Unlock()
 	}()
+	// The scan counts as running from the time it takes hosts from the
+	// queue until it is done with them, and GetStatus counts the time they
+	// wait there too: it is not complete in between.
+	idle := func() {
+		s.noteScanMu.Lock()
+		if s.noteScanGen == gen {
+			s.noteScanRunning = false
+		}
+		s.noteScanMu.Unlock()
+	}
 
 	s.state.Mu.RLock()
 	hosts := append([]models.HostEntry(nil), s.state.Hosts...)
@@ -1609,6 +1652,7 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 	for _, ip := range retry {
 		delete(scanned, ip)
 	}
+	idle()
 
 	for {
 		select {
@@ -1631,6 +1675,7 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 		}
 		queued := s.noteQueue
 		s.noteQueue = nil
+		s.noteScanRunning = true
 		for ip := range s.noteForget {
 			delete(scanned, ip)
 		}
@@ -1647,6 +1692,7 @@ func (s *Scanner) backgroundResolveNotes(gen uint64, bg <-chan struct{}) {
 		for _, ip := range retry {
 			delete(scanned, ip)
 		}
+		idle()
 	}
 }
 
@@ -1744,8 +1790,8 @@ func (s *Scanner) forgetHosts(ips []string) {
 var noteQueueDelay = 5 * time.Second
 
 // queueNoteScan hands hosts that were just added to the running note scan.
-// It does nothing before the scan phase has ended (the note scan then takes
-// them from its snapshot) or after Stop. Callers hold state.Mu, so the lock
+// It does nothing before the note scan has started (it then takes them from
+// its snapshot) or after Stop. Callers hold state.Mu, so the lock
 // order state.Mu, then noteScanMu, is kept.
 func (s *Scanner) queueNoteScan(hosts []models.HostEntry) {
 	if len(hosts) == 0 {
@@ -2027,6 +2073,13 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 			defer pass.clock.change(-1, 0)
 			return syn(parseIPs(targets), ports)
 		}
+		turn := func() (end func()) {
+			if version != 4 {
+				return func() {}
+			}
+			s.directL3.RLock()
+			return s.directL3.RUnlock
+		}
 		common := new(scanClock)
 		for start := 0; start < len(ips) && !bgStopped(); {
 			if start > 0 {
@@ -2035,13 +2088,16 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 				}
 			}
 			probesOut.makeRoom()
+			endTurn := turn()
 			n := neighWait.room(ips[start:], bg)
 			if n == 0 || bgStopped() {
+				endTurn()
 				break
 			}
 			step := ips[start : start+n]
 			start += len(step)
 			open, err := timed(common, step, hostname.TopPorts())
+			endTurn()
 			covered, missed := synScanMissed(step, err)
 			if len(missed) > 0 {
 				synFailed(missed, err)
@@ -2070,11 +2126,14 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 			}
 			batch := reached[start:min(start+noteBatchSize, len(reached))]
 			probesOut.makeRoom()
+			endTurn := turn()
 			if neighWait.room(batch, bg) == 0 || bgStopped() {
+				endTurn()
 				break
 			}
 			part := new(scanClock)
 			openMap, err := timed(part, batch, rest)
+			endTurn()
 			covered, missed := synScanMissed(batch, err)
 			if len(missed) > 0 {
 				synFailed(missed, err)
@@ -2970,7 +3029,7 @@ func (s *Scanner) sweepSubnets(gen uint64, bg <-chan struct{}, subnets []*net.IP
 // per-subnet synthetic identities and merges the recovered IP->MAC pairs.
 // discoverRemote leaves out the subnets behind a router, which never answer.
 func (s *Scanner) harvestRemoteMACs(ctx context.Context, gen uint64, remote []*net.IPNet) {
-	if res := protocol.HarvestRemoteMACs(ctx, s.iface, remote, s.localIP, s.subnetIDs, 3*time.Second); res != nil {
+	if res := harvestMACs(ctx, s.iface, remote, s.localIP, s.subnetIDs, 3*time.Second); res != nil {
 		s.mergeARPResult(gen, res)
 	}
 }
@@ -2991,8 +3050,37 @@ func (s *Scanner) probeRemoteSubnets(ctx context.Context, gen uint64, subnets []
 		return
 	}
 	s.bgScanBegin()
+	defer s.bgScanEnd()
+	if direct := s.directTargets(remote); len(direct) > 0 {
+		s.discoverRemoteAfter(ctx, gen, remote, func() (end func()) {
+			begin := time.Now()
+			s.directL3.Lock()
+			(&neighWaiter{}).room(direct, ctx.Done())
+			if waited := time.Since(begin); waited > time.Second {
+				logx.Infof("L3 probe waited %v for the service scan's SYNs: both take room in the kernel's neighbour table", waited.Round(time.Millisecond))
+			}
+			return s.directL3.Unlock
+		})
+		return
+	}
 	s.discoverRemote(ctx, gen, remote)
-	s.bgScanEnd()
+}
+
+// directTargets returns the addresses of subnets the kernel sends to without
+// a gateway, resolving each itself.
+func (s *Scanner) directTargets(subnets []*net.IPNet) (direct []string) {
+	if s.iface == nil {
+		return nil
+	}
+	for _, sn := range subnets {
+		ips := netutil.ExpandCIDR(sn)
+		for i, hop := range nextHops(ips, s.localIP, s.iface.Index) {
+			if ip := ips[i].String(); hop == ip {
+				direct = append(direct, ip)
+			}
+		}
+	}
+	return direct
 }
 
 // Replaced in tests.
@@ -3002,6 +3090,8 @@ var (
 	l3FlushEvery  = 2 * time.Second
 	routedSubnets = netutil.RoutedSubnets
 	l3ProbeStream = protocol.L3ProbeScanStream
+	harvestMACs   = protocol.HarvestRemoteMACs
+	nextHops      = netutil.NextHops
 )
 
 // discoverRemote finds the hosts of subnets the scanner has no address in.
@@ -3014,6 +3104,12 @@ var (
 // Once ctx is done neither sends anything more; what has answered by then is
 // still listed.
 func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.IPNet) {
+	s.discoverRemoteAfter(ctx, gen, remote, func() (end func()) { return func() {} })
+}
+
+// discoverRemoteAfter is discoverRemote that waits for turn before the L3
+// probe, and calls the end it returns after it.
+func (s *Scanner) discoverRemoteAfter(ctx context.Context, gen uint64, remote []*net.IPNet, turn func() (end func())) {
 	begin := time.Now()
 	if harvest := harvestTargets(remote, routedSubnets(s.iface.Name)); len(harvest) > 0 {
 		s.harvestRemoteMACs(ctx, gen, harvest)
@@ -3052,12 +3148,14 @@ func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.
 			}
 		}
 	}()
+	endTurn := turn()
 	l3ProbeStream(ctx, remote, s.localIP, 3*time.Second, func(ip string) {
 		mu.Lock()
 		pending = append(pending, ip)
 		answered++
 		mu.Unlock()
 	})
+	endTurn()
 	close(stop)
 	<-flusherDone
 	flush()
