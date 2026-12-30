@@ -79,6 +79,32 @@ func parseLLDPPacket(packet gopacket.Packet) (models.LLDPNeighbor, bool) {
 	return entry, entry.ChassisID != ""
 }
 
+// formatLLDPNetworkAddr formats a chassis or port ID of the network address
+// subtype: a byte with the IANA address family, then the address. Four bytes
+// without a family are read as IPv4, and what is no known address is shown as
+// text or, when it is not printable, as hex.
+func formatLLDPNetworkAddr(id []byte) string {
+	if len(id) == net.IPv4len {
+		return net.IP(id).String()
+	}
+	if len(id) > 1 {
+		family, addr := layers.IANAAddressFamily(id[0]), id[1:]
+		switch {
+		case family == layers.IANAAddressFamilyIPV4 && len(addr) == net.IPv4len,
+			family == layers.IANAAddressFamilyIPV6 && len(addr) == net.IPv6len:
+			return net.IP(addr).String()
+		case family == layers.IANAAddressFamily802 && len(addr) == 6:
+			return net.HardwareAddr(addr).String()
+		}
+	}
+	for _, c := range id {
+		if c < 0x20 || c > 0x7e {
+			return fmt.Sprintf("%x", id)
+		}
+	}
+	return strings.TrimSpace(string(id))
+}
+
 func formatLLDPChassisID(id layers.LLDPChassisID) string {
 	switch id.Subtype {
 	case layers.LLDPChassisIDSubTypeMACAddr:
@@ -86,9 +112,7 @@ func formatLLDPChassisID(id layers.LLDPChassisID) string {
 			return net.HardwareAddr(id.ID).String()
 		}
 	case layers.LLDPChassisIDSubTypeNetworkAddr:
-		if len(id.ID) == 4 {
-			return net.IP(id.ID).String()
-		}
+		return formatLLDPNetworkAddr(id.ID)
 	case layers.LLDPChassisIDSubTypeLocal, layers.LLDPChassisIDSubTypeChassisComp:
 		return strings.TrimSpace(string(id.ID))
 	}
@@ -104,6 +128,8 @@ func formatLLDPPortID(id layers.LLDPPortID) string {
 		if len(id.ID) == 6 {
 			return net.HardwareAddr(id.ID).String()
 		}
+	case layers.LLDPPortIDSubtypeNetworkAddr:
+		return formatLLDPNetworkAddr(id.ID)
 	case layers.LLDPPortIDSubtypeIfaceName, layers.LLDPPortIDSubtypeLocal:
 		return strings.TrimSpace(string(id.ID))
 	}
