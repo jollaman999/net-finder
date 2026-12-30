@@ -37,7 +37,7 @@ func TestMonitorsDoNotWaitForOnlineVendor(t *testing.T) {
 	t.Cleanup(open)
 	s, mails := sshMailSetup(t)
 	t.Cleanup(s.nameJobs.Wait)
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.arpResult = protocol.NewARPResult()
 	s.ndpResult = protocol.NewNDPResult()
 	s.state.Hosts = []models.HostEntry{
@@ -76,7 +76,7 @@ func TestMonitorsDoNotWaitForOnlineVendor(t *testing.T) {
 	l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
 	start := time.Now()
-	s.reverifyIPv4(context.Background(), 0)
+	s.reverifyIPv4(context.Background(), 0, s.me())
 	took := time.Since(start)
 	t.Logf("reverifyIPv4 took %v while the vendor lookup was out", took)
 	if took > time.Second {

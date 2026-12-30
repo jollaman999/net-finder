@@ -140,7 +140,7 @@ func TestARPMismatchFloodBounded(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	s, mails := sshMailSetup(t)
 	t.Cleanup(s.nameJobs.Wait)
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.arpResult = protocol.NewARPResult()
 	var ws []arpWindow
 	k := 0
@@ -203,7 +203,7 @@ func TestNDPMismatchFloodBounded(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	s, mails := sshMailSetup(t)
 	t.Cleanup(s.nameJobs.Wait)
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.ndpResult = protocol.NewNDPResult()
 	var ws []ndpWindow
 	k := 0
@@ -273,7 +273,7 @@ func TestARPWatchFewAlertsAsBefore(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	s, mails := sshMailSetup(t)
 	t.Cleanup(s.nameJobs.Wait)
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.arpResult = protocol.NewARPResult()
 	spoof := models.ARPSpoofAlert{IP: "192.0.2.61", OldMACs: []string{"00:11:22:00:00:61"}, NewMAC: "00:11:22:00:01:61", AlertType: "spoof", Severity: "warning", Count: 3, FirstSeen: "2026-12-19 10:00:00", Timestamp: "2026-12-19 10:00:01"}
 	mis1 := models.ARPSpoofAlert{IP: "192.0.2.62", OldMAC: "02:aa:aa:aa:aa:aa", NewMAC: "00:11:22:00:00:62", AlertType: "mac_mismatch", Severity: "critical", Message: "Ethernet src MAC (02:aa:aa:aa:aa:aa) != ARP sender MAC (00:11:22:00:00:62)", Count: 1, FirstSeen: "2026-12-19 10:00:02", Timestamp: "2026-12-19 10:00:02"}
@@ -333,7 +333,7 @@ func TestNDPWatchFewAlertsAsBefore(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	s, mails := sshMailSetup(t)
 	t.Cleanup(s.nameJobs.Wait)
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.ndpResult = protocol.NewNDPResult()
 	spoof := models.NDPSpoofAlert{IP: "2001:db8::61", OldMACs: []string{"00:11:22:00:00:61"}, NewMAC: "00:11:22:00:01:61", AlertType: "spoof", Severity: "warning", Count: 3, FirstSeen: "2026-12-19 10:00:00", Timestamp: "2026-12-19 10:00:01"}
 	mis1 := models.NDPSpoofAlert{IP: "2001:db8::62", OldMAC: "02:aa:aa:aa:aa:aa", NewMAC: "00:11:22:00:00:62", AlertType: "mac_mismatch", Severity: "critical", Message: "Ethernet src MAC (02:aa:aa:aa:aa:aa) != NA option MAC (00:11:22:00:00:62)", Count: 1, FirstSeen: "2026-12-19 10:00:02", Timestamp: "2026-12-19 10:00:02"}
@@ -441,7 +441,7 @@ func TestARPFloodUnderSubnetFilter(t *testing.T) {
 	if err := s.alertMgr.UpdateConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.arpResult = protocol.NewARPResult()
 
 	watchARPWindows(t, s, mismatchWindows("192.0.2.", floodWindows, floodPerWindow, 0)...)
@@ -480,7 +480,7 @@ func TestARPOverflowMailedAgainAfterADay(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	s, mails := sshMailSetup(t)
 	t.Cleanup(s.nameJobs.Wait)
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.arpResult = protocol.NewARPResult()
 
 	watchARPWindows(t, s, mismatchWindows("192.0.2.", 2, floodPerWindow, 0)...)
@@ -510,7 +510,7 @@ func TestNDPFloodKeepsGatewaySpoof(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	s, mails := sshMailSetup(t)
 	t.Cleanup(s.nameJobs.Wait)
-	s.iface = &net.Interface{Name: "nf-test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "nf-test0"} })
 	s.ndpResult = protocol.NewNDPResult()
 	var ws []ndpWindow
 	k := 0

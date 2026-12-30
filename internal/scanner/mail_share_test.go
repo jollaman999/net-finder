@@ -64,8 +64,8 @@ func TestQueuedMailsShareNothingWithTheLists(t *testing.T) {
 			s, _ := sshScanner(t, am, nil)
 			// Known to have no vendor, so no lookup is made here.
 			s.ouiPtr.Store(&oui.OUIDatabase{Vendors: map[string]string{"00:1B:21": "Unknown", "00:25:90": "Unknown"}})
-			s.localIP = net.IPv4(198, 51, 100, 5).To4() // keeps the scanner itself off the list
-			s.ssh.mailing = true                        // the mails stay queued
+			setSelf(s, func(me *identity) { me.ip = net.IPv4(198, 51, 100, 5).To4() }) // keeps the scanner itself off the list
+			s.ssh.mailing = true                                                       // the mails stay queued
 			c.run(s)
 			if len(s.ssh.mails) != 1 {
 				t.Fatalf("%d mails queued, want 1", len(s.ssh.mails))

@@ -28,7 +28,7 @@ func TestReverifyRecordsListedAddressesOnly(t *testing.T) {
 		}
 		return r, nil
 	}
-	s.reverifyIPv4(context.Background(), s.dataGen)
+	s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	if len(s.ssh.scanAt) != 2 || s.ssh.scanAt["192.0.2.10"] == nil || s.ssh.scanAt["192.0.2.11"] == nil {
 		t.Errorf("answers recorded for %d addresses, want the host and the conflict", len(s.ssh.scanAt))
 	}

@@ -52,7 +52,7 @@ func TestStoppedReverifySettlesNothing(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s, _ := sshScanner(t, am, nil)
 			t.Cleanup(s.nameJobs.Wait)
-			s.iface = &net.Interface{Name: "lo"}
+			setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "lo"} })
 			s.ssh.mailing = true // the mails stay queued
 			ctx, stop := context.WithCancel(context.Background())
 			defer stop()
@@ -74,7 +74,7 @@ func TestStoppedReverifySettlesNothing(t *testing.T) {
 					}
 					return res, nil
 				}
-				s.reverifyIPv4(ctx, 0)
+				s.reverifyIPv4(ctx, 0, s.me())
 			} else {
 				s.state.NDPAlerts = []models.NDPSpoofAlert{{IP: ip, OldMACs: []string{a}, NewMAC: b}}
 				ndpScanFromFn = func(context.Context, *net.Interface, []net.IP, net.HardwareAddr, []*net.IPNet, time.Duration) (*protocol.NDPResult, error) {
@@ -85,7 +85,7 @@ func TestStoppedReverifySettlesNothing(t *testing.T) {
 					}
 					return res, nil
 				}
-				s.reverifyIPv6(ctx, 0)
+				s.reverifyIPv6(ctx, 0, s.me())
 			}
 			s.nameJobs.Wait()
 

@@ -90,7 +90,7 @@ func CheckSameHost(iface *net.Interface, srcIP net.IP, srcMAC net.HardwareAddr, 
 		Excluded: excludedHost,
 		Acquire: func() bool {
 			netutil.SYNScanAcquire()
-			return true
+			return netutil.WaitSends(stop) && !netutil.SourceGone(srcIP)
 		},
 		AvoidPort: SYNScanSrcPort(),
 	}

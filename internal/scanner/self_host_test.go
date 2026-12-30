@@ -71,7 +71,9 @@ const (
 func selfScanner(t *testing.T) (*Scanner, *fakeLink) {
 	t.Helper()
 	s, l, _ := linkScanner(t, []string{addrA, addrB, addr6, "2001:db8:1::6/64", "fe80::5/64"}, nil)
-	s.localMAC, _ = net.ParseMAC(selfMAC)
+	l.mac = mustMAC(t, selfMAC)
+	l.link.MAC = l.mac
+	s.self.Store(pickIdentity(s.me(), l.link))
 	s.interfaceMACs = func() map[string]bool { return map[string]bool{selfMAC: true, otherNIC: true} }
 	s.readMachineMACs()
 	return s, l
@@ -168,7 +170,7 @@ func TestConflictOnOwnAddress(t *testing.T) {
 				return answers(t, there)
 			}
 			l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
-			s.reverifyIPv4(context.Background(), 1)
+			s.reverifyIPv4(context.Background(), 1, s.me())
 			check("re-checked")
 			// Opened while a re-check that did not ask there was under way.
 			there = nil
@@ -178,10 +180,10 @@ func TestConflictOnOwnAddress(t *testing.T) {
 				s.state.Conflicts = conflicts
 				return answers(t, nil), nil
 			}
-			s.reverifyIPv4(context.Background(), 1)
+			s.reverifyIPv4(context.Background(), 1, s.me())
 			check("not asked")
 			probeIPsFn = probed
-			s.reverifyIPv4(context.Background(), 1)
+			s.reverifyIPv4(context.Background(), 1, s.me())
 			if c := s.GetConflicts(); len(c) != 0 {
 				t.Fatalf("the other device is gone, still %+v", c)
 			}

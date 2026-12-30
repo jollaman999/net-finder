@@ -321,6 +321,9 @@ func sendSYNv4(fd int, src4 net.IP, hosts []net.IP, ports []int, stopCh <-chan s
 	}
 	var tally synSendTally
 	send := func(i, port int) {
+		if netutil.SourceGone(src4) {
+			return
+		}
 		seg := buildSYN(src4, hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
 		tally.send(fd, seg, &addrs[i])
 	}
@@ -375,6 +378,9 @@ func resolveFirst(family byte, hosts []net.IP, nextHops func() []string, ports [
 		default:
 		}
 		netutil.SYNScanAcquire()
+		if !netutil.WaitSends(stopCh) {
+			return send
+		}
 		send(i, ports[0])
 		sent[i] = true
 		shared[hop] = users[hop] > 1
@@ -433,6 +439,9 @@ func sendSYNRounds(hosts []net.IP, ports []int, stopCh <-chan struct{}, send fun
 				continue
 			}
 			netutil.SYNScanAcquire()
+			if !netutil.WaitSends(stopCh) {
+				return
+			}
 			send(i, port)
 		}
 	}
@@ -627,6 +636,9 @@ func (snd *v6Senders) send(ports []int, stopCh <-chan struct{}) {
 	var tcp [20]byte
 	var tally synSendTally
 	send := func(i, port int) {
+		if netutil.SourceGone(snd.srcs[i]) {
+			return
+		}
 		seg := buildSYN6(snd.srcs[i], snd.hosts[i], synScanSrcPort, uint16(port), synSeq, tcp[:])
 		tally.send(snd.fds[i], seg, &snd.addrs[i])
 	}

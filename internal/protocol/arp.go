@@ -519,7 +519,7 @@ func askingFrom(localIP, target net.IP) net.IP {
 func sendARPRequest(sock *netutil.RawSocket, iface *net.Interface, srcIP net.IP, srcMAC net.HardwareAddr, dstIP net.IP) error {
 	// The last check before a request leaves: the scan exclusion list may
 	// have changed since the targets were picked.
-	if netutil.Excluded(dstIP) {
+	if netutil.Excluded(dstIP) || netutil.SourceGone(srcIP) {
 		return nil
 	}
 	eth := layers.Ethernet{
@@ -739,7 +739,7 @@ func icmpFallbackScan(ctx context.Context, iface *net.Interface, localIP net.IP,
 
 // sendICMPEcho sends a raw ICMP echo request at the Ethernet level.
 func sendICMPEcho(sock *netutil.RawSocket, srcIP net.IP, srcMAC, dstMAC net.HardwareAddr, dstIP net.IP) error {
-	if netutil.Excluded(dstIP) {
+	if netutil.Excluded(dstIP) || netutil.SourceGone(srcIP) {
 		return nil
 	}
 	eth := layers.Ethernet{

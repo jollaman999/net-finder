@@ -27,9 +27,8 @@ import (
 
 // Scanner orchestrates all scanning operations
 type Scanner struct {
-	iface     *net.Interface
-	localIP   net.IP
-	localMAC  net.HardwareAddr
+	// self is what the scan sends from (identity.go).
+	self      atomic.Pointer[identity]
 	subnets   []*net.IPNet
 	subnetsMu sync.RWMutex // guards subnets (it changes at runtime) and family4
 	// maxLearnedSubnets is per IP version.
@@ -51,8 +50,17 @@ type Scanner struct {
 	machineMACs   atomic.Pointer[map[string]bool]
 	interfaceMACs func() map[string]bool
 	times         subnetTimes
-	// linkMu lets one matchLink run at a time. It is taken before the others.
+	// linkMu lets one matchLink run at a time. It is taken before the others,
+	// and guards link.
 	linkMu sync.Mutex
+	link   linkWatch
+	// follow: the interface is watched for changes. use4 and use6 are the IP
+	// versions the scanner was started with. Set by SetSubnets, before Start.
+	follow, use4, use6 bool
+	// genSelf is what the live generation started with, guarded by runMu.
+	genSelf *identity
+	// linkHolds is holdsLink; tests replace it.
+	linkHolds func(me *identity) bool
 	// limits says which addresses have left the scan with their subnet, nil
 	// while none has; sshHeld holds those the SSH targets see all the same.
 	limits  atomic.Pointer[scanLimits]
@@ -66,13 +74,11 @@ type Scanner struct {
 	alertMgr   *alert.AlertManager
 
 	// IPv6 fields
-	localIPv6     net.IP
-	linkLocalIPv6 net.IP
-	subnetsV6     []*net.IPNet
-	subnetsV6Mu   sync.RWMutex  // guards subnetsV6 (it changes at runtime) and family6
-	ipMode        models.IPMode // read through mode(); SetIPMode can race old goroutines
-	ipModeMu      sync.Mutex
-	ndpResult     *protocol.NDPResult
+	subnetsV6   []*net.IPNet
+	subnetsV6Mu sync.RWMutex  // guards subnetsV6 (it changes at runtime) and family6
+	ipMode      models.IPMode // read through mode(); SetIPMode can race old goroutines
+	ipModeMu    sync.Mutex
+	ndpResult   *protocol.NDPResult
 
 	state models.ScanState
 	// When the current or last scan phase started and ended (by finishing or
@@ -236,15 +242,10 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 	localMAC net.HardwareAddr, subnets, subnetsV6 []*net.IPNet,
 	ipMode models.IPMode, alertMgr *alert.AlertManager) *Scanner {
 	s := &Scanner{
-		iface:         iface,
-		localIP:       localIP,
-		localMAC:      localMAC,
-		subnets:       subnets,
-		localIPv6:     localIPv6,
-		linkLocalIPv6: linkLocalIPv6,
-		subnetsV6:     subnetsV6,
-		ipMode:        ipMode,
-		alertMgr:      alertMgr,
+		subnets:   subnets,
+		subnetsV6: subnetsV6,
+		ipMode:    ipMode,
+		alertMgr:  alertMgr,
 
 		maxLearnedSubnets: 64,
 		state: models.ScanState{
@@ -263,6 +264,8 @@ func NewScanner(iface *net.Interface, localIP, localIPv6, linkLocalIPv6 net.IP,
 		hostMissCount:       make(map[string]int),
 		subnetIDs:           protocol.NewSubnetIdentityStore(),
 	}
+	s.self.Store(&identity{iface: iface, ip: localIP, ip6: localIPv6, ll6: linkLocalIPv6, mac: localMAC})
+	s.linkHolds = s.holdsLink
 	s.sameHost.init()
 	s.sameHost.check = s.probeSameHost
 	s.routes = netutil.RoutedSubnets
@@ -291,10 +294,10 @@ func (s *Scanner) Start() {
 	if s.IsRunning() {
 		return
 	}
-	s.matchForScan()
+	defer s.matchForScan()()
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	if s.running {
+	if s.running && s.genSelf == s.self.Load() {
 		return
 	}
 	s.startLocked()
@@ -305,7 +308,7 @@ func (s *Scanner) Start() {
 // from elsewhere landing in between began a scan in the old mode and the
 // Start after the switch did nothing.
 func (s *Scanner) Restart(mode models.IPMode) {
-	s.matchForScan()
+	defer s.matchForScan()()
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 	s.stopLocked()
@@ -321,6 +324,7 @@ func (s *Scanner) startLocked() {
 	s.active = true
 	s.stopCh = make(chan struct{})
 	s.bgStopCh = make(chan struct{})
+	s.genSelf = s.self.Load()
 	s.state.Mu.Lock()
 	s.state.Status = "running"
 	s.state.Progress = models.ProgressInfo{}
@@ -782,6 +786,7 @@ func GetInterfaces(currentIface string) []models.InterfaceInfo {
 
 // run executes the full scan pipeline
 func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
+	me := s.me()
 	// Unless the scan phase hands over to background work below, the
 	// generation ends with it. A later Start owns the flags; leave them.
 	handedOver := false
@@ -884,7 +889,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	var listed sync.WaitGroup
 
 	// -- ARP Scan (IPv4, parallel branch 1) --
-	if s.mode() != models.IPModeIPv6 && s.localIP != nil {
+	if s.mode() != models.IPModeIPv6 && me.ip != nil {
 		scanWg.Add(1)
 		listed.Add(1)
 		go func() {
@@ -896,17 +901,17 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 			// the ARP scan: neither needs the other, and they used to wait
 			// minutes for it. Secondary ranges on this link wait for it, then
 			// have their MACs harvested before the same probe.
-			behindRouter, onLink := splitRemote(subs, s.localIP, routedSubnets(s.iface.Name))
+			behindRouter, onLink := splitRemote(subs, me.ip, routedSubnets(me.iface.Name))
 			var routedWg sync.WaitGroup
 			if len(behindRouter) > 0 {
 				routedWg.Add(1)
 				go func() {
 					defer routedWg.Done()
-					s.probeRemoteSubnets(ctx, gen, behindRouter)
+					s.probeRemoteSubnets(ctx, gen, me, behindRouter)
 				}()
 			}
 			arpBegin := time.Now()
-			result, err := arpScanFn(ctx, s.iface, s.localIP, s.localMAC, subs, 3*time.Second)
+			result, err := arpScanFn(ctx, me.iface, me.ip, me.mac, subs, 3*time.Second)
 			if err != nil {
 				logx.Errorf("ARP scan failed: %v", err)
 			} else {
@@ -919,28 +924,33 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 				listed.Done()
 			}()
 			// Remote subnets: discover via L3 probes, never ARP spoofing.
-			s.probeRemoteSubnets(ctx, gen, onLink)
+			s.probeRemoteSubnets(ctx, gen, me, onLink)
 			routedWg.Wait()
 			s.setProgress(gen, "scan_arp_done", 30, len(s.GetHosts()))
 		}()
 	}
 
 	// -- NDP Scan (IPv6, parallel branch 1b) --
-	if s.mode() != models.IPModeIPv4 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
+	if s.mode() != models.IPModeIPv4 && (me.ip6 != nil || me.ll6 != nil) {
 		scanWg.Add(1)
 		listed.Add(1)
 		go func() {
 			defer scanWg.Done()
 			defer listed.Done()
-			srcIPv6 := s.localIPv6
+			srcIPv6 := me.ip6
 			if srcIPv6 == nil {
-				srcIPv6 = s.linkLocalIPv6
+				srcIPv6 = me.ll6
 			}
 			logx.Infof("NDP scan starting (source: %s)", srcIPv6)
 			subs := s.takeSubnets(6, gen)
 			ctx, cancel := stopContext(stop)
 			defer cancel()
-			result, err := ndpScanFn(ctx, s.iface, srcIPv6, s.localMAC, subs, 3*time.Second)
+			result, err := whileLinkHolds(s, me, stop, func() (*protocol.NDPResult, error) {
+				return ndpScanFn(ctx, me.iface, srcIPv6, me.mac, subs, 3*time.Second)
+			})
+			if errors.Is(err, context.Canceled) {
+				return
+			}
 			if err != nil {
 				logx.Errorf("NDP scan failed: %v", err)
 				return
@@ -959,7 +969,7 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
-			servers, err := protocol.DetectDHCP(s.iface, s.localMAC, 5*time.Second)
+			servers, err := protocol.DetectDHCP(me.iface, me.mac, 5*time.Second)
 			if err != nil {
 				logx.Errorf("DHCP detection failed: %v", err)
 				return
@@ -975,15 +985,15 @@ func (s *Scanner) run(gen uint64, stop, bg <-chan struct{}) {
 	}
 
 	// -- DHCPv6 Detection (IPv6, parallel branch 2b) --
-	if s.mode() != models.IPModeIPv4 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
+	if s.mode() != models.IPModeIPv4 && (me.ip6 != nil || me.ll6 != nil) {
 		scanWg.Add(1)
 		go func() {
 			defer scanWg.Done()
-			srcIPv6 := s.linkLocalIPv6
+			srcIPv6 := me.ll6
 			if srcIPv6 == nil {
-				srcIPv6 = s.localIPv6
+				srcIPv6 = me.ip6
 			}
-			servers, err := protocol.DetectDHCPv6(s.iface, s.localMAC, srcIPv6, 5*time.Second)
+			servers, err := protocol.DetectDHCPv6(me.iface, me.mac, srcIPv6, 5*time.Second)
 			if err != nil {
 				logx.Errorf("DHCPv6 detection failed: %v", err)
 				return
@@ -1864,6 +1874,7 @@ func (s *Scanner) resolveNotes(gen uint64, bg <-chan struct{}, v4ips, v6ips []st
 // (noteOrder). The service probes run in line, beside the SYN scan of the
 // next hosts, and have all ended when it returns.
 func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLine, v4ips, v6ips []string, between func() (retry []string)) (retry []string) {
+	me := s.me()
 	totalIPs := len(v4ips) + len(v6ips)
 	if totalIPs == 0 {
 		return nil
@@ -1950,10 +1961,10 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 
 	begin := time.Now()
 	var pass noteScanLog
-	if s.localIP != nil {
+	if me.ip != nil {
 		pass.expect(noteBatches(len(v4ips)))
 	}
-	if s.localIPv6 != nil || s.linkLocalIPv6 != nil {
+	if me.ip6 != nil || me.ll6 != nil {
 		pass.expect(noteBatches(len(v6ips)))
 	}
 
@@ -2149,11 +2160,13 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 	}
 
 	syn6 := func(targets []net.IP, ports []int) (map[string][]int, error) {
-		return synScanIPv6Fn(s.iface, s.localIPv6, s.linkLocalIPv6, targets, ports, 3*time.Second, bg)
+		return whileLinkHolds(s, me, bg, func() (map[string][]int, error) {
+			return synScanIPv6Fn(me.iface, me.ip6, me.ll6, targets, ports, 3*time.Second, bg)
+		})
 	}
 	// The IPv6 hosts of the subnets set to be scanned do not wait for the
 	// IPv4 hosts of learned ones.
-	if first6 > 0 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
+	if first6 > 0 && (me.ip6 != nil || me.ll6 != nil) {
 		ahead = func() {
 			missed, err := synMissed, synErr
 			synMissed, synErr = 0, nil
@@ -2169,9 +2182,11 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 	// once (no per-port connect timeout), then each host's open ports are probed
 	// for HTTP/HTTPS/DB services. Falls back to connect scanning when the
 	// interface has no IPv4 address.
-	if len(v4ips) > 0 && s.localIP != nil {
+	if len(v4ips) > 0 && me.ip != nil {
 		synGroups(4, v4ips, first4, func(targets []net.IP, ports []int) (map[string][]int, error) {
-			return synScanIPv4Fn(s.iface, s.localIP, targets, ports, 3*time.Second, bg)
+			return whileLinkHolds(s, me, bg, func() (map[string][]int, error) {
+				return synScanIPv4Fn(me.iface, me.ip, targets, ports, 3*time.Second, bg)
+			})
 		})
 		missed4 = warnSYN("IPv4", len(v4ips))
 	} else if len(v4ips) > 0 {
@@ -2186,7 +2201,7 @@ func (s *Scanner) resolveNotesAnd(gen uint64, bg <-chan struct{}, line *probeLin
 	// scan runs whenever the interface has either. Falls back to connect scanning
 	// when it has neither.
 	ahead = nil
-	if len(v6ips) > 0 && (s.localIPv6 != nil || s.linkLocalIPv6 != nil) {
+	if len(v6ips) > 0 && (me.ip6 != nil || me.ll6 != nil) {
 		synGroups(6, v6ips, first6, syn6)
 		missed6 += warnSYN("IPv6", len(v6ips))
 	} else if len(v6ips) > 0 {
@@ -2410,19 +2425,20 @@ func (s *Scanner) setNoteLocked(ip, note, name string) {
 // Used in IPv6-only mode so that hostnames resolved from IPv4 can be shared to IPv6 hosts via MAC.
 // It sends nothing once ctx is done.
 func (s *Scanner) arpForHostnames(ctx context.Context) []models.HostEntry {
+	me := s.me()
 	if ctx.Err() != nil {
 		return nil
 	}
-	localIP, _, err := netutil.GetInterfaceAddr(s.iface)
+	localIP, _, err := netutil.GetInterfaceAddr(me.iface)
 	if err != nil || localIP == nil {
 		return nil
 	}
-	subnets := netutil.ParseSubnets("", s.iface)
+	subnets := netutil.ParseSubnets("", me.iface)
 	if len(subnets) == 0 {
 		return nil
 	}
 	logx.Infof("starting internal ARP scan for hostname resolution")
-	result, err := arpScanFn(ctx, s.iface, localIP, s.localMAC, subnets, 3*time.Second)
+	result, err := arpScanFn(ctx, me.iface, localIP, me.mac, subnets, 3*time.Second)
 	if err != nil {
 		logx.Errorf("ARP scan for hostnames failed: %v", err)
 		return nil
@@ -2579,13 +2595,14 @@ func (s *Scanner) mayLearnSubnet(version, pending int) bool {
 // place so subsequent monitor cycles track the newly-learned hosts for spoofing.
 // The sweep of a new subnet ends once bg is closed.
 func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[string]string, baseline map[string][]string) {
+	me := s.me()
 	if len(observed) == 0 {
 		return
 	}
 
 	localMACStr := ""
-	if s.localMAC != nil {
-		localMACStr = s.localMAC.String()
+	if me.mac != nil {
+		localMACStr = me.mac.String()
 	}
 
 	// IPs already tracked as IPv4 hosts.
@@ -2600,7 +2617,7 @@ func (s *Scanner) ingestObserved(gen uint64, bg <-chan struct{}, observed map[st
 
 	// ARP carries no netmask, so assume the same prefix length as our own
 	// interface (falls back to /24) rather than blindly hardcoding /24.
-	prefixLen := ipv4PrefixLen(s.iface)
+	prefixLen := ipv4PrefixLen(me.iface)
 	own := s.senderAddrs()
 
 	var newHosts []models.HostEntry
@@ -2787,14 +2804,15 @@ func (s *Scanner) watchVendorFound(ips map[string]bool, macs []string, vendor st
 // without asking online, and the MACs only an online lookup could tell, by
 // prefix.
 func (s *Scanner) scanVendors(entries map[string][]net.HardwareAddr, self bool) (map[string]string, map[[3]byte][]string) {
+	me := s.me()
 	var macs []string
 	for _, list := range entries {
 		for _, m := range list {
 			macs = append(macs, m.String())
 		}
 	}
-	if self && s.localMAC != nil {
-		macs = append(macs, s.localMAC.String())
+	if self && me.mac != nil {
+		macs = append(macs, me.mac.String())
 	}
 	return s.sshVendors(macs)
 }
@@ -2959,7 +2977,8 @@ func (s *Scanner) monitorVendorFound(gen uint64, macs []string, vendor string) {
 // L3 probes - never spoofed cross-subnet ARP. It sends nothing more once bg is
 // closed.
 func (s *Scanner) sweepSubnets(gen uint64, bg <-chan struct{}, subnets []*net.IPNet) {
-	if s.localIP == nil || len(subnets) == 0 {
+	me := s.me()
+	if me.ip == nil || len(subnets) == 0 {
 		return
 	}
 	s.bgScanBegin()
@@ -2969,7 +2988,7 @@ func (s *Scanner) sweepSubnets(gen uint64, bg <-chan struct{}, subnets []*net.IP
 
 	var attached, remote []*net.IPNet
 	for _, sn := range subnets {
-		if sn.Contains(s.localIP) {
+		if sn.Contains(me.ip) {
 			attached = append(attached, sn)
 		} else {
 			remote = append(remote, sn)
@@ -2977,7 +2996,7 @@ func (s *Scanner) sweepSubnets(gen uint64, bg <-chan struct{}, subnets []*net.IP
 	}
 	if len(attached) > 0 {
 		arpBegin := time.Now()
-		if result, err := protocol.ARPScan(ctx, s.iface, s.localIP, s.localMAC, attached, 3*time.Second); err == nil {
+		if result, err := protocol.ARPScan(ctx, me.iface, me.ip, me.mac, attached, 3*time.Second); err == nil {
 			logx.Infof("new-subnet ARP sweep of %d subnets complete in %v: %d addresses answered",
 				len(attached), time.Since(arpBegin).Round(time.Millisecond), arpAnswered(result))
 			s.mergeARPResult(gen, result)
@@ -2989,28 +3008,28 @@ func (s *Scanner) sweepSubnets(gen uint64, bg <-chan struct{}, subnets []*net.IP
 		}
 	}
 	if len(remote) > 0 {
-		s.discoverRemote(ctx, gen, remote)
+		s.discoverRemote(ctx, gen, me, remote)
 	}
 }
 
 // harvestRemoteMACs ARP-scans L2-reachable secondary subnets (Case A) from
 // per-subnet synthetic identities and merges the recovered IP->MAC pairs.
 // discoverRemote leaves out the subnets behind a router, which never answer.
-func (s *Scanner) harvestRemoteMACs(ctx context.Context, gen uint64, remote []*net.IPNet) {
-	if res := harvestMACs(ctx, s.iface, remote, s.localIP, s.subnetIDs, 3*time.Second); res != nil {
+func (s *Scanner) harvestRemoteMACs(ctx context.Context, gen uint64, me *identity, remote []*net.IPNet) {
+	if res := harvestMACs(ctx, me.iface, remote, me.ip, s.subnetIDs, 3*time.Second); res != nil {
 		s.mergeARPResult(gen, res)
 	}
 }
 
 // probeRemoteSubnets discovers hosts in the routed (non-attached) subnets of the
 // given list via L3 probes and merges them.
-func (s *Scanner) probeRemoteSubnets(ctx context.Context, gen uint64, subnets []*net.IPNet) {
-	if s.localIP == nil {
+func (s *Scanner) probeRemoteSubnets(ctx context.Context, gen uint64, me *identity, subnets []*net.IPNet) {
+	if me.ip == nil {
 		return
 	}
 	var remote []*net.IPNet
 	for _, sn := range subnets {
-		if !sn.Contains(s.localIP) {
+		if !sn.Contains(me.ip) {
 			remote = append(remote, sn)
 		}
 	}
@@ -3019,7 +3038,7 @@ func (s *Scanner) probeRemoteSubnets(ctx context.Context, gen uint64, subnets []
 	}
 	s.bgScanBegin()
 	defer s.bgScanEnd()
-	s.discoverRemote(ctx, gen, remote)
+	s.discoverRemote(ctx, gen, me, remote)
 }
 
 // Replaced in tests.
@@ -3041,10 +3060,10 @@ var (
 // has gone through every subnet. New hosts are mailed in one alert at the end.
 // Once ctx is done neither sends anything more; what has answered by then is
 // still listed.
-func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.IPNet) {
+func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, me *identity, remote []*net.IPNet) {
 	begin := time.Now()
-	if harvest := harvestTargets(remote, routedSubnets(s.iface.Name)); len(harvest) > 0 {
-		s.harvestRemoteMACs(ctx, gen, harvest)
+	if harvest := harvestTargets(remote, routedSubnets(me.iface.Name)); len(harvest) > 0 {
+		s.harvestRemoteMACs(ctx, gen, me, harvest)
 	}
 	harvestTook := time.Since(begin)
 	answered := 0
@@ -3080,7 +3099,7 @@ func (s *Scanner) discoverRemote(ctx context.Context, gen uint64, remote []*net.
 			}
 		}
 	}()
-	l3ProbeStream(ctx, remote, s.localIP, 3*time.Second, func(ip string) {
+	l3ProbeStream(ctx, remote, me.ip, 3*time.Second, func(ip string) {
 		mu.Lock()
 		pending = append(pending, ip)
 		answered++
@@ -3261,13 +3280,14 @@ func (s *Scanner) mergeARPResult(gen uint64, result *protocol.ARPResult) {
 // place so subsequent monitor cycles track the newly-learned hosts for spoofing.
 // The sweep of a new prefix ends once bg is closed.
 func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[string]string, baseline map[string][]string) {
+	me := s.me()
 	if len(observed) == 0 {
 		return
 	}
 
 	localMACStr := ""
-	if s.localMAC != nil {
-		localMACStr = s.localMAC.String()
+	if me.mac != nil {
+		localMACStr = me.mac.String()
 	}
 
 	s.state.Mu.RLock()
@@ -3279,7 +3299,7 @@ func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[
 	}
 	s.state.Mu.RUnlock()
 
-	prefixLen := netutil.InterfaceIPv6PrefixLen(s.iface)
+	prefixLen := netutil.InterfaceIPv6PrefixLen(me.iface)
 
 	var newHosts []models.HostEntry
 	var heard []string // listed already
@@ -3369,9 +3389,10 @@ func (s *Scanner) ingestObservedV6(gen uint64, bg <-chan struct{}, observed map[
 // merges newly-discovered IPv6 hosts into the host list. It sends nothing
 // more once bg is closed.
 func (s *Scanner) sweepV6(gen uint64, bg <-chan struct{}) {
-	srcIPv6 := s.localIPv6
+	me := s.me()
+	srcIPv6 := me.ip6
 	if srcIPv6 == nil {
-		srcIPv6 = s.linkLocalIPv6
+		srcIPv6 = me.ll6
 	}
 	if srcIPv6 == nil {
 		return
@@ -3381,7 +3402,12 @@ func (s *Scanner) sweepV6(gen uint64, bg <-chan struct{}) {
 	ctx, cancel := stopContext(bg)
 	defer cancel()
 	subs := s.snapshotSubnetsV6()
-	result, err := ndpScanFn(ctx, s.iface, srcIPv6, s.localMAC, subs, 3*time.Second)
+	result, err := whileLinkHolds(s, me, bg, func() (*protocol.NDPResult, error) {
+		return ndpScanFn(ctx, me.iface, srcIPv6, me.mac, subs, 3*time.Second)
+	})
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	if err != nil {
 		logx.Errorf("new-subnet NDP sweep failed: %v", err)
 		return
@@ -3739,6 +3765,7 @@ func sortHostsByIP(hosts []models.HostEntry) {
 // hears is the scan's own finding and is not mailed; its capture errors are
 // logged as the scan phase's listeners logged them.
 func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
+	me := s.me()
 	var backoff retryBackoff
 	for first := true; ; first = false {
 		select {
@@ -3762,7 +3789,7 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, err := s.listen.hsrp(s.iface.Name, protocolListenWindow, bg, s.mode())
+			entries, err := s.listen.hsrp(me.iface.Name, protocolListenWindow, bg, s.mode())
 			if err != nil && first {
 				logx.Errorf("HSRP listener error: %v", err)
 			}
@@ -3787,7 +3814,7 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, err := s.listen.vrrp(s.iface.Name, protocolListenWindow, bg, s.mode())
+			entries, err := s.listen.vrrp(me.iface.Name, protocolListenWindow, bg, s.mode())
 			if err != nil && first {
 				logx.Errorf("VRRP listener error: %v", err)
 			}
@@ -3812,7 +3839,7 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, err := s.listen.lldp(s.iface.Name, protocolListenWindow, bg)
+			entries, err := s.listen.lldp(me.iface.Name, protocolListenWindow, bg)
 			if err != nil && first {
 				logx.Errorf("LLDP listener error: %v", err)
 			}
@@ -3837,7 +3864,7 @@ func (s *Scanner) backgroundProtocolListeners(gen uint64, bg <-chan struct{}) {
 
 		go func() {
 			defer wg.Done()
-			entries, err := s.listen.cdp(s.iface.Name, protocolListenWindow, bg)
+			entries, err := s.listen.cdp(me.iface.Name, protocolListenWindow, bg)
 			if err != nil && first {
 				logx.Errorf("CDP listener error: %v", err)
 			}
@@ -3921,16 +3948,21 @@ func (s *Scanner) reverifyLoop(gen uint64, bg <-chan struct{}) {
 // said is taken, but the silent ones were not all asked, so their silence is
 // no miss.
 func (s *Scanner) reverifyHostsAndConflicts(ctx context.Context, gen uint64) {
+	me := s.me()
+	// With the link down nobody can answer.
+	if !s.linkHolds(me) {
+		return
+	}
 	s.bgScanBegin()
 	defer s.bgScanEnd()
 	// Each family only in a mode that includes it: the mode can be changed
 	// from the UI while both addresses are known.
 	mode := s.mode()
-	if s.localIP != nil && mode != models.IPModeIPv6 {
-		s.reverifyIPv4(ctx, gen)
+	if me.ip != nil && mode != models.IPModeIPv6 {
+		s.reverifyIPv4(ctx, gen, me)
 	}
-	if s.linkLocalIPv6 != nil && mode != models.IPModeIPv4 {
-		s.reverifyIPv6(ctx, gen)
+	if me.ll6 != nil && mode != models.IPModeIPv4 {
+		s.reverifyIPv6(ctx, gen, me)
 	}
 }
 
@@ -3977,17 +4009,17 @@ func (s *Scanner) countMissesLocked(version int, alive func(ip string) bool, cou
 	return rm
 }
 
-func (s *Scanner) reverifyIPv6(ctx context.Context, gen uint64) {
+func (s *Scanner) reverifyIPv6(ctx context.Context, gen uint64, me *identity) {
 	// Send NDP multicast and collect responses. The echo goes out from both
 	// the link-local and the global address: nodes answer from the address
 	// of the same scope, so from link-local alone the global addresses the
 	// scan found (it sends from the global one) never answered and were aged
 	// out every few minutes.
-	ndpResult, err := ndpScanFromFn(ctx, s.iface, []net.IP{s.linkLocalIPv6, s.localIPv6}, s.localMAC, s.snapshotSubnetsV6(), 2*time.Second)
+	ndpResult, err := ndpScanFromFn(ctx, me.iface, []net.IP{me.ll6, me.ip6}, me.mac, s.snapshotSubnetsV6(), 2*time.Second)
 	if err != nil {
 		return
 	}
-	cut := ctx.Err() != nil
+	cut := ctx.Err() != nil || !s.linkHolds(me)
 
 	ndpResult.Mu.Lock()
 	aliveV6 := make(map[string]bool)
@@ -4100,7 +4132,7 @@ func (s *Scanner) l3OnlyLocked(h models.HostEntry) bool {
 	return h.IPVersion == 4 && h.MAC == "" && len(s.ssh.scanAt[h.IP]) == 0
 }
 
-func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
+func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64, me *identity) {
 
 	s.state.Mu.RLock()
 	var ips []net.IP
@@ -4163,7 +4195,7 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 		return
 	}
 
-	result, err := probeIPsFn(ctx, s.iface, s.localIP, s.localMAC, s.snapshotSubnets(), ips, 2*time.Second)
+	result, err := probeIPsFn(ctx, me.iface, me.ip, me.mac, s.snapshotSubnets(), ips, 2*time.Second)
 	if err != nil {
 		logx.Errorf("reverify error: %v", err)
 		return
@@ -4194,7 +4226,7 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 	subs := s.snapshotSubnets()
 	isAttached := func(ip net.IP) bool {
 		for _, sn := range subs {
-			if sn.Contains(ip) && s.localIP != nil && sn.Contains(s.localIP) {
+			if sn.Contains(ip) && me.ip != nil && sn.Contains(me.ip) {
 				return true
 			}
 		}
@@ -4210,8 +4242,8 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 		}
 	}
 	if len(arpIPs) > 0 && ctx.Err() == nil {
-		_, onLink := splitRemote(subs, s.localIP, routedSubnets(s.iface.Name))
-		if res := reprobeRemoteFn(ctx, s.iface, onLink, arpIPs, remoteIPs, s.subnetIDs, 2*time.Second); res != nil {
+		_, onLink := splitRemote(subs, me.ip, routedSubnets(me.iface.Name))
+		if res := reprobeRemoteFn(ctx, me.iface, onLink, arpIPs, remoteIPs, s.subnetIDs, 2*time.Second); res != nil {
 			addAnswers(res)
 		}
 		remoteIPs = slices.DeleteFunc(remoteIPs, func(ip net.IP) bool { return currentMACs[ip.String()] != nil })
@@ -4220,7 +4252,7 @@ func (s *Scanner) reverifyIPv4(ctx context.Context, gen uint64) {
 	if ctx.Err() == nil {
 		aliveL3 = l3ProbeIPsFn(ctx, remoteIPs, 2*time.Second)
 	}
-	cut := ctx.Err() != nil
+	cut := ctx.Err() != nil || !s.linkHolds(me)
 	isLive := func(ip string) bool {
 		if _, ok := currentMACs[ip]; ok {
 			return true
@@ -4579,6 +4611,7 @@ func (s *Scanner) reclassifyLive(currentMACs map[string]map[string]bool, now tim
 
 // backgroundARPMonitor continuously monitors ARP traffic for spoofing
 func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
+	me := s.me()
 	if s.arpResult == nil {
 		return
 	}
@@ -4606,7 +4639,7 @@ func (s *Scanner) backgroundARPMonitor(gen uint64, bg <-chan struct{}) {
 
 		baseline := s.hostBaseline(4)
 		begin := time.Now()
-		alerts, observed, err := monitorARPFn(s.iface.Name, baseline, gatewayIP, s.subnetOf, 5*time.Second, bg)
+		alerts, observed, err := monitorARPFn(me.iface.Name, baseline, gatewayIP, s.subnetOf, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "ARP monitor", err) {
 				return
@@ -4871,6 +4904,7 @@ func (s *Scanner) processDHCPv6Results(gen uint64, servers []models.DHCPv6Server
 
 // backgroundNDPMonitor continuously monitors NDP traffic for spoofing
 func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
+	me := s.me()
 	if s.ndpResult == nil {
 		return
 	}
@@ -4887,7 +4921,7 @@ func (s *Scanner) backgroundNDPMonitor(gen uint64, bg <-chan struct{}) {
 
 		baseline := s.ndpBaseline()
 		begin := time.Now()
-		alerts, observed, err := monitorNDPFn(s.iface.Name, baseline, gatewayIPv6, 5*time.Second, bg)
+		alerts, observed, err := monitorNDPFn(me.iface.Name, baseline, gatewayIPv6, 5*time.Second, bg)
 		if err != nil {
 			if !backoff.fail(bg, "NDP monitor", err) {
 				return

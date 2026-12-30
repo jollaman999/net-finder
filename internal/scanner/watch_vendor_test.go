@@ -33,7 +33,7 @@ func watchVendorScanner(t *testing.T) (*Scanner, *gatedTransport, func()) {
 	s, _ := sshScanner(t, nil, nil)
 	t.Cleanup(s.nameJobs.Wait)
 	t.Cleanup(open)
-	s.iface = lo
+	setSelf(s, func(me *identity) { me.iface = lo })
 	return s, g, open
 }
 
@@ -117,7 +117,7 @@ func TestWatchHostMailsNameOnlineVendor(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	s.iface = lo
+	setSelf(s, func(me *identity) { me.iface = lo })
 	_, v6, _ := net.ParseCIDR("2001:db8::/64")
 	s.subnetsV6 = []*net.IPNet{v6}
 

@@ -25,7 +25,7 @@ func TestSYNScanFailureLeavesHostsForNextPass(t *testing.T) {
 	}
 	const first, second = "192.0.2.60", "192.0.2.61"
 	s := loopbackScanner(t)
-	s.localIP = net.ParseIP("127.0.0.1")
+	setSelf(s, func(me *identity) { me.ip = net.ParseIP("127.0.0.1") })
 	var buf lockedBuf
 	logx.SetOutput(&buf)
 	old := noteQueueDelay
@@ -160,7 +160,7 @@ func TestSYNScanPartialFailureProbesTheRest(t *testing.T) {
 func TestSYNScanRetryKeepsProgressWithinHosts(t *testing.T) {
 	const failing = "192.0.2.70"
 	s := loopbackScanner(t)
-	s.localIP = net.ParseIP("127.0.0.1")
+	setSelf(s, func(me *identity) { me.ip = net.ParseIP("127.0.0.1") })
 	old := noteQueueDelay
 	noteQueueDelay = 10 * time.Millisecond
 	t.Cleanup(func() { noteQueueDelay = old })

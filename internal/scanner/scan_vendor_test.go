@@ -93,7 +93,7 @@ func TestScanStepsDoNotWaitForOnlineVendor(t *testing.T) {
 	useDelayedVendors(t, vt)
 	s, _ := sshScanner(t, nil, nil)
 	t.Cleanup(s.nameJobs.Wait)
-	s.localMAC = mustMAC(t, "00:1e:67:00:00:05")
+	setSelf(s, func(me *identity) { me.mac = mustMAC(t, "00:1e:67:00:00:05") })
 
 	steps := []struct {
 		name string

@@ -211,7 +211,7 @@ func TestL3ProbeLogsItsEnd(t *testing.T) {
 	s.state.Hosts = append(s.state.Hosts, models.HostEntry{IP: "198.51.100.10", IPVersion: 4})
 	buf := captureLog(t, logx.LevelInfo)
 
-	s.discoverRemote(context.Background(), 0, remote)
+	s.discoverRemote(context.Background(), 0, s.me(), remote)
 
 	re := regexp.MustCompile(`\[INFO\] L3 probe of (\d+) routed subnets complete in (\S+) \(MAC harvest (\S+)\): (\d+) hosts answered, (\d+) new$`)
 	m := logMatches(buf, re)

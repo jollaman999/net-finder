@@ -61,8 +61,8 @@ func phaseScanner(t *testing.T) (*Scanner, *phases, *synLog) {
 	l := recordSYN(t)
 	recordNames(t, s)
 	own, onLink, routed := parseNet(t, "192.0.2.0/24"), parseNet(t, "198.51.100.0/24"), parseNet(t, "203.0.113.0/24")
-	s.localIP = net.IPv4(192, 0, 2, 5).To4()
-	s.linkLocalIPv6 = net.ParseIP("fe80::ff")
+	setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 5).To4() })
+	setSelf(s, func(me *identity) { me.ll6 = net.ParseIP("fe80::ff") })
 	s.subnets = []*net.IPNet{own, onLink, routed}
 	s.subnetsV6 = []*net.IPNet{parseNet(t, "2001:db8::/64")}
 	s.ipMode = models.IPModeBoth
@@ -227,7 +227,7 @@ func TestServiceScanStartsWithoutARPOrNDP(t *testing.T) {
 		{"ARP scan failed", func(_ *Scanner, p *phases) { p.arpErr = errors.New("no socket") },
 			[]string{"2001:db8::20", "203.0.113.20"}},
 		{"IPv6 only", func(s *Scanner, _ *phases) { s.ipMode = models.IPModeIPv6 }, []string{"2001:db8::20"}},
-		{"no IPv4 address", func(s *Scanner, _ *phases) { s.localIP = nil }, []string{"2001:db8::20"}},
+		{"no IPv4 address", func(s *Scanner, _ *phases) { setSelf(s, func(me *identity) { me.ip = nil }) }, []string{"2001:db8::20"}},
 		{"IPv4 only", func(s *Scanner, _ *phases) { s.ipMode = models.IPModeIPv4 },
 			[]string{"192.0.2.20", "192.0.2.21", "203.0.113.20"}},
 	} {

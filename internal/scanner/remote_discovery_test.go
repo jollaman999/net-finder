@@ -64,7 +64,7 @@ func TestRemoteHostsListedWhileTheProbeRuns(t *testing.T) {
 		return map[string]bool{first: true, second: true}
 	}
 
-	s.discoverRemote(context.Background(), 0, remote)
+	s.discoverRemote(context.Background(), 0, s.me(), remote)
 	if !<-listedEarly {
 		t.Fatal("the first host was not listed while the probe went on")
 	}
@@ -83,7 +83,7 @@ func TestRemoteHostsListedWhileTheProbeRuns(t *testing.T) {
 // sent after Stop, and the sweep ends with it.
 func TestStopEndsTheSweepOfALearnedSubnet(t *testing.T) {
 	s := loopbackScanner(t)
-	s.localIP = net.IPv4(192, 0, 2, 5).To4()
+	setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 5).To4() })
 	routed := cidr(t, net.IPv4(198, 51, 100, 0), 24)
 	oldFlush, oldRouted, oldProbe := l3FlushEvery, routedSubnets, l3ProbeStream
 	t.Cleanup(func() { l3FlushEvery, routedSubnets, l3ProbeStream = oldFlush, oldRouted, oldProbe })

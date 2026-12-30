@@ -134,6 +134,9 @@ func NDPScanFrom(ctx context.Context, iface *net.Interface, sources []net.IP, lo
 }
 
 func sendICMPv6Echo(sock *netutil.RawSocket, srcIP net.IP, srcMAC, dstMAC net.HardwareAddr, dstIP net.IP) error {
+	if netutil.SourceGone(srcIP) {
+		return nil
+	}
 	eth := layers.Ethernet{
 		SrcMAC:       srcMAC,
 		DstMAC:       dstMAC,

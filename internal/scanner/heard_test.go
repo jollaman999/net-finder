@@ -15,11 +15,11 @@ import (
 func TestHeardHostStaysListed(t *testing.T) {
 	s, _ := sshScanner(t, nil, nil)
 	t.Cleanup(s.nameJobs.Wait)
-	s.localIP = net.IPv4(192, 0, 2, 1)
+	setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 1) })
 	_, attached, _ := net.ParseCIDR("192.0.2.0/24")
 	_, remote, _ := net.ParseCIDR("198.51.100.0/24")
 	s.subnets = []*net.IPNet{attached, remote}
-	s.iface = &net.Interface{Name: "lo"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "lo"} })
 	oldProbe, oldL3, oldRemote := probeIPsFn, l3ProbeIPsFn, reprobeRemoteFn
 	t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn, reprobeRemoteFn = oldProbe, oldL3, oldRemote })
 	reprobeRemoteFn = func(context.Context, *net.Interface, []*net.IPNet, []net.IP, []net.IP, *protocol.SubnetIdentityStore, time.Duration) *protocol.ARPResult {
@@ -37,13 +37,13 @@ func TestHeardHostStaysListed(t *testing.T) {
 	hear()
 	for pass := range 3 * maxHostMisses {
 		hear()
-		s.reverifyIPv4(context.Background(), s.dataGen)
+		s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 		if len(s.GetHosts()) != 1 {
 			t.Fatalf("re-check %d took the host off the list though it was just heard", pass+1)
 		}
 	}
 	for range maxHostMisses {
-		s.reverifyIPv4(context.Background(), s.dataGen)
+		s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	}
 	if n := len(s.GetHosts()); n != 0 {
 		t.Errorf("%d hosts listed after the host went quiet, want none", n)

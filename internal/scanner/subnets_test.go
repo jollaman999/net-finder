@@ -37,11 +37,16 @@ func markSubnets(s *Scanner, version int, from origin, nets ...*net.IPNet) {
 
 func resetLeftScan(t *testing.T) {
 	t.Helper()
-	t.Cleanup(func() { netutil.SetLeftScan(nil) })
+	t.Cleanup(func() {
+		netutil.SetLeftScan(nil)
+		netutil.HoldSends(false)
+		netutil.SetGoneSources(nil, nil)
+	})
 }
 
 // fakeLink stands in for the host's configuration.
 type fakeLink struct {
+	mac  net.HardwareAddr // none, so the scanner lists no host for itself
 	mu   sync.Mutex
 	link netutil.LinkState
 	err  error
@@ -58,7 +63,7 @@ func (l *fakeLink) set(t *testing.T, addrs, routes []string) {
 	t.Helper()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.link = netutil.LinkState{Up: true, Index: 2}
+	l.link = netutil.LinkState{Up: true, Index: 2, MAC: l.mac}
 	for _, a := range addrs {
 		ip, n, err := net.ParseCIDR(a)
 		if err != nil {
@@ -96,8 +101,7 @@ func linkScanner(t *testing.T, addrs, routes []string, heard ...*net.IPNet) (s *
 	l = &fakeLink{}
 	l.set(t, addrs, routes)
 	s.readLink = l.read
-	s.localIP = net.IPv4(192, 0, 2, 5).To4()
-	s.localIPv6 = net.ParseIP("2001:db8:1::5")
+	s.self.Store(pickIdentity(s.me(), l.link))
 	s.ipMode = models.IPModeBoth
 	found := Subnets{own: ownIPs(l.link)}
 	found.V4, found.info4 = startSubnets(l.link.SubnetsV4(), heard, l.link.Routed, time.Now())
@@ -299,7 +303,7 @@ func TestStartMatchesSubnets(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, l, _ := linkScanner(t, []string{addrA, addrB}, nil, quietNet, learnedNet(2), learnedNet(3))
-			s.localIP, s.localIPv6 = nil, nil // the scan itself sends nothing
+			quietScan(t, s)
 			s.ipMode = models.IPModeIPv4
 			for i, d := range []time.Duration{s.times.quiet + time.Second, time.Second, time.Hour} {
 				in := s.family4.info[learnedNet(1+i).String()]
@@ -477,7 +481,7 @@ func TestQuietLearnedSubnetGoes(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _, swept := linkScanner(t, []string{addrA}, nil)
-			s.ownAddrs.Store(&[]net.IP{s.localIP})
+			s.ownAddrs.Store(&[]net.IP{s.me().ip})
 			s.SetMaxLearnedSubnets(1)
 			long := time.Now().Add(-s.times.quiet - time.Second)
 			ingest(s, hostIn(sn, 9))
@@ -563,7 +567,6 @@ func TestGivenSubnetsStay(t *testing.T) {
 	s, l, _ := linkScanner(t, []string{addrA}, nil)
 	s.follow4, s.follow6 = false, false
 	s.SetSubnets(Subnets{given: true})
-	s.WatchInterface(t.Context()) // nothing to follow, so it returns
 	l.set(t, []string{addrB}, nil)
 	s.matchForScan()
 	for i := range 3 {
@@ -643,7 +646,8 @@ func TestWatchInterfaceSettles(t *testing.T) {
 		t.Fatal("the new subnet was not added")
 	}
 	time.Sleep(400 * time.Millisecond)
-	if n := reads.Load(); n > 2 {
+	// A look at the first and at those after it, and the reading once settled.
+	if n := reads.Load(); n > 4 {
 		t.Errorf("a burst of notices had the configuration read %d times", n)
 	}
 	// Notices that never pause do not put it off for good.

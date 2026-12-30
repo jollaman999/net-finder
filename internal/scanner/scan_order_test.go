@@ -666,7 +666,7 @@ func TestHostsWithOpenPortsSweptFirst(t *testing.T) {
 // start or learned later, does not put the hosts there behind.
 func TestRoutedSubnetHeardInARPStaysFirst(t *testing.T) {
 	s, _ := orderScanner(t, 2)
-	s.iface = &net.Interface{Name: "test0"}
+	setSelf(s, func(me *identity) { me.iface = &net.Interface{Name: "test0"} })
 	heard, plain := forgedNet(200), forgedNet(201)
 	half := &net.IPNet{IP: net.ParseIP(hostIn(forgedNet(1), 128)).To4(), Mask: net.CIDRMask(25, 32)}
 	s.subnets = slices.Insert(s.subnets, 3, heard, plain)

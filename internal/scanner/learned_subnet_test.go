@@ -38,8 +38,8 @@ func learnCases() []learnCase {
 func learnScanner(t *testing.T) (s *Scanner, sweeps chan bool) {
 	t.Helper()
 	s = loopbackScanner(t)
-	s.localIP = net.IPv4(192, 0, 2, 5).To4()
-	s.localIPv6 = net.ParseIP("2001:db8::5")
+	setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 5).To4() })
+	setSelf(s, func(me *identity) { me.ip6 = net.ParseIP("2001:db8::5") })
 	fakeLookups(t)
 	t.Cleanup(s.nameJobs.Wait)
 	sweeps = make(chan bool, 8)

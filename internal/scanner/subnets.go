@@ -236,6 +236,8 @@ func (s *Scanner) SetSubnets(found Subnets) {
 	s.subnetsV6Mu.Unlock()
 	s.ownAddrs.Store(&found.own)
 	s.readMachineMACs()
+	s.follow = true
+	s.use4, s.use6 = s.mode() != models.IPModeIPv6, s.mode() != models.IPModeIPv4
 	if found.given {
 		s.onlyGiven = true
 		return
@@ -298,10 +300,11 @@ func (s *Scanner) learnedOnly(version int) []*net.IPNet {
 // senderAddrs are the interface's addresses, by which a sender in no known
 // subnet is judged (protocol.TakesSender).
 func (s *Scanner) senderAddrs() []net.IP {
+	me := s.me()
 	if p := s.ownAddrs.Load(); p != nil {
 		return *p
 	}
-	return []net.IP{s.localIP}
+	return []net.IP{me.ip}
 }
 
 // newSubnet returns the subnet to learn for a sender at ip in no known one,
@@ -527,8 +530,11 @@ func (c subnetChange) gone() []*net.IPNet { return slices.Concat(c.lost, c.quiet
 // quiet. A subnet the configuration lost is kept for times.grace, or not at
 // all when atOnce is set, as when the user starts a scan. The hosts,
 // conflicts and alerts in the subnets taken out go with them, without a mail.
-// It returns when it is to be called again at the latest.
-func (s *Scanner) matchSubnets(link netutil.LinkState, atOnce bool) (again time.Duration) {
+// It returns when it is to be called again at the latest. unsettled says the
+// scan has no address to send from for now: then none is added yet, as it
+// could not be swept.
+func (s *Scanner) matchSubnets(link netutil.LinkState, atOnce, unsettled bool) (again time.Duration) {
+	me := s.me()
 	gen, bg := s.liveScan()
 	now := time.Now()
 	again = s.times.poll
@@ -542,7 +548,7 @@ func (s *Scanner) matchSubnets(link netutil.LinkState, atOnce bool) (again time.
 			continue
 		}
 		var left time.Duration
-		changes[i], left = s.matchFamilyLocked(version, link, now, atOnce, gen)
+		changes[i], left = s.matchFamilyLocked(version, link, now, atOnce, unsettled, gen)
 		if left > 0 {
 			again = min(again, left)
 		}
@@ -560,16 +566,16 @@ func (s *Scanner) matchSubnets(link netutil.LinkState, atOnce bool) (again time.
 	for i, c := range changes {
 		if len(c.added) > 0 {
 			netutil.WarnTooWide(c.added)
-			logx.Infof("Subnets added to the scan, now on %s or in the routing table: %s", s.iface.Name, netNames(c.added))
+			logx.Infof("Subnets added to the scan, now on %s or in the routing table: %s", me.iface.Name, netNames(c.added))
 		}
 		if len(c.lost) > 0 {
-			logx.Infof("Subnets taken out of the scan, no longer on %s or in the routing table: %s", s.iface.Name, netNames(c.lost))
+			logx.Infof("Subnets taken out of the scan, no longer on %s or in the routing table: %s", me.iface.Name, netNames(c.lost))
 		}
 		if len(c.quiet) > 0 {
 			logx.Infof("Subnets taken out of the scan, no host and no sender heard: %s", netNames(c.quiet))
 		}
 		if len(c.merged) > 0 {
-			logx.Infof("Subnets scanned from now on as part of a wider one of %s: %s", s.iface.Name, netNames(c.merged))
+			logx.Infof("Subnets scanned from now on as part of a wider one of %s: %s", me.iface.Name, netNames(c.merged))
 		}
 		if !c.sweep || len(c.added) == 0 || atOnce || bg == nil {
 			continue
@@ -627,7 +633,7 @@ func (s *Scanner) liveScan() (uint64, <-chan struct{}) {
 // matchFamilyLocked is matchSubnets for the list of one IP version. wait is
 // how long until a subnet kept for now is to go, or 0. The caller holds
 // state.Mu.
-func (s *Scanner) matchFamilyLocked(version int, link netutil.LinkState, now time.Time, atOnce bool, gen uint64) (c subnetChange, wait time.Duration) {
+func (s *Scanner) matchFamilyLocked(version int, link netutil.LinkState, now time.Time, atOnce, unsettled bool, gen uint64) (c subnetChange, wait time.Duration) {
 	mu, list, f := s.family(version)
 	mu.Lock()
 	defer mu.Unlock()
@@ -712,6 +718,9 @@ func (s *Scanner) matchFamilyLocked(version int, link netutil.LinkState, now tim
 		}
 	}
 	for _, sn := range named {
+		if unsettled {
+			break
+		}
 		if slices.ContainsFunc(kept, func(o *net.IPNet) bool { return sameNet(o, sn) }) {
 			continue
 		}
@@ -865,23 +874,36 @@ func (s *Scanner) leftScan(ip string) bool {
 	return !held
 }
 
-// followed reports whether the subnets follow the host's configuration.
-func (s *Scanner) followed() bool { return s.follow4 || s.follow6 }
-
-// matchLink reads the host's configuration and matches the subnets with it.
-func (s *Scanner) matchLink(atOnce bool) (again time.Duration) {
+// matchLink reads the host's configuration and matches what the scan sends
+// from, and the subnets, with it. When the former changed, a scan that is on
+// begins anew. forScan says the user is starting one: then nothing is waited
+// for, and the caller starts it.
+func (s *Scanner) matchLink(forScan bool) (again time.Duration) {
 	// One at a time, so that an older reading is not applied after a newer
 	// one. Nothing else is locked while the kernel is asked.
 	s.linkMu.Lock()
 	defer s.linkMu.Unlock()
-	link, err := s.readLink(s.iface.Name)
+	link, err := s.readLink(s.me().iface.Name)
 	if err != nil || !link.Up {
-		// Its routes, and its IPv6 addresses, go with the link and come back
-		// with it.
-		s.keepSubnets()
+		netutil.HoldSends(true)
+		s.linkDown(err)
 		return s.times.poll
 	}
-	return s.matchSubnets(link, atOnce)
+	s.linkUp()
+	anew, wait := s.matchIdentity(link, forScan)
+	again = s.matchSubnets(link, forScan || anew, wait > 0)
+	if wait > 0 {
+		netutil.HoldSends(true)
+		return min(again, wait)
+	}
+	if !forScan {
+		if anew {
+			s.scanAnew()
+		}
+		// Only now, with the jobs of the scan before told to stop.
+		netutil.HoldSends(false)
+	}
+	return again
 }
 
 // keepSubnets has the subnets that are to go wait their full time again.
@@ -897,11 +919,14 @@ func (s *Scanner) keepSubnets() {
 }
 
 // matchForScan matches the subnets for a scan the user starts: what is there
-// no more goes at once. The scan sweeps what is new.
-func (s *Scanner) matchForScan() {
-	if s.followed() {
-		s.matchLink(true)
+// no more goes at once. The scan sweeps what is new. done is to be called once
+// the scan has begun.
+func (s *Scanner) matchForScan() (done func()) {
+	if !s.follow {
+		return func() {}
 	}
+	s.matchLink(true)
+	return s.peekLink
 }
 
 // ipsOf lists the addresses of hosts.
@@ -913,12 +938,13 @@ func ipsOf(hosts []models.HostEntry) []string {
 	return out
 }
 
-// WatchInterface keeps the subnets to scan in line with the interface's
-// addresses and the routing table until ctx is done: soon after the kernel
+// WatchInterface keeps what the scan sends from and the subnets to scan in
+// line with the interface, its addresses and the routing table until ctx is
+// done: soon after the kernel
 // tells of a change, and every minute in case it was not heard. It goes on
 // whether a scan runs or not; with none running it sends nothing.
 func (s *Scanner) WatchInterface(ctx context.Context) {
-	if !s.followed() {
+	if !s.follow {
 		return
 	}
 	changed := make(chan struct{}, 1)
@@ -936,7 +962,7 @@ func (s *Scanner) WatchInterface(ctx context.Context) {
 			return
 		case <-timer.C:
 		case <-changed:
-			if !settled(ctx, changed, s.times.settle, s.times.settleMax) {
+			if !settled(ctx, changed, s.times.settle, s.times.settleMax, s.peekLink) {
 				return
 			}
 		}
@@ -944,12 +970,22 @@ func (s *Scanner) WatchInterface(ctx context.Context) {
 	}
 }
 
-// settled waits until nothing has changed for quiet, but no longer than most.
-// It reports false when ctx was done first.
-func settled(ctx context.Context, changed <-chan struct{}, quiet, most time.Duration) bool {
+// peekEvery bounds how often a burst of changes is looked at.
+const peekEvery = 100 * time.Millisecond
+
+// settled waits until nothing has changed for quiet, but no longer than most,
+// and calls peek at once and as changes come in. It reports false when ctx was
+// done first.
+func settled(ctx context.Context, changed <-chan struct{}, quiet, most time.Duration, peek func()) bool {
 	end := time.NewTimer(most)
 	defer end.Stop()
 	for {
+		peek()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(peekEvery, quiet/2)):
+		}
 		t := time.NewTimer(quiet)
 		select {
 		case <-ctx.Done():
@@ -969,9 +1005,10 @@ func settled(ctx context.Context, changed <-chan struct{}, quiet, most time.Dura
 // watchLinkLoop listens to the kernel's notices until ctx is done. Without
 // them the reading every minute goes on alone.
 func (s *Scanner) watchLinkLoop(ctx context.Context, changed func()) {
+	me := s.me()
 	var backoff retryBackoff
 	for ctx.Err() == nil {
-		err := s.watchLink(ctx, s.iface.Name, changed)
+		err := s.watchLink(ctx, me.iface.Name, changed)
 		if err == nil {
 			return
 		}

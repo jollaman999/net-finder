@@ -152,3 +152,10 @@ func TestStartResetsNoteScanCounts(t *testing.T) {
 		t.Fatalf("noteScan after Start = %v, want total 0 done 0 commonDone 0", ns)
 	}
 }
+
+// setSelf changes what s sends from.
+func setSelf(s *Scanner, set func(me *identity)) {
+	me := *s.me()
+	set(&me)
+	s.self.Store(&me)
+}

@@ -262,13 +262,24 @@ func ARPAcquire() {
 	l.Acquire()
 }
 
+// acquireUnheld takes a token of l, and waits while sends are held.
+func acquireUnheld(ctx context.Context, l *Limiter) error {
+	if err := l.AcquireContext(ctx); err != nil {
+		return err
+	}
+	if !WaitSends(ctx.Done()) {
+		return ctx.Err()
+	}
+	return nil
+}
+
 // ARPAcquireContext blocks until the global ARP limiter permits one send or
 // ctx is done. A done ctx returns its error without taking a token.
 func ARPAcquireContext(ctx context.Context) error {
 	limiterMu.RLock()
 	l := arpLimiter
 	limiterMu.RUnlock()
-	return l.AcquireContext(ctx)
+	return acquireUnheld(ctx, l)
 }
 
 // PortScanAcquire blocks until the global port-scan limiter permits one send.
@@ -293,5 +304,5 @@ func ProbeAcquireContext(ctx context.Context) error {
 	limiterMu.RLock()
 	l := probeLimiter
 	limiterMu.RUnlock()
-	return l.AcquireContext(ctx)
+	return acquireUnheld(ctx, l)
 }

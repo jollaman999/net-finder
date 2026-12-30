@@ -101,13 +101,14 @@ func macSetKey(macs []string) string {
 // onLinkV4 reports whether ip is in one of our subnets that holds our own
 // address, so that a frame sent on the interface reaches it directly.
 func (s *Scanner) onLinkV4(ip net.IP) bool {
-	if s.localIP == nil || ip.To4() == nil {
+	me := s.me()
+	if me.ip == nil || ip.To4() == nil {
 		return false
 	}
 	s.subnetsMu.RLock()
 	defer s.subnetsMu.RUnlock()
 	for _, sn := range s.subnets {
-		if sn.Contains(ip) && sn.Contains(s.localIP) {
+		if sn.Contains(ip) && sn.Contains(me.ip) {
 			return true
 		}
 	}
@@ -376,13 +377,14 @@ func (s *Scanner) sameHostRun(gen uint64, ip string, bg <-chan struct{}) {
 // probeSameHost is the check sameHostLoop runs: it asks each MAC over the
 // scan interface.
 func (s *Scanner) probeSameHost(ip string, macs []string, ports []int, stop <-chan struct{}) (string, string) {
+	me := s.me()
 	var hw []net.HardwareAddr
 	for _, m := range macs {
 		if h, err := net.ParseMAC(m); err == nil {
 			hw = append(hw, h)
 		}
 	}
-	r := protocol.CheckSameHost(s.iface, s.localIP, s.localMAC, net.ParseIP(ip), hw, ports, stop)
+	r := protocol.CheckSameHost(me.iface, me.ip, me.mac, net.ParseIP(ip), hw, ports, stop)
 	return r.Verdict, r.Note
 }
 

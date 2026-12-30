@@ -16,7 +16,8 @@ func (s *Scanner) isSelf(ip string) bool {
 }
 
 func (s *Scanner) isSelfIP(ip net.IP) bool {
-	for _, own := range []net.IP{s.localIP, s.localIPv6, s.linkLocalIPv6} {
+	me := s.me()
+	for _, own := range []net.IP{me.ip, me.ip6, me.ll6} {
 		if own != nil && own.Equal(ip) {
 			return true
 		}
@@ -32,7 +33,8 @@ func (s *Scanner) isSelfIP(ip net.IP) bool {
 // global one, as the NDP results drop a host's link-local address when it
 // has a global one.
 func (s *Scanner) selfAddrs(v int) []net.IP {
-	all := []net.IP{s.localIP, s.localIPv6, s.linkLocalIPv6}
+	me := s.me()
+	all := []net.IP{me.ip, me.ip6, me.ll6}
 	if p := s.ownAddrs.Load(); p != nil {
 		all = append(all, *p...)
 	}
@@ -61,12 +63,13 @@ func (s *Scanner) selfAddrs(v int) []net.IP {
 // listed without a MAC by the L3 probe. The vendor is what is known without
 // asking online; the caller looks the rest up as for the hosts it lists.
 func (s *Scanner) selfHosts(v int) []models.HostEntry {
-	if s.localMAC == nil {
+	me := s.me()
+	if me.mac == nil {
 		return nil
 	}
 	vendor := "Unknown"
 	if db := s.ouiDB(); db != nil {
-		vendor, _ = db.LookupCached(s.localMAC)
+		vendor, _ = db.LookupCached(me.mac)
 	}
 	var hosts []models.HostEntry
 	for _, ip := range s.selfAddrs(v) {
@@ -76,7 +79,7 @@ func (s *Scanner) selfHosts(v int) []models.HostEntry {
 		}
 		hosts = append(hosts, models.HostEntry{
 			IP:        ip.String(),
-			MAC:       s.localMAC.String(),
+			MAC:       me.mac.String(),
 			Vendor:    vendor,
 			Subnet:    subnet,
 			IPVersion: v,
@@ -95,7 +98,8 @@ func (s *Scanner) readMachineMACs() {
 
 // isSelfMAC reports whether mac is this machine's.
 func (s *Scanner) isSelfMAC(mac string) bool {
-	if s.localMAC != nil && strings.EqualFold(mac, s.localMAC.String()) {
+	me := s.me()
+	if me.mac != nil && strings.EqualFold(mac, me.mac.String()) {
 		return true
 	}
 	p := s.machineMACs.Load()
@@ -109,14 +113,15 @@ func (s *Scanner) isSelfAt(ip, mac string) bool { return s.isSelfMAC(mac) && s.i
 // addresses, which come from others only: a device that uses one of them is
 // a conflict, not the host there.
 func (s *Scanner) claimSelf(entries map[string][]net.HardwareAddr) {
-	if s.localMAC == nil {
+	me := s.me()
+	if me.mac == nil {
 		return
 	}
 	for ip, macs := range entries {
 		if !s.isSelf(ip) {
 			continue
 		}
-		claimed := []net.HardwareAddr{s.localMAC}
+		claimed := []net.HardwareAddr{me.mac}
 		for _, m := range macs {
 			if !s.isSelfMAC(m.String()) {
 				claimed = append(claimed, m)
@@ -132,7 +137,8 @@ func (s *Scanner) claimSelf(entries map[string][]net.HardwareAddr) {
 // at all like nobody asked. asked are the addresses it did ask: a conflict
 // may have been opened since. The caller holds state.Mu.
 func (s *Scanner) claimSelfConflictsLocked(currentMACs map[string]map[string]bool, asked []net.IP) {
-	if s.localMAC == nil {
+	me := s.me()
+	if me.mac == nil {
 		return
 	}
 	for _, c := range s.state.Conflicts {
@@ -143,7 +149,7 @@ func (s *Scanner) claimSelfConflictsLocked(currentMACs map[string]map[string]boo
 		if len(currentMACs[c.IP]) == 0 && (netutil.Excluded(ip) || !slices.ContainsFunc(asked, ip.Equal)) {
 			continue
 		}
-		set := map[string]bool{strings.ToLower(s.localMAC.String()): true}
+		set := map[string]bool{strings.ToLower(me.mac.String()): true}
 		for m := range currentMACs[c.IP] {
 			if !s.isSelfMAC(m) {
 				set[m] = true

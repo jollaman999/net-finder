@@ -260,7 +260,7 @@ func TestNoARPScanForHostnamesOfAnEndedGeneration(t *testing.T) {
 // after Stop. It ends with the generation now.
 func TestStopEndsTheNDPSweepOfALearnedPrefix(t *testing.T) {
 	s := loopbackScanner(t)
-	s.localIPv6 = net.ParseIP("2001:db8::1")
+	setSelf(s, func(me *identity) { me.ip6 = net.ParseIP("2001:db8::1") })
 	_, v6, _ := net.ParseCIDR("2001:db8::/64")
 	s.subnetsV6 = []*net.IPNet{v6}
 	f := newFakeSender()
@@ -282,7 +282,7 @@ func TestStopEndsTheNDPSweepOfALearnedPrefix(t *testing.T) {
 // The scan phase's NDP scan went on to its retry after Stop.
 func TestStopEndsTheNDPScanOfTheScanPhase(t *testing.T) {
 	s := loopbackScanner(t)
-	s.localIPv6 = net.ParseIP("2001:db8::1")
+	setSelf(s, func(me *identity) { me.ip6 = net.ParseIP("2001:db8::1") })
 	s.SetIPMode(models.IPModeIPv6)
 	f := newFakeSender()
 	old := ndpScanFn
@@ -331,7 +331,7 @@ func TestStoppedReverifyCountsNoMisses(t *testing.T) {
 					add(net.ParseIP(answered), mustMAC(t, movedMAC))
 				}
 				if version == 4 {
-					s.localIP = net.IPv4(192, 0, 2, 5).To4()
+					setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 5).To4() })
 					s.subnets = []*net.IPNet{cidr(t, net.IPv4(192, 0, 2, 0), 24)}
 					oldProbe, oldL3 := probeIPsFn, l3ProbeIPsFn
 					t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })
@@ -343,7 +343,7 @@ func TestStoppedReverifyCountsNoMisses(t *testing.T) {
 					l3ProbeIPsFn = func(context.Context, []net.IP, time.Duration) map[string]bool { return nil }
 				} else {
 					s.SetIPMode(models.IPModeIPv6)
-					s.linkLocalIPv6 = net.ParseIP("fe80::1")
+					setSelf(s, func(me *identity) { me.ll6 = net.ParseIP("fe80::1") })
 					old := ndpScanFromFn
 					t.Cleanup(func() { ndpScanFromFn = old })
 					ndpScanFromFn = func(ctx context.Context, _ *net.Interface, _ []net.IP, _ net.HardwareAddr, _ []*net.IPNet, _ time.Duration) (*protocol.NDPResult, error) {
@@ -410,7 +410,7 @@ func TestStoppedReverifyKeepsTheConflictKind(t *testing.T) {
 		t.Run(map[bool]string{true: "stopped", false: "finished"}[stop], func(t *testing.T) {
 			s := loopbackScanner(t)
 			f := newFakeSender()
-			s.localIP = net.IPv4(192, 0, 2, 5).To4()
+			setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 5).To4() })
 			s.subnets = []*net.IPNet{cidr(t, net.IPv4(192, 0, 2, 0), 24)}
 			oldProbe, oldL3 := probeIPsFn, l3ProbeIPsFn
 			t.Cleanup(func() { probeIPsFn, l3ProbeIPsFn = oldProbe, oldL3 })

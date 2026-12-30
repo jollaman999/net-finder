@@ -81,7 +81,7 @@ func TestSilentLearnedHostsDoNotDelayTheScan(t *testing.T) {
 	s := loopbackScanner(t)
 	l := recordSYN(t)
 	names := recordNames(t, s)
-	s.linkLocalIPv6 = net.ParseIP("fe80::ff")
+	setSelf(s, func(me *identity) { me.ll6 = net.ParseIP("fe80::ff") })
 	s.subnetsV6 = []*net.IPNet{parseNet(t, "2001:db8::/64"), parseNet(t, "2001:db8:0:1::/64")}
 	markSubnets(s, 6, fromWatch, parseNet(t, "2001:db8:0:1::/64"))
 	s.SetIPMode(models.IPModeIPv6)

@@ -153,6 +153,9 @@ func (r *RawSocket) ReadPacket() ([]byte, error) {
 
 // WritePacket sends a raw Ethernet frame on the bound interface.
 func (r *RawSocket) WritePacket(data []byte) error {
+	if err := maySend(data); err != nil {
+		return err
+	}
 	addr := syscall.SockaddrLinklayer{
 		Ifindex: r.ifIndex,
 	}

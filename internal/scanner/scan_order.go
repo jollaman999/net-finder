@@ -26,6 +26,7 @@ type noteOrder struct {
 
 // noteOrder returns the order for the subnets known now.
 func (s *Scanner) noteOrder() noteOrder {
+	me := s.me()
 	v4, v6 := s.snapshotSubnets(), s.snapshotSubnetsV6()
 	learned := append(s.learnedOnly(4), s.learnedOnly(6)...)
 
@@ -45,8 +46,8 @@ func (s *Scanner) noteOrder() noteOrder {
 	}
 	// The first one added counts. A subnet the routing table names is one to
 	// scan whoever sent ARP from it.
-	if s.iface != nil {
-		for _, n := range s.routes(s.iface.Name) {
+	if me.iface != nil {
+		for _, n := range s.routes(me.iface.Name) {
 			add(n, notLearned)
 		}
 	}

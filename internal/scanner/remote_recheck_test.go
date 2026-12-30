@@ -16,7 +16,7 @@ import (
 // in, and the L3 probe leaves out what is routed out of another interface.
 func TestSecondarySubnetHostsAreAskedOverARP(t *testing.T) {
 	s := loopbackScanner(t)
-	s.localIP = net.IPv4(192, 0, 2, 5).To4()
+	setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 5).To4() })
 	own, onLink, routed := cidr(t, net.IPv4(192, 0, 2, 0), 24), cidr(t, net.IPv4(198, 51, 100, 0), 24), cidr(t, net.IPv4(203, 0, 113, 0), 24)
 	s.subnets = []*net.IPNet{own, onLink, routed}
 	const up, down, behind = "198.51.100.30", "198.51.100.31", "203.0.113.9"
@@ -49,7 +49,7 @@ func TestSecondarySubnetHostsAreAskedOverARP(t *testing.T) {
 	}
 
 	for range 2 * maxHostMisses {
-		s.reverifyIPv4(context.Background(), s.dataGen)
+		s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	}
 	var left []string
 	for _, h := range s.GetHosts() {
@@ -68,7 +68,7 @@ func recheckScanner(t *testing.T, hosts []models.HostEntry, asked func(ips []str
 	t.Helper()
 	fakeLookups(t)
 	s := loopbackScanner(t)
-	s.localIP = net.IPv4(192, 0, 2, 5).To4()
+	setSelf(s, func(me *identity) { me.ip = net.IPv4(192, 0, 2, 5).To4() })
 	s.subnets = []*net.IPNet{cidr(t, net.IPv4(192, 0, 2, 0), 24), cidr(t, net.IPv4(198, 51, 100, 0), 24)}
 	for _, h := range hosts {
 		h.IPVersion = 4
@@ -166,7 +166,7 @@ func TestHostsFoundOnlyAtL3AreNotAskedOverARP(t *testing.T) {
 
 	const passes = 2 * maxHostMisses
 	for range passes {
-		s.reverifyIPv4(context.Background(), s.dataGen)
+		s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	}
 	want := []string{withMAC, conflict, alerted, macSeen, sshOnly, sshMAC}
 	if len(asked) != passes {
@@ -200,7 +200,7 @@ func TestSilentL3HostIsAskedOverARPBeforeItLeaves(t *testing.T) {
 	}, func(context.Context, []string) map[string]bool { return nil })
 
 	for range maxHostMisses - 1 {
-		s.reverifyIPv4(context.Background(), s.dataGen)
+		s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	}
 	if got := listedIPs(s); !slices.Equal(got, []string{here, gone}) {
 		t.Fatalf("hosts after %d re-checks = %v, want both", maxHostMisses-1, got)
@@ -208,12 +208,12 @@ func TestSilentL3HostIsAskedOverARPBeforeItLeaves(t *testing.T) {
 	if len(asks) != 0 {
 		t.Errorf("asked over ARP while not about to leave: %v", asks)
 	}
-	s.reverifyIPv4(context.Background(), s.dataGen)
+	s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	if got := listedIPs(s); !slices.Equal(got, []string{here}) {
 		t.Fatalf("hosts after %d re-checks = %v, want only %s", maxHostMisses, got, here)
 	}
 	for range 2 * maxHostMisses {
-		s.reverifyIPv4(context.Background(), s.dataGen)
+		s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	}
 	if got := listedIPs(s); !slices.Equal(got, []string{here}) {
 		t.Errorf("hosts = %v, want %s to stay", got, here)
@@ -239,7 +239,7 @@ func TestStopDuringTheL3RecheckCountsNoMiss(t *testing.T) {
 		return map[string]bool{answered: true}
 	})
 	s.hostMissCount[answered], s.hostMissCount[silent] = 2, maxHostMisses-1
-	s.reverifyIPv4(ctx, s.dataGen)
+	s.reverifyIPv4(ctx, s.dataGen, s.me())
 	if got := listedIPs(s); !slices.Equal(got, []string{answered, silent}) {
 		t.Errorf("hosts = %v, want both to stay", got)
 	}
@@ -266,7 +266,7 @@ func TestConflictWithTheMACAnSSHTargetSees(t *testing.T) {
 	}, func(_ context.Context, ips []string) map[string]bool { return map[string]bool{ip: true} })
 	for range 2 {
 		s.ObserveSSH("t1", []models.SSHObservation{obs(ip, sshSees, "")})
-		s.reverifyIPv4(context.Background(), s.dataGen)
+		s.reverifyIPv4(context.Background(), s.dataGen, s.me())
 	}
 	s.ObserveSSH("t1", []models.SSHObservation{obs(ip, sshSees, "")})
 	s.nameJobs.Wait()
