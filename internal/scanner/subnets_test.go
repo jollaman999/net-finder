@@ -707,3 +707,47 @@ func TestStartSubnets(t *testing.T) {
 		t.Errorf("origin of %s %b", netR, f)
 	}
 }
+
+// A host an SSH target saw is held back like the others of a lost subnet once
+// no target sees it, also when the scan had found it itself.
+func TestLostSubnetForgetsWhatSSHSawBefore(t *testing.T) {
+	const mine, other = "192.0.2.10", "192.0.2.11"
+	sees := []models.SSHObservation{{IP: mine, MAC: senderMAC(1)}, {IP: other, MAC: senderMAC(2)}}
+	for _, c := range []struct {
+		what string
+		drop func(s *Scanner)
+	}{
+		{"forgotten", func(s *Scanner) { s.ForgetSSH("sw1") }},
+		{"aged", func(s *Scanner) {
+			s.state.Mu.Lock()
+			s.sshAgeLocked(time.Now().Add(2 * sshAge))
+			s.state.Mu.Unlock()
+		}},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			s, l, _ := linkScanner(t, []string{addrA, addrB, "203.0.113.5/24"}, nil)
+			put(s, 4, mine, other)
+			// One subnet has left before the target saw the host.
+			l.set(t, []string{addrA, addrB}, nil)
+			s.matchLink(true)
+			s.ObserveSSH("sw1", sees)
+			c.drop(s)
+			s.ObserveSSH("sw2", sees[1:])
+			l.set(t, []string{addrB}, nil)
+			s.matchLink(true)
+			if got := hostMACs(s); len(got) != 1 || got[other] == "" {
+				t.Fatalf("hosts = %v, want only %s, which a target sees", got, other)
+			}
+			s.mergeL3IPs(1, []string{mine})
+			if _, back := hostMACs(s)[mine]; back {
+				t.Error("a late answer put the host back")
+			}
+			if !netutil.Excluded(net.ParseIP(mine)) {
+				t.Error("it is still sent to")
+			}
+			if netutil.Excluded(net.ParseIP(other)) {
+				t.Error("the host a target sees is held back")
+			}
+		})
+	}
+}

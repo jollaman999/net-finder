@@ -695,7 +695,11 @@ func (s *Scanner) ForgetSSH(target string) {
 	s.state.Mu.Lock()
 	st := &s.ssh
 	st.init()
+	saw := st.seen[target]
 	delete(st.seen, target)
+	for ip := range saw {
+		s.sshReleaseLocked(ip)
+	}
 	drops := make(map[string][]string)
 	for _, h := range s.state.Hosts {
 		if slices.Contains(h.Sources, target) {
@@ -741,6 +745,7 @@ func (s *Scanner) sshAgeLocked(now time.Time) map[string]bool {
 			}
 			if now.Sub(sg.at) >= sshAge {
 				delete(m, ip)
+				s.sshReleaseLocked(ip)
 				drops[ip] = append(drops[ip], target)
 			}
 		}
@@ -762,6 +767,17 @@ func (s *Scanner) sshAgeLocked(now time.Time) map[string]bool {
 		touched[ip] = true
 	}
 	return touched
+}
+
+// sshReleaseLocked has ip held back like the others of a subnet that left the
+// scan, unless a target still sees it. The caller holds state.Mu.
+func (s *Scanner) sshReleaseLocked(ip string) {
+	for _, m := range s.ssh.seen {
+		if m[ip] != nil {
+			return
+		}
+	}
+	s.sshHeld.Delete(ip)
 }
 
 // sshDropLocked takes the targets in drops (IP -> targets) out of the hosts'
@@ -791,7 +807,6 @@ func (s *Scanner) sshDropLocked(drops map[string][]string) map[string]bool {
 	}
 	s.state.Hosts = kept
 	for _, ip := range removed {
-		s.sshHeld.Delete(ip)
 		delete(st.only, ip)
 		delete(st.macs, ip)
 	}
