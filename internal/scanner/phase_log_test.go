@@ -67,7 +67,7 @@ func parseDur(t *testing.T, s string) time.Duration {
 var (
 	commonLineRE = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan common ports \(IPv4\) complete: (\d+) hosts, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
 	batchLineRE  = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan batch (\d+)/(\d+) \(IPv4\) complete: (\d+) hosts, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
-	passLineRE   = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan of (\d+) IPv4 and (\d+) IPv6 hosts complete in (\S+): (\d+) batches, (\d+) open ports, SYN scan (\S+), probes (\S+)$`)
+	passLineRE   = regexp.MustCompile(`\[(INFO|DEBUG)\] service scan of (\d+) IPv4 and (\d+) IPv6 hosts complete in (\S+): (\d+) batches, (\d+) open ports, SYN scan (\S+), probes (\S+)(?: \(\S+ of it during SYN scans\))?$`)
 )
 
 // A service scan pass logs how long its SYN scans and its service probes
