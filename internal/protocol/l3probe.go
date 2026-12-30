@@ -69,7 +69,8 @@ type addrProbe struct {
 // using normal L3 traffic from our real source IP - TCP connects plus a
 // best-effort ICMP echo each. It never forges a source address, so it is
 // indistinguishable from ordinary client traffic and does not trip
-// DAI/port-security. All sends are globally rate-limited. Returns the set of
+// DAI/port-security. All sends are globally rate-limited, and so are the ARP
+// requests that subnets on this link take (askOnLink). Returns the set of
 // alive IPs (MAC is unknowable across a router), and calls onAlive (when not
 // nil) with each live IP as soon as it answers, once per IP, so the caller can
 // list hosts while the rest of the subnets are still being probed. onAlive is
@@ -101,12 +102,12 @@ func l3Probe(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 }
 
 // probeL3 probes targets, leaving out the excluded addresses and those routed
-// out of an interface other than the scan's. logSkips logs how many of the
-// latter there were.
-func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAlive func(ip string), logSkips bool) map[string]bool {
+// out of an interface other than the scan's. sweep is set for whole subnets,
+// where most addresses are nobody's; it logs how many of the latter there were.
+func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAlive func(ip string), sweep bool) map[string]bool {
 	targets = netutil.FilterExcluded(targets)
 	targets, off, via := netutil.FilterOffInterface(targets)
-	if logSkips && len(off) > 0 {
+	if sweep && len(off) > 0 {
 		logx.Infof("L3 probe skips %d addresses routed out of %s, not %s", len(off), via, netutil.ScanInterface())
 	}
 	alive := make(map[string]bool)
@@ -233,16 +234,46 @@ func probeL3(ctx context.Context, targets []net.IP, timeout time.Duration, onAli
 		return ips
 	}
 	room := netutil.NeighborWait{What: "L3 probe"}
-feed:
-	for i, ip := range targets {
-		if i%l3Chunk == 0 {
-			l3Wait(&room, ctx, targets[i:min(i+l3Chunk, len(targets))], probed)
+	feed := func(ips []net.IP, before func(net.IP)) bool {
+		for i, ip := range ips {
+			if i%l3Chunk == 0 {
+				l3Wait(&room, ctx, ips[i:min(i+l3Chunk, len(ips))], probed)
+			}
+			before(ip)
+			select {
+			case jobs <- ip:
+			case <-ctx.Done():
+				return false
+			}
 		}
-		select {
-		case jobs <- ip:
-		case <-ctx.Done():
-			break feed
+		return true
+	}
+	// Those on this link are asked for over ARP while the others are probed.
+	dev := netutil.ScanInterface()
+	var onLink, srcs, others []net.IP
+	if dev == "" {
+		others = targets
+	} else {
+		for i, src := range onLinkSources(targets, dev) {
+			if src != nil {
+				onLink, srcs = append(onLink, targets[i]), append(srcs, src)
+			} else {
+				others = append(others, targets[i])
+			}
 		}
+	}
+	found := make(chan net.IP, len(onLink))
+	go func() {
+		defer close(found)
+		askOnLink(ctx, dev, onLink, srcs, sweep, func(ip net.IP) { found <- ip })
+	}()
+	going := feed(others, func(net.IP) {})
+	for ip := range found {
+		next := []net.IP{ip}
+		for len(next) < l3Chunk && len(found) > 0 {
+			next = append(next, <-found)
+		}
+		going = going && feed(next, func(ip net.IP) { paceKernelARP(ip, dev) })
 	}
 	close(jobs)
 	if room.Waited > time.Second {

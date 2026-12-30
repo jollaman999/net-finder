@@ -593,6 +593,8 @@ func readARPResponses(sock *netutil.RawSocket, result *ARPResult, done <-chan st
 			continue
 		}
 
+		netutil.HeardMAC(senderIP, senderMAC)
+
 		switch arp.Operation {
 		case layers.ARPReply:
 			result.Add(senderIP, senderMAC)

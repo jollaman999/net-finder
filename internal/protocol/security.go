@@ -217,6 +217,8 @@ func MonitorARP(ifaceName string, baseline map[string][]string, gatewayIP string
 		now := time.Now()
 		nowStr := now.Format("2006-01-02 15:04:05")
 
+		netutil.HeardMAC(senderIP, senderMAC)
+
 		// Record the sender as an observed host (IP claims to be at this MAC).
 		observe(observed, ipStr, macStr)
 

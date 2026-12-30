@@ -343,9 +343,20 @@ func NextHops(ips []net.IP, src net.IP, ifindex int) []string {
 	for i, ip := range ips {
 		out[i] = ip.String()
 	}
+	eachRoute(ips, src, ifindex, func(i int, m syscall.NetlinkMessage) {
+		if gw := routeGateway(m); gw != "" {
+			out[i] = gw
+		}
+	})
+	return out
+}
+
+// eachRoute asks the kernel for the route to each of ips, from src when it is
+// set, and calls each with the answers. It ends at the first error.
+func eachRoute(ips []net.IP, src net.IP, ifindex int, each func(i int, m syscall.NetlinkMessage)) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
 	if err != nil {
-		return out
+		return
 	}
 	defer unix.Close(fd)
 	tv := unix.Timeval{Sec: 1}
@@ -353,23 +364,22 @@ func NextHops(ips []net.IP, src net.IP, ifindex int) []string {
 	buf := make([]byte, 1<<13)
 	for i, ip := range ips {
 		if err := unix.Sendto(fd, routeRequest(uint32(i+1), ip, src, ifindex), 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-			return out
+			return
 		}
 		n, _, err := unix.Recvfrom(fd, buf, 0)
 		if err != nil {
-			return out
+			return
 		}
 		msgs, err := syscall.ParseNetlinkMessage(buf[:n])
 		if err != nil {
-			return out
+			return
 		}
 		for _, m := range msgs {
-			if gw := routeGateway(m); gw != "" && m.Header.Seq == uint32(i+1) {
-				out[i] = gw
+			if m.Header.Seq == uint32(i+1) {
+				each(i, m)
 			}
 		}
 	}
-	return out
 }
 
 // routeRequest is the RTM_GETROUTE message that asks for the route to ip.
