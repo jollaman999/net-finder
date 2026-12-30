@@ -2205,14 +2205,48 @@ func (s *Scanner) arpForHostnames(ctx context.Context) []models.HostEntry {
 	return hosts
 }
 
+// dnsToCompare lists the DNS servers each DHCP server named, each once. When
+// they are more than CheckDNSSpoofing compares, the first of every DHCP
+// server comes first, then the second of each, so one DHCP server that names
+// many cannot keep those of the others out of the check.
+func dnsToCompare(named [][]string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	longest := 0
+	for _, dns := range named {
+		longest = max(longest, len(dns))
+		for _, d := range dns {
+			if !seen[d] {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+	}
+	if len(out) <= protocol.MaxDNSCompared {
+		return out
+	}
+	clear(seen)
+	out = out[:0]
+	for i := range longest {
+		for _, dns := range named {
+			if i < len(dns) && !seen[dns[i]] {
+				seen[dns[i]] = true
+				out = append(out, dns[i])
+			}
+		}
+	}
+	return out
+}
+
 // checkDNSSpoofing runs DNS spoofing verification
 func (s *Scanner) checkDNSSpoofing(gen uint64) {
 	s.state.Mu.RLock()
-	var dnsServers []string
+	var named [][]string
 	for _, srv := range s.state.DHCPServers {
-		dnsServers = append(dnsServers, srv.DNS...)
+		named = append(named, srv.DNS)
 	}
 	s.state.Mu.RUnlock()
+	dnsServers := dnsToCompare(named)
 
 	if len(dnsServers) == 0 {
 		return

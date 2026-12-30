@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
 
@@ -484,7 +485,43 @@ func MonitorNDP(ifaceName string, baseline map[string][]string, gatewayIPv6 stri
 	return alerts.alerts, observed, nil
 }
 
-// CheckDNSSpoofing queries multiple DNS servers and compares results
+// Every answer of a DNS server is compared with every other one, and the
+// servers come from DHCP answers, which any device on the link can send:
+// MaxDNSCompared bounds the servers asked, maxDNSMismatches the pairs that
+// differ listed for one domain, maxDNSShown the addresses of one answer an
+// alert names. All pairs of 16 servers fit in maxDNSMismatches. Every DHCP
+// server that is listed has at least one DNS server compared.
+const (
+	MaxDNSCompared   = maxDHCPServers
+	maxDNSMismatches = 16 * 15 / 2
+	maxDNSShown      = 16
+)
+
+// shownIPs joins the first maxDNSShown of ips and says how many are left out.
+func shownIPs(ips []string, sep string) string {
+	if len(ips) <= maxDNSShown {
+		return strings.Join(ips, sep)
+	}
+	return fmt.Sprintf("%s%s... (%d more)", strings.Join(ips[:maxDNSShown], sep), sep, len(ips)-maxDNSShown)
+}
+
+// lookupDNSFn asks the DNS server srv for the addresses of domain; tests
+// replace it so they send nothing.
+var lookupDNSFn = func(srv, domain string) ([]string, error) {
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 3 * time.Second}
+			return d.DialContext(ctx, "udp", srv+":53")
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return resolver.LookupHost(ctx, domain)
+}
+
+// CheckDNSSpoofing asks the DNS servers, at most MaxDNSCompared of them, for
+// a few well-known names and compares their answers.
 func CheckDNSSpoofing(dnsServers []string) []models.DNSSpoofAlert {
 	if len(dnsServers) < 2 {
 		return nil
@@ -503,6 +540,11 @@ func CheckDNSSpoofing(dnsServers []string) []models.DNSSpoofAlert {
 
 	if len(servers) < 2 {
 		return nil
+	}
+
+	if len(servers) > MaxDNSCompared {
+		logx.Warnf("DNS check: %d DNS servers named by DHCP, comparing %d", len(servers), MaxDNSCompared)
+		servers = servers[:MaxDNSCompared]
 	}
 
 	testDomains := []string{
@@ -529,19 +571,9 @@ func CheckDNSSpoofing(dnsServers []string) []models.DNSSpoofAlert {
 			wg.Add(1)
 			go func(idx int, srv string) {
 				defer wg.Done()
-				resolver := &net.Resolver{
-					PreferGo: true,
-					Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-						d := net.Dialer{Timeout: 3 * time.Second}
-						return d.DialContext(ctx, "udp", srv+":53")
-					},
-				}
-
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				start := time.Now()
-				addrs, err := resolver.LookupHost(ctx, domain)
+				addrs, err := lookupDNSFn(srv, domain)
 				elapsed := time.Since(start)
-				cancel()
 
 				results[idx] = dnsResult{
 					server:  srv,
@@ -554,6 +586,7 @@ func CheckDNSSpoofing(dnsServers []string) []models.DNSSpoofAlert {
 		wg.Wait()
 
 		// Compare results between servers
+		mismatches := 0
 		for i := 0; i < len(results); i++ {
 			if results[i].err != nil {
 				continue
@@ -564,7 +597,7 @@ func CheckDNSSpoofing(dnsServers []string) []models.DNSSpoofAlert {
 				alerts = append(alerts, models.DNSSpoofAlert{
 					Domain:    domain,
 					Server1:   results[i].server,
-					Response1: strings.Join(results[i].ips, ", "),
+					Response1: shownIPs(results[i].ips, ", "),
 					AlertType: "fast_response",
 					Severity:  "warning",
 					Message:   fmt.Sprintf("Abnormally fast DNS response: %s (server: %s, response time: %v) - possible local spoofing", domain, results[i].server, results[i].elapsed),
@@ -579,19 +612,25 @@ func CheckDNSSpoofing(dnsServers []string) []models.DNSSpoofAlert {
 
 				// Compare IP sets
 				if !ipSetsOverlap(results[i].ips, results[j].ips) {
+					if mismatches++; mismatches > maxDNSMismatches {
+						continue
+					}
 					alerts = append(alerts, models.DNSSpoofAlert{
 						Domain:    domain,
 						Server1:   results[i].server,
-						Response1: strings.Join(results[i].ips, ", "),
+						Response1: shownIPs(results[i].ips, ", "),
 						Server2:   results[j].server,
-						Response2: strings.Join(results[j].ips, ", "),
+						Response2: shownIPs(results[j].ips, ", "),
 						AlertType: "mismatch",
 						Severity:  "critical",
-						Message:   fmt.Sprintf("DNS response mismatch: %s (server %s: %s vs server %s: %s)", domain, results[i].server, strings.Join(results[i].ips, ","), results[j].server, strings.Join(results[j].ips, ",")),
+						Message:   fmt.Sprintf("DNS response mismatch: %s (server %s: %s vs server %s: %s)", domain, results[i].server, shownIPs(results[i].ips, ","), results[j].server, shownIPs(results[j].ips, ",")),
 						Timestamp: time.Now().Format("2006-01-02 15:04:05"),
 					})
 				}
 			}
+		}
+		if mismatches > maxDNSMismatches {
+			logx.Warnf("DNS check: %d pairs of DNS servers differ on %s, listing the first %d", mismatches, domain, maxDNSMismatches)
 		}
 	}
 

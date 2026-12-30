@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
 
@@ -129,6 +130,7 @@ func appendDHCPv6Option(pkt []byte, code uint16, data []byte) []byte {
 func listenDHCPv6Advertise(sock *netutil.RawSocket, xid uint32, timeout time.Duration) ([]models.DHCPv6ServerInfo, error) {
 	var servers []models.DHCPv6ServerInfo
 	seen := make(map[string]bool)
+	full := false
 
 	deadline := time.Now().Add(timeout)
 
@@ -186,10 +188,18 @@ func listenDHCPv6Advertise(sock *netutil.RawSocket, xid uint32, timeout time.Dur
 		}
 
 		key := server.ServerIP.String()
-		if !seen[key] {
-			seen[key] = true
-			servers = append(servers, server)
+		if seen[key] {
+			continue
 		}
+		if len(servers) >= maxDHCPServers {
+			full = true
+			continue
+		}
+		seen[key] = true
+		servers = append(servers, server)
+	}
+	if full {
+		logx.Warnf("More than %d DHCPv6 servers answered; the first %d are listed", maxDHCPServers, maxDHCPServers)
 	}
 
 	return servers, nil
@@ -216,7 +226,7 @@ func parseDHCPv6Options(data []byte) models.DHCPv6ServerInfo {
 				info.Preference = int(optData[0])
 			}
 		case 23: // DNS Recursive Name Server
-			for i := 0; i+16 <= len(optData); i += 16 {
+			for i := 0; i+16 <= len(optData) && len(info.DNSServers) < maxDNSPerServer; i += 16 {
 				dns := make(net.IP, 16)
 				copy(dns, optData[i:i+16])
 				info.DNSServers = append(info.DNSServers, dns)

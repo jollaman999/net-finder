@@ -5,11 +5,20 @@ import (
 	"net"
 	"time"
 
+	"net-finder/internal/logx"
 	"net-finder/internal/models"
 	"net-finder/internal/netutil"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+)
+
+// What one DHCP or DHCPv6 answer window keeps. Any device on the link can
+// answer, with a frame full of DNS servers, as often as it likes; a real
+// network has a few servers with a few DNS servers each.
+const (
+	maxDHCPServers  = 64
+	maxDNSPerServer = 16
 )
 
 func DetectDHCP(iface *net.Interface, localMAC net.HardwareAddr, timeout time.Duration) ([]models.DHCPServerInfo, error) {
@@ -92,6 +101,7 @@ func sendDHCPDiscover(sock *netutil.RawSocket, iface *net.Interface, srcMAC net.
 func listenDHCPOffers(sock *netutil.RawSocket, xid uint32, timeout time.Duration) ([]models.DHCPServerInfo, error) {
 	var servers []models.DHCPServerInfo
 	seen := make(map[string]bool)
+	full := false
 
 	deadline := time.Now().Add(timeout)
 
@@ -104,79 +114,97 @@ func listenDHCPOffers(sock *netutil.RawSocket, xid uint32, timeout time.Duration
 			continue
 		}
 
-		packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
-
-		dhcpLayer := packet.Layer(layers.LayerTypeDHCPv4)
-		if dhcpLayer == nil {
+		server, ok := parseDHCPOffer(data, xid)
+		if !ok {
 			continue
-		}
-
-		dhcp, ok := dhcpLayer.(*layers.DHCPv4)
-		if !ok || dhcp.Operation != layers.DHCPOpReply {
-			continue
-		}
-
-		if dhcp.Xid != xid {
-			continue
-		}
-
-		msgType := getDHCPMessageType(dhcp.Options)
-		if msgType != layers.DHCPMsgTypeOffer {
-			continue
-		}
-
-		server := models.DHCPServerInfo{
-			OfferedIP: dhcp.YourClientIP,
-		}
-
-		ethLayer := packet.Layer(layers.LayerTypeEthernet)
-		if ethLayer != nil {
-			eth, _ := ethLayer.(*layers.Ethernet)
-			server.ServerMAC = make(net.HardwareAddr, len(eth.SrcMAC))
-			copy(server.ServerMAC, eth.SrcMAC)
-		}
-
-		for _, opt := range dhcp.Options {
-			switch opt.Type {
-			case layers.DHCPOptServerID:
-				server.ServerIP = make(net.IP, len(opt.Data))
-				copy(server.ServerIP, opt.Data)
-			case layers.DHCPOptSubnetMask:
-				server.SubnetMask = make(net.IPMask, len(opt.Data))
-				copy(server.SubnetMask, opt.Data)
-			case layers.DHCPOptRouter:
-				if len(opt.Data) >= 4 {
-					server.Router = make(net.IP, 4)
-					copy(server.Router, opt.Data[:4])
-				}
-			case layers.DHCPOptDNS:
-				for i := 0; i+3 < len(opt.Data); i += 4 {
-					dns := make(net.IP, 4)
-					copy(dns, opt.Data[i:i+4])
-					server.DNS = append(server.DNS, dns)
-				}
-			case layers.DHCPOptLeaseTime:
-				if len(opt.Data) == 4 {
-					server.LeaseTime = uint32(opt.Data[0])<<24 |
-						uint32(opt.Data[1])<<16 |
-						uint32(opt.Data[2])<<8 |
-						uint32(opt.Data[3])
-				}
-			}
-		}
-
-		if server.ServerIP == nil {
-			server.ServerIP = dhcp.NextServerIP
 		}
 
 		key := server.ServerIP.String()
-		if !seen[key] {
-			seen[key] = true
-			servers = append(servers, server)
+		if seen[key] {
+			continue
 		}
+		if len(servers) >= maxDHCPServers {
+			full = true
+			continue
+		}
+		seen[key] = true
+		servers = append(servers, server)
+	}
+	if full {
+		logx.Warnf("More than %d DHCP servers answered; the first %d are listed", maxDHCPServers, maxDHCPServers)
 	}
 
 	return servers, nil
+}
+
+// parseDHCPOffer reads the frame data as a DHCP offer that answers xid.
+func parseDHCPOffer(data []byte, xid uint32) (models.DHCPServerInfo, bool) {
+	packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
+
+	dhcpLayer := packet.Layer(layers.LayerTypeDHCPv4)
+	if dhcpLayer == nil {
+		return models.DHCPServerInfo{}, false
+	}
+
+	dhcp, ok := dhcpLayer.(*layers.DHCPv4)
+	if !ok || dhcp.Operation != layers.DHCPOpReply {
+		return models.DHCPServerInfo{}, false
+	}
+
+	if dhcp.Xid != xid {
+		return models.DHCPServerInfo{}, false
+	}
+
+	msgType := getDHCPMessageType(dhcp.Options)
+	if msgType != layers.DHCPMsgTypeOffer {
+		return models.DHCPServerInfo{}, false
+	}
+
+	server := models.DHCPServerInfo{
+		OfferedIP: dhcp.YourClientIP,
+	}
+
+	ethLayer := packet.Layer(layers.LayerTypeEthernet)
+	if ethLayer != nil {
+		eth, _ := ethLayer.(*layers.Ethernet)
+		server.ServerMAC = make(net.HardwareAddr, len(eth.SrcMAC))
+		copy(server.ServerMAC, eth.SrcMAC)
+	}
+
+	for _, opt := range dhcp.Options {
+		switch opt.Type {
+		case layers.DHCPOptServerID:
+			server.ServerIP = make(net.IP, len(opt.Data))
+			copy(server.ServerIP, opt.Data)
+		case layers.DHCPOptSubnetMask:
+			server.SubnetMask = make(net.IPMask, len(opt.Data))
+			copy(server.SubnetMask, opt.Data)
+		case layers.DHCPOptRouter:
+			if len(opt.Data) >= 4 {
+				server.Router = make(net.IP, 4)
+				copy(server.Router, opt.Data[:4])
+			}
+		case layers.DHCPOptDNS:
+			for i := 0; i+3 < len(opt.Data) && len(server.DNS) < maxDNSPerServer; i += 4 {
+				dns := make(net.IP, 4)
+				copy(dns, opt.Data[i:i+4])
+				server.DNS = append(server.DNS, dns)
+			}
+		case layers.DHCPOptLeaseTime:
+			if len(opt.Data) == 4 {
+				server.LeaseTime = uint32(opt.Data[0])<<24 |
+					uint32(opt.Data[1])<<16 |
+					uint32(opt.Data[2])<<8 |
+					uint32(opt.Data[3])
+			}
+		}
+	}
+
+	if server.ServerIP == nil {
+		server.ServerIP = dhcp.NextServerIP
+	}
+
+	return server, true
 }
 
 func getDHCPMessageType(options layers.DHCPOptions) layers.DHCPMsgType {
